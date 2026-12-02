@@ -1,15 +1,24 @@
-import React, { createContext, useContext, useReducer, useCallback, useEffect, useState } from 'react';
+import React, { createContext, useContext, useReducer, useCallback, useEffect, useState, useRef } from 'react';
 import { toast } from 'sonner';
-import type { AppState, ModuleId, Item, Category, Supplier, Customer, SaleInvoice, PurchaseInvoice, ReturnInvoice, ExchangeInvoice, CustomerAdjustment, CreditDebitNote, AuditLogEntry, TreasuryAccount, Transaction, Employee, AttendanceRecord, PayrollRecord, EmployeeAdvance, Installment, FixedAsset, CompanySettings, InvoiceDesign, AppNotification, User, JournalEntry, SectorProfile, MaintenanceReceipt, MaintenanceStatus, CustomerTransaction } from '@/types';
+import type { RealtimeChannel } from '@supabase/supabase-js';
+import type { AppState, ModuleId, Item, Category, Supplier, Customer, SaleInvoice, PurchaseInvoice, ReturnInvoice, ExchangeInvoice, CustomerAdjustment, CreditDebitNote, AuditLogEntry, TreasuryAccount, Transaction, Employee, AttendanceRecord, PayrollRecord, EmployeeAdvance, Installment, FixedAsset, CompanySettings, InvoiceDesign, AppNotification, User, JournalEntry, JournalLine, SectorProfile, MaintenanceReceipt, MaintenanceStatus, CustomerTransaction, SaleItem, FinancialDocumentStatus, TenderAllocation, PaymentMethod } from '@/types';
 import { getDefaultState, loadStateAsync, saveState, generateId } from '@/db';
+import { applyRemoteStateToCache } from '@/db/fileStore';
 import { runDailyBackupIfNeeded } from '@/db/backup';
 import { round2 } from '@/services/tax';
+import { customerLedger } from '@/services/customerStatement';
+import { isTreasuryAccountLocked, getInvoiceEffectiveRemaining } from '@/services/treasuryControls';
+import { postJournalEntry, type JournalPostingInput } from '@/services/journal';
+import { MAIN_WAREHOUSE_ID } from '@/services/warehouse';
+import { useAuth } from '@/context/AuthContext';
+import { approveDiscountedCheckout, consumeCoupon, earnLoyaltyPoints, quoteCoupon, redeemLoyaltyPoints, reverseLoyaltyForSale, type LoyaltyAccount, type LoyaltyTier } from '@/services/loyalty';
 
 // ─── Action Types ──────────────────────────────────────────────
 
 type Action =
   | { type: 'SET_STATE'; payload: AppState }
   | { type: 'SET_MODULE'; payload: ModuleId }
+  | { type: 'SET_ACTIVE_BRANCH'; payload: string | null | { branchId: string | null; actorId?: string } }
   | { type: 'ADD_ITEM'; payload: Item }
   | { type: 'UPDATE_ITEM'; payload: Item }
   | { type: 'DELETE_ITEM'; payload: string }
@@ -26,11 +35,13 @@ type Action =
   | { type: 'ADD_CUSTOMER'; payload: Customer }
   | { type: 'UPDATE_CUSTOMER'; payload: Customer }
   | { type: 'DELETE_CUSTOMER'; payload: string }
+  | { type: 'ADJUST_CUSTOMER_CRM'; payload: { customerId: string; branchId?: string; actorId?: string; pointsDelta?: number; giftCardDelta?: number; storeCreditDelta?: number; segmentIds?: string[]; note: string; operationId: string; actorName: string } }
   | { type: 'ADD_SALE'; payload: SaleInvoice }
   | { type: 'UPDATE_SALE'; payload: SaleInvoice }
   | { type: 'DELETE_SALE'; payload: string }
   | { type: 'ADD_PURCHASE'; payload: PurchaseInvoice }
   | { type: 'UPDATE_PURCHASE'; payload: PurchaseInvoice }
+  | { type: 'DELETE_PURCHASE'; payload: string }
   | { type: 'ADD_RETURN'; payload: ReturnInvoice }
   | { type: 'ADD_EXCHANGE'; payload: ExchangeInvoice }
   | { type: 'ADD_CUSTOMER_ADJUSTMENT'; payload: CustomerAdjustment }
@@ -41,6 +52,7 @@ type Action =
   | { type: 'ADD_MULTIPLE_TRANSACTIONS'; payload: Transaction[] }
   | { type: 'DELETE_TRANSACTION'; payload: string }
   | { type: 'UPDATE_TREASURY_ACCOUNT'; payload: TreasuryAccount }
+  | { type: 'ADD_TREASURY_ACCOUNT'; payload: TreasuryAccount }
   | { type: 'ADD_EMPLOYEE'; payload: Employee }
   | { type: 'UPDATE_EMPLOYEE'; payload: Employee }
   | { type: 'DELETE_EMPLOYEE'; payload: string }
@@ -94,16 +106,7 @@ export function recalcCustomerBalances(data: AppState): AppState {
     if (!cid) return;
     balances.set(cid, round2((balances.get(cid) ?? 0) + amt));
   };
-  data.salesInvoices.forEach(inv => add(inv.customerId, (inv.total || 0) - (inv.paid || 0)));
-  (data.returns || []).forEach(r => add(r.customerId, (r.refund || 0) - (r.total || 0)));
-  (data.exchanges || []).forEach(e => add(e.customerId, (e.priceDifference || 0) - (e.paid || 0)));
-  (data.customerAdjustments || []).forEach(a => add(a.customerId, a.amount || 0));
-  // إشعارات الخصم/الإضافة: credit (دائن) يقلل مديونية العميل، debit (مدين) يزيدها
-  (data.creditDebitNotes || []).forEach(n => {
-    if (n.partyType !== 'customer') return;
-    const total = n.totalInclTax ?? n.amount ?? 0;
-    add(n.partyId, n.direction === 'credit' ? -total : total);
-  });
+  customerLedger(data).forEach(row => add(row.customerId, row.debit - row.credit));
   return {
     ...data,
     customers: data.customers.map(c => ({
@@ -113,17 +116,812 @@ export function recalcCustomerBalances(data: AppState): AppState {
   };
 }
 
-function applyStockDelta(items: Item[], itemId: string, delta: number): Item[] {
-  return items.map(item =>
-    item.id === itemId
-      ? { ...item, stockQuantity: Math.max(0, item.stockQuantity + delta) }
-      : item,
-  );
+function syncItemStockByWarehouse(
+  item: Item,
+  delta: number,
+  warehouseId: string = MAIN_WAREHOUSE_ID,
+): Item['stockByWarehouse'] {
+  const existing = item.stockByWarehouse?.map(entry => ({ ...entry }));
+  if (!existing || existing.length === 0) return undefined;
+  const hasWarehouse = existing.some(entry => entry.warehouseId === warehouseId);
+  if (hasWarehouse) {
+    return existing.map(entry =>
+      entry.warehouseId === warehouseId
+        ? { ...entry, quantity: round2(entry.quantity + delta) }
+        : entry,
+    );
+  }
+  return [...existing, { warehouseId, quantity: round2(delta) }];
+}
+
+function adjustItemStock(
+  items: Item[],
+  itemId: string,
+  delta: number,
+  allowNegative = false,
+  warehouseId: string = MAIN_WAREHOUSE_ID,
+): Item[] {
+  return items.map(item => {
+    if (item.id !== itemId) return item;
+    const current = Number(item.stockQuantity) || 0;
+    const rawNext = round2(current + delta);
+    const nextQuantity = allowNegative ? rawNext : Math.max(0, rawNext);
+    const actualDelta = round2(nextQuantity - current);
+    return {
+      ...item,
+      stockQuantity: nextQuantity,
+      stockByWarehouse: syncItemStockByWarehouse(item, actualDelta, warehouseId),
+    };
+  });
+}
+
+/** The valuation carried by an item; old backups predate averageCost. */
+export function getInventoryUnitCost(item: Pick<Item, 'averageCost' | 'purchasePrice'>): number {
+  const averageCost = Number(item.averageCost);
+  return Number.isFinite(averageCost) && averageCost >= 0
+    ? round2(averageCost)
+    : round2(Math.max(0, Number(item.purchasePrice) || 0));
+}
+
+/**
+ * Receive stock at a known landed unit cost using perpetual moving average.
+ * Sales/issues only change quantity: the average of the remaining units is
+ * unchanged.  This is deliberately centralised so all receipt paths use the
+ * same valuation policy.
+ */
+export function applyWeightedAverageReceipt(
+  items: Item[],
+  itemId: string,
+  quantity: number,
+  unitCost: number,
+  warehouseId: string = MAIN_WAREHOUSE_ID,
+): Item[] {
+  const receivedQuantity = Math.max(0, Number(quantity) || 0);
+  const receivedUnitCost = Math.max(0, Number(unitCost) || 0);
+  if (!receivedQuantity) return items;
+  return items.map(item => {
+    if (item.id !== itemId) return item;
+    const currentQty = Number(item.stockQuantity) || 0;
+    const onHandForValuation = Math.max(0, currentQty);
+    const newQuantity = round2(currentQty + receivedQuantity);
+    const denom = onHandForValuation + receivedQuantity;
+    const averageCost = denom > 0
+      ? round2(((onHandForValuation * getInventoryUnitCost(item)) + (receivedQuantity * receivedUnitCost)) / denom)
+      : getInventoryUnitCost(item);
+    return {
+      ...item,
+      stockQuantity: newQuantity,
+      averageCost,
+      stockByWarehouse: syncItemStockByWarehouse(item, receivedQuantity, warehouseId),
+    };
+  });
+}
+
+function reversePurchaseStockAndCost(
+  items: Item[],
+  purchase: PurchaseInvoice,
+  landedCosts: Map<string, number>,
+  allowNegative = false,
+): Item[] {
+  const reversedQtyByItem = new Map<string, number>();
+  purchase.items.forEach(line => {
+    reversedQtyByItem.set(line.itemId, round2((reversedQtyByItem.get(line.itemId) || 0) + line.quantity));
+  });
+  return items.map(item => {
+    const revQty = reversedQtyByItem.get(item.id);
+    if (!revQty) return item;
+    const currentQty = Number(item.stockQuantity) || 0;
+    const currentAvg = getInventoryUnitCost(item);
+    const snapshot = purchase.previousAverageCosts?.[item.id];
+    const nextRaw = round2(currentQty - revQty);
+    const nextQty = allowNegative ? nextRaw : Math.max(0, nextRaw);
+    const actualDelta = round2(nextQty - currentQty);
+    let nextAvg = currentAvg;
+    if (snapshot && round2(currentQty - revQty) === round2(snapshot.quantity)) {
+      nextAvg = snapshot.averageCost;
+    } else if (nextQty > 0) {
+      const revUnitCost = landedCosts.get(item.id) ?? currentAvg;
+      const computed = round2(((currentQty * currentAvg) - (revQty * revUnitCost)) / nextQty);
+      if (Number.isFinite(computed) && computed >= 0) nextAvg = computed;
+    } else if (snapshot) {
+      nextAvg = snapshot.averageCost;
+    }
+    return {
+      ...item,
+      stockQuantity: nextQty,
+      averageCost: nextAvg,
+      stockByWarehouse: syncItemStockByWarehouse(item, actualDelta, MAIN_WAREHOUSE_ID),
+    };
+  });
+}
+
+function tenderJournalLines(tenders: TenderAllocation[] | undefined, side: 'debit' | 'credit', memo: string): JournalLine[] {
+  return (tenders || [])
+    .filter(tender => tender.accountId && round2(tender.amount) > 0)
+    .map(tender => ({
+      accountId: tender.accountId!,
+      accountName: tender.accountName || 'Treasury Account',
+      debit: side === 'debit' ? round2(tender.amount) : 0,
+      credit: side === 'credit' ? round2(tender.amount) : 0,
+      memo,
+    }));
+}
+
+function safePostJournal(data: AppState, input: JournalPostingInput): AppState {
+  const nonZeroLines = input.lines
+    .map(line => ({ ...line, debit: round2(Math.max(0, line.debit || 0)), credit: round2(Math.max(0, line.credit || 0)) }))
+    .filter(line => line.debit > 0 || line.credit > 0);
+  if (nonZeroLines.length < 2) return data;
+  const totalDebit = round2(nonZeroLines.reduce((sum, l) => sum + l.debit, 0));
+  const totalCredit = round2(nonZeroLines.reduce((sum, l) => sum + l.credit, 0));
+  if (totalDebit <= 0 || totalDebit !== totalCredit) return data;
+  try {
+    return postJournalEntry(data, { ...input, lines: nonZeroLines }).updatedState;
+  } catch {
+    return data;
+  }
+}
+
+/** Allocate freight and other invoice-level costs across received lines by value. */
+export function purchaseLandedUnitCosts(invoice: PurchaseInvoice): Map<string, number> {
+  const merchandiseTotal = invoice.items.reduce((sum, item) => sum + Math.max(0, item.total), 0);
+  const invoiceLevelCost = Math.max(0, invoice.shippingCost)
+    + (invoice.extraCharges || []).reduce((sum, charge) => sum + Math.max(0, Number(charge.amount) || 0), 0);
+  const costs = new Map<string, { quantity: number; value: number }>();
+  invoice.items.forEach(item => {
+    const current = costs.get(item.itemId) || { quantity: 0, value: 0 };
+    const share = merchandiseTotal > 0 ? invoiceLevelCost * (Math.max(0, item.total) / merchandiseTotal) : 0;
+    costs.set(item.itemId, {
+      quantity: current.quantity + item.quantity,
+      value: current.value + Math.max(0, item.total) + share,
+    });
+  });
+  return new Map([...costs].map(([itemId, value]) => [itemId, value.quantity > 0 ? round2(value.value / value.quantity) : 0]));
+}
+
+/** Financial and master-data history must keep a resolvable party. */
+export function hasCustomerReferences(data: AppState, customerId: string): boolean {
+  const customer = data.customers.find(candidate => candidate.id === customerId);
+  return Boolean(customer?.loyalty?.transactions.length || customer?.giftCardBalance || customer?.storeCreditBalance)
+    || data.salesInvoices.some(invoice => invoice.customerId === customerId)
+    || (data.returns || []).some(invoice => invoice.customerId === customerId)
+    || (data.exchanges || []).some(invoice => invoice.customerId === customerId)
+    || (data.customerAdjustments || []).some(adjustment => adjustment.customerId === customerId)
+    || (data.creditDebitNotes || []).some(note => note.partyType === 'customer' && note.partyId === customerId)
+    || (data.customerTransactions || []).some(transaction => transaction.customerId === customerId);
+}
+
+export function hasSupplierReferences(data: AppState, supplierId: string): boolean {
+  return data.purchaseInvoices.some(invoice => invoice.supplierId === supplierId)
+    || data.items.some(item => item.supplierId === supplierId)
+    || (data.creditDebitNotes || []).some(note => note.partyType === 'supplier' && note.partyId === supplierId);
+}
+
+/** A product code in a historical document must continue resolving forever. */
+export function hasItemReferences(data: AppState, itemId: string): boolean {
+  const hasLine = (lines: Array<{ itemId: string }> | undefined) => (lines || []).some(line => line.itemId === itemId);
+  return data.salesInvoices.some(invoice => hasLine(invoice.items))
+    || data.purchaseInvoices.some(invoice => hasLine(invoice.items))
+    || (data.returns || []).some(invoice => hasLine(invoice.items))
+    || (data.exchanges || []).some(invoice => hasLine(invoice.returnedItems) || hasLine(invoice.newItems));
+}
+
+/** Keep payroll, attendance, and advance records resolvable to their employee card. */
+export function hasEmployeeReferences(data: AppState, employeeId: string): boolean {
+  return data.attendanceRecords.some(record => record.employeeId === employeeId)
+    || data.payrollRecords.some(record => record.employeeId === employeeId)
+    || data.employeeAdvances.some(record => record.employeeId === employeeId);
+}
+
+/**
+ * Persist the cost known at posting time on each sale line. Reports must never
+ * recalculate an old sale using the item's current purchase price.
+ */
+export function snapshotSaleCosts(data: AppState, invoice: SaleInvoice, previous?: SaleInvoice): SaleInvoice {
+  const currentCostByItem = new Map(data.items.map(item => [item.id, getInventoryUnitCost(item)]));
+  const previousCostByItem = new Map((previous?.items || []).map(item => [item.itemId, item.unitCost]));
+  return {
+    ...invoice,
+    items: invoice.items.map(item => ({
+      ...item,
+      unitCost: previousCostByItem.get(item.itemId) ?? currentCostByItem.get(item.itemId) ?? 0,
+    })),
+  };
+}
+
+/**
+ * Never trust a return payload just because the UI already validated it. AI,
+ * imports, and future sync handlers can dispatch actions directly. This keeps a
+ * return within the quantities actually sold after earlier returns/exchanges.
+ */
+export function normalizeReturnInvoice(data: AppState, input: ReturnInvoice): ReturnInvoice {
+  const original = input.originalInvoiceId ? data.salesInvoices.find(invoice => invoice.id === input.originalInvoiceId) : undefined;
+  const requested = input.items.filter(item => Number.isFinite(item.quantity) && item.quantity > 0);
+  if (!original) {
+    const items = requested.map(item => ({ ...item, quantity: Math.max(0, item.quantity), total: round2(Math.max(0, item.total)) }));
+    const total = round2(items.reduce((sum, item) => sum + item.total, 0));
+    return { ...input, items, total, refund: round2(Math.max(0, Math.min(total, input.refund || 0))), refundTenders: [] };
+  }
+  if (documentStatus(original) !== 'posted') return { ...input, items: [], total: 0, refund: 0, refundTenders: [] };
+
+  const sold = new Map<string, { quantity: number; total: number; discount: number; unitPrice: number; itemName: string; unitCost?: number }>();
+  original.items.forEach(item => {
+    const current = sold.get(item.itemId) || { quantity: 0, total: 0, discount: 0, unitPrice: item.unitPrice, itemName: item.itemName, unitCost: item.unitCost };
+    sold.set(item.itemId, {
+      quantity: current.quantity + item.quantity,
+      total: current.total + item.total,
+      discount: current.discount + item.discount,
+      unitPrice: item.unitPrice,
+      itemName: item.itemName,
+      unitCost: item.unitCost,
+    });
+  });
+  allocatePromotionToReturnSources(original, sold);
+  const used = new Map<string, number>();
+  [...(data.returns || []), ...(data.exchanges || [])]
+    .filter(document => document.originalInvoiceId === original.id)
+    .forEach(document => {
+      const rows = 'items' in document ? document.items : document.returnedItems;
+      rows.forEach(item => used.set(item.itemId, (used.get(item.itemId) || 0) + item.quantity));
+    });
+
+  const items: SaleItem[] = [];
+  requested.forEach(requestedItem => {
+    const source = sold.get(requestedItem.itemId);
+    if (!source || source.quantity <= 0) return;
+    const available = Math.max(0, source.quantity - (used.get(requestedItem.itemId) || 0));
+    const quantity = Math.min(available, requestedItem.quantity);
+    if (quantity <= 0) return;
+    used.set(requestedItem.itemId, (used.get(requestedItem.itemId) || 0) + quantity);
+    items.push({
+      ...requestedItem,
+      itemName: source.itemName,
+      unitPrice: source.unitPrice,
+      quantity,
+      discount: round2((source.discount / source.quantity) * quantity),
+      total: round2((source.total / source.quantity) * quantity),
+      unitCost: source.unitCost,
+    });
+  });
+  const total = round2(items.reduce((sum, item) => sum + item.total, 0));
+  const availableCash = cashAvailableForSale(data, original);
+  const refund = round2(Math.max(0, Math.min(total, availableCash, input.refund || 0)));
+  return { ...input, customerId: original.customerId, customerName: original.customerName, items, total, refund, refundTenders: allocateSaleRefundTenders(data, original, refund) };
+}
+
+/** Applies the same inventory and money invariants to exchanges before posting them. */
+export function normalizeExchangeInvoice(data: AppState, input: ExchangeInvoice): ExchangeInvoice {
+  const original = input.originalInvoiceId ? data.salesInvoices.find(invoice => invoice.id === input.originalInvoiceId) : undefined;
+  if (original && documentStatus(original) !== 'posted') return { ...input, returnedItems: [], newItems: [], returnedTotal: 0, newTotal: 0, priceDifference: 0, paid: 0, tenders: [] };
+  const sold = new Map<string, { quantity: number; total: number; discount: number; unitPrice: number; itemName: string; unitCost?: number }>();
+  original?.items.forEach(item => {
+    const current = sold.get(item.itemId) || { quantity: 0, total: 0, discount: 0, unitPrice: item.unitPrice, itemName: item.itemName, unitCost: item.unitCost };
+    sold.set(item.itemId, { quantity: current.quantity + item.quantity, total: current.total + item.total, discount: current.discount + item.discount, unitPrice: item.unitPrice, itemName: item.itemName, unitCost: item.unitCost });
+  });
+  if (original) allocatePromotionToReturnSources(original, sold);
+  const used = new Map<string, number>();
+  if (original) {
+    [...(data.returns || []), ...(data.exchanges || [])]
+      .filter(document => document.originalInvoiceId === original.id)
+      .forEach(document => {
+        const rows = 'items' in document ? document.items : document.returnedItems;
+        rows.forEach(item => used.set(item.itemId, (used.get(item.itemId) || 0) + item.quantity));
+      });
+  }
+  const returnedItems: SaleItem[] = [];
+  input.returnedItems.filter(item => Number.isFinite(item.quantity) && item.quantity > 0).forEach(requested => {
+    const source = sold.get(requested.itemId);
+    if (!source || source.quantity <= 0) return;
+    const quantity = Math.min(Math.max(0, source.quantity - (used.get(requested.itemId) || 0)), requested.quantity);
+    if (quantity <= 0) return;
+    used.set(requested.itemId, (used.get(requested.itemId) || 0) + quantity);
+    returnedItems.push({
+      ...requested, itemName: source.itemName, unitPrice: source.unitPrice, quantity,
+      discount: round2((source.discount / source.quantity) * quantity),
+      total: round2((source.total / source.quantity) * quantity),
+      unitCost: source.unitCost,
+    });
+  });
+
+  // Returned stock is available immediately for the replacement part of the same exchange.
+  const availableStock = new Map(data.items.map(item => [item.id, item.stockQuantity]));
+  returnedItems.forEach(item => availableStock.set(item.itemId, (availableStock.get(item.itemId) || 0) + item.quantity));
+  const newItems: SaleItem[] = [];
+  input.newItems.filter(item => Number.isFinite(item.quantity) && item.quantity > 0).forEach(requested => {
+    const stock = availableStock.get(requested.itemId);
+    if (stock === undefined) return;
+    const quantity = data.sectorProfile?.allowNegativeStock ? requested.quantity : Math.min(Math.max(0, stock), requested.quantity);
+    if (quantity <= 0) return;
+    availableStock.set(requested.itemId, stock - quantity);
+    const unitPrice = Math.max(0, requested.unitPrice || 0);
+    const discount = Math.min(Math.max(0, requested.discount || 0), unitPrice * quantity);
+    // An exchange is a sale of the replacement line. Freeze its cost at the
+    // moment it is posted, exactly like a normal sale, so later receipts do
+    // not rewrite historical COGS.
+    newItems.push({ ...requested, quantity, unitPrice, unitCost: getInventoryUnitCost(data.items.find(item => item.id === requested.itemId)!), discount: round2(discount), total: round2(unitPrice * quantity - discount) });
+  });
+
+  const returnedTotal = round2(returnedItems.reduce((sum, item) => sum + item.total, 0));
+  const newTotal = round2(newItems.reduce((sum, item) => sum + item.total, 0));
+  const priceDifference = round2(newTotal - returnedTotal);
+  const paid = priceDifference < 0
+    ? round2(Math.max(-Math.min(Math.abs(priceDifference), original ? cashAvailableForSale(data, original) : 0), Math.min(0, input.paid || 0)))
+    : round2(Math.min(Math.max(0, input.paid || 0), priceDifference));
+  const refundTenders = paid < 0 && original
+    ? allocateSaleRefundTenders(data, original, Math.abs(paid))
+    : [];
+  return { ...input, ...(original ? { customerId: original.customerId, customerName: original.customerName } : {}), returnedItems, newItems, returnedTotal, newTotal, priceDifference, paid, tenders: refundTenders };
+}
+
+function allocatePromotionToReturnSources(sale: SaleInvoice, sources: Map<string, { total: number; discount: number }>): void {
+  const merchandise = sale.items.reduce((sum, item) => sum + item.total, 0);
+  const promotion = (sale.loyaltyDiscount || 0) + (sale.couponDiscount || 0);
+  if (merchandise <= 0 || promotion <= 0) return;
+  const ratio = Math.min(1, promotion / merchandise);
+  sources.forEach(source => {
+    const discount = source.total * ratio;
+    source.total -= discount;
+    source.discount += discount;
+  });
+}
+
+/**
+ * Historical invoices have one payment method but no allocation rows.  Adapt
+ * them in-memory to one immutable source row so old backups remain readable
+ * while all new refunds are still tied to a concrete account.
+ */
+function saleCollectionTenders(data: AppState, original: SaleInvoice): TenderAllocation[] {
+  if (original.tenders?.length) return original.tenders.filter(tender => tender.amount > 0 && !tender.reversesTenderId);
+  if (!(original.paid > 0)) return [];
+  const account = defaultTenderAccount(data, original.paymentMethod);
+  if (!account) return [];
+  return [{ id: `legacy-${original.id}`, accountId: account.id, accountName: account.name, method: original.paymentMethod, amount: round2(original.paid), createdAt: original.createdAt, createdBy: original.createdBy }];
+}
+
+/** Pre-allocation purchase documents used the cash account for their payment. */
+function purchasePaymentTenders(data: AppState, original: PurchaseInvoice): TenderAllocation[] {
+  if (original.tenders?.length) return original.tenders.filter(tender => tender.amount > 0 && !tender.reversesTenderId);
+  if (!(original.paid > 0)) return [];
+  const account = defaultTenderAccount(data, 'cash');
+  if (!account) return [];
+  return [{ id: `legacy-${original.id}`, accountId: account.id, accountName: account.name, method: 'cash', amount: round2(original.paid), createdAt: original.createdAt, createdBy: original.createdBy }];
+}
+
+/** Return/exchange refund rows already consumed from their exact source rows. */
+function refundedBySourceTender(data: AppState, original: SaleInvoice): Map<string, number> {
+  const used = new Map<string, number>();
+  const add = (rows: TenderAllocation[] | undefined) => (rows || []).forEach(row => {
+    if (row.reversesTenderId && row.amount > 0) used.set(row.reversesTenderId, round2((used.get(row.reversesTenderId) || 0) + row.amount));
+  });
+  (data.returns || []).filter(invoice => invoice.originalInvoiceId === original.id).forEach(invoice => add(invoice.refundTenders));
+  (data.exchanges || []).filter(invoice => invoice.originalInvoiceId === original.id && invoice.paid < 0).forEach(invoice => add(invoice.tenders));
+  return used;
+}
+
+/**
+ * Refunds are a deterministic, append-only reversal of the original tender
+ * rows.  They are never routed through a generic safe merely because the UI
+ * only knows the invoice-level payment method.
+ */
+function allocateSaleRefundTenders(data: AppState, original: SaleInvoice, requested: number): TenderAllocation[] {
+  let remaining = round2(Math.max(0, requested));
+  const alreadyRefunded = refundedBySourceTender(data, original);
+  const now = new Date().toISOString();
+  const rows: TenderAllocation[] = [];
+  for (const source of saleCollectionTenders(data, original)) {
+    if (!source.accountId || remaining <= 0) continue;
+    const available = round2(Math.max(0, source.amount - (alreadyRefunded.get(source.id) || 0)));
+    const amount = round2(Math.min(available, remaining));
+    if (amount <= 0) continue;
+    rows.push({ id: generateId('tnd'), accountId: source.accountId, accountName: source.accountName, method: source.method, amount, createdAt: now, createdBy: 'System', reversesTenderId: source.id });
+    remaining = round2(remaining - amount);
+  }
+  return rows;
+}
+
+/**
+ * A closed shift is a hard accounting boundary.  The UI uses the same rule,
+ * but reducers also enforce it so a stale screen, a sync replay, or a direct
+ * dispatch cannot create a post-close treasury movement.
+ */
+function treasuryAccountIsOpen(data: AppState, account: TreasuryAccount | undefined): boolean {
+  return !account || (account.isActive && !isTreasuryAccountLocked(data, account.id));
+}
+
+function hasBranchAccess(data: AppState, branchId: string, actorId?: string): boolean {
+  const memberships = data.branchMemberships || [];
+  // A legacy local-only backup has no membership catalogue.  Do not lock it
+  // out merely by adding branch-aware code; once memberships exist, identity
+  // is mandatory and the reducer enforces the selected branch.
+  if (!memberships.length) return true;
+  return Boolean(actorId && memberships.some(member => member.branchId === branchId && member.userId === actorId && member.isActive));
+}
+
+function resolveDocumentBranch(data: AppState, requested?: string, actorId?: string): string | undefined | null {
+  // No branch setup is a supported legacy single-store installation. Once it is
+  // enabled, documents must use exactly the active branch and a real branch id.
+  if (!data.activeBranchId && !(data.branches || []).length) return requested;
+  const branchId = requested || data.activeBranchId;
+  if (!branchId || (data.activeBranchId && branchId !== data.activeBranchId)) return null;
+  return data.branches?.some(branch => branch.id === branchId && branch.isActive) && hasBranchAccess(data, branchId, actorId) ? branchId : null;
+}
+
+/** An action must be authorized against the persisted document branch, not a
+ * branch value supplied by the action itself. */
+function canAccessExistingDocumentBranch(data: AppState, branchId: string | undefined, actorId?: string): boolean {
+  return resolveDocumentBranch(data, branchId, actorId) !== null;
+}
+
+function defaultTenderAccount(data: AppState, method: PaymentMethod): TreasuryAccount | undefined {
+  const type = ({ cash: 'safe', card: 'bank', wallet: 'wallet' } as Partial<Record<PaymentMethod, TreasuryAccount['type']>>)[method];
+  return type ? data.treasuryAccounts.find(account => account.type === type && account.isActive && (!data.activeBranchId || !account.branchId || account.branchId === data.activeBranchId)) : undefined;
+}
+
+/** Validate and freeze tender evidence before a document enters the reducer. */
+function normalizeTenders(
+  data: AppState,
+  input: TenderAllocation[] | undefined,
+  paid: number,
+  method: PaymentMethod,
+  branchId: string | undefined,
+  createdBy: string,
+): TenderAllocation[] | null {
+  const fallbackMethod = method === 'credit' || method === 'installment' ? 'cash' : method;
+  const requested = input?.length
+    ? input
+    : paid > 0 ? [{ id: generateId('tnd'), accountId: defaultTenderAccount(data, fallbackMethod)?.id || null, accountName: '', method: fallbackMethod, amount: paid, createdAt: new Date().toISOString(), createdBy }] : [];
+  const normalized: TenderAllocation[] = [];
+  const ids = new Set<string>();
+  for (const tender of requested) {
+    const amount = round2(Number(tender.amount));
+    if (!Number.isFinite(amount) || amount <= 0 || tender.method === 'credit' || tender.method === 'installment') return null;
+    const account = data.treasuryAccounts.find(candidate => candidate.id === tender.accountId);
+    if (!account || !account.isActive || (branchId && account.branchId && account.branchId !== branchId) || ids.has(tender.id)) return null;
+    ids.add(tender.id);
+    normalized.push({
+      id: tender.id || generateId('tnd'), accountId: account.id, accountName: account.name,
+      method: tender.method, amount, createdAt: tender.createdAt || new Date().toISOString(),
+      createdBy: tender.createdBy || createdBy || 'System', reversesTenderId: tender.reversesTenderId,
+    });
+  }
+  const allocated = round2(normalized.reduce((sum, tender) => sum + tender.amount, 0));
+  // A legacy UI may still submit the old rows while raising the paid total.
+  // Preserve each old row and append a new, explicit default-account tender;
+  // reductions/refunds never mutate or remove an allocation.
+  if (allocated < round2(paid)) {
+    const account = defaultTenderAccount(data, fallbackMethod);
+    if (!account) return null;
+    normalized.push({ id: generateId('tnd'), accountId: account.id, accountName: account.name, method: fallbackMethod, amount: round2(paid - allocated), createdAt: new Date().toISOString(), createdBy: createdBy || 'System' });
+  }
+  return round2(normalized.reduce((sum, tender) => sum + tender.amount, 0)) === round2(paid) ? normalized : null;
+}
+
+function financialAccountsAreOpen(data: AppState, tenders: TenderAllocation[] | undefined): boolean {
+  return (tenders || []).every(tender => treasuryAccountIsOpen(data, data.treasuryAccounts.find(account => account.id === tender.accountId)));
+}
+
+function cashAvailableForSale(data: AppState, original: SaleInvoice): number {
+  if (documentStatus(original) === 'reversed') return 0;
+  const source = saleCollectionTenders(data, original);
+  const refunded = refundedBySourceTender(data, original);
+  return round2(source.reduce((sum, tender) => sum + Math.max(0, tender.amount - (refunded.get(tender.id) || 0)), 0));
+}
+
+function hasPostedSaleDescendants(data: AppState, saleId: string): boolean {
+  return (data.returns || []).some(document => document.originalInvoiceId === saleId)
+    || (data.exchanges || []).some(document => document.originalInvoiceId === saleId);
+}
+
+/** Reversing a receipt after stock has moved downstream corrupts perpetual inventory. */
+function hasPurchaseDownstreamDocuments(data: AppState, purchase: PurchaseInvoice): boolean {
+  const purchasedItemIds = new Set(purchase.items.map(item => item.itemId));
+  const overlaps = (lines: Array<{ itemId: string }>) => lines.some(line => purchasedItemIds.has(line.itemId));
+  const afterPurchase = (createdAt: string) => new Date(createdAt).getTime() >= new Date(purchase.createdAt).getTime();
+  return data.salesInvoices.some(sale => documentStatus(sale) === 'posted' && afterPurchase(sale.createdAt) && overlaps(sale.items))
+    || (data.returns || []).some(document => afterPurchase(document.createdAt) && overlaps(document.items))
+    || (data.exchanges || []).some(document => afterPurchase(document.createdAt) && (overlaps(document.returnedItems) || overlaps(document.newItems)));
 }
 
 // ─── Reducer ───────────────────────────────────────────────────
 
-function appReducer(state: AppContextState, action: Action): AppContextState {
+function isAutomaticSalePayment(transaction: Transaction, invoice: Pick<SaleInvoice, 'invoiceNumber'>): boolean {
+  return transaction.category === 'Sales'
+    && transaction.referenceNumber === invoice.invoiceNumber
+    && transaction.description === `Sale ${invoice.invoiceNumber}`;
+}
+
+function isAutomaticPurchasePayment(transaction: Transaction, invoice: Pick<PurchaseInvoice, 'invoiceNumber' | 'supplierName'>): boolean {
+  return transaction.category === 'Purchases'
+    && transaction.referenceNumber === invoice.invoiceNumber
+    && transaction.description === `Payment to ${invoice.supplierName} — PO ${invoice.invoiceNumber}`;
+}
+
+function isAutomaticAdvanceDisbursement(transaction: Transaction, advance: Pick<EmployeeAdvance, 'id' | 'employeeName'>): boolean {
+  return transaction.category === 'Advances'
+    && transaction.referenceNumber === advance.id
+    && transaction.description === `Advance to ${advance.employeeName}`;
+}
+
+function isAutomaticAdvanceRepayment(transaction: Transaction, advance: Pick<EmployeeAdvance, 'id' | 'employeeName'>): boolean {
+  return transaction.category === 'Advances'
+    && transaction.referenceNumber === advance.id
+    && transaction.description === `Advance Repayment from ${advance.employeeName}`;
+}
+
+function isAutomaticPayrollPayment(transaction: Transaction, payroll: Pick<PayrollRecord, 'id' | 'employeeName' | 'month' | 'year'>): boolean {
+  return transaction.category === 'Salaries'
+    && transaction.referenceNumber === payroll.id
+    && transaction.description === `Payroll for ${payroll.employeeName} (${payroll.month} ${payroll.year})`;
+}
+
+function isAutomaticReturnRefund(transaction: Transaction, invoice: Pick<ReturnInvoice, 'returnNumber'>): boolean {
+  return transaction.category === 'Returns'
+    && transaction.referenceNumber === invoice.returnNumber
+    && transaction.description === `Return ${invoice.returnNumber}`;
+}
+
+function isAutomaticExchangePayment(transaction: Transaction, invoice: Pick<ExchangeInvoice, 'exchangeNumber'>): boolean {
+  return transaction.category === 'Exchange'
+    && transaction.referenceNumber === invoice.exchangeNumber
+    && transaction.description === `Exchange ${invoice.exchangeNumber}`;
+}
+
+function isAutomaticCreditDebitNotePayment(transaction: Transaction, note: Pick<CreditDebitNote, 'number' | 'direction'>): boolean {
+  return transaction.category === 'Notes'
+    && transaction.referenceNumber === note.number
+    && transaction.description === `${note.direction === 'credit' ? 'Credit Note' : 'Debit Note'} ${note.number}`;
+}
+
+/** Automatic transaction rows are projections of their source document, not standalone editable cash entries. */
+export function isManagedFinancialTransaction(data: AppState, transaction: Transaction): boolean {
+  return data.salesInvoices.some(invoice => isAutomaticSalePayment(transaction, invoice))
+    || data.purchaseInvoices.some(invoice => isAutomaticPurchasePayment(transaction, invoice))
+    || (data.returns || []).some(invoice => isAutomaticReturnRefund(transaction, invoice))
+    || (data.exchanges || []).some(invoice => isAutomaticExchangePayment(transaction, invoice))
+    || data.employeeAdvances.some(advance => isAutomaticAdvanceDisbursement(transaction, advance) || isAutomaticAdvanceRepayment(transaction, advance))
+    || data.payrollRecords.some(payroll => isAutomaticPayrollPayment(transaction, payroll))
+    || (data.creditDebitNotes || []).some(note => isAutomaticCreditDebitNotePayment(transaction, note));
+}
+
+function normalizeEmployeeAdvance(input: EmployeeAdvance): EmployeeAdvance {
+  const amount = round2(Math.max(0, Number(input.amount) || 0));
+  const repaidAmount = round2(Math.min(amount, Math.max(0, Number(input.repaidAmount) || 0)));
+  const status: EmployeeAdvance['status'] = repaidAmount >= amount && amount > 0
+    ? 'repaid'
+    : repaidAmount > 0 ? 'partial' : 'pending';
+  return { ...input, amount, repaidAmount, status };
+}
+
+const TREASURY_TRANSACTION_TYPES = new Set<Transaction['type']>([
+  'income', 'expense', 'transfer_in', 'transfer_out', 'tax', 'cheque', 'loan', 'drawing', 'opening_balance',
+]);
+const TREASURY_ACCOUNT_TYPES = new Set<TreasuryAccount['type']>(['safe', 'bank', 'wallet']);
+
+function normalizeTreasuryAccount(input: TreasuryAccount): TreasuryAccount | null {
+  const name = input.name.trim().slice(0, 160);
+  const nameAr = input.nameAr.trim().slice(0, 160);
+  const balance = round2(Number(input.balance));
+  if (!name || !nameAr || !TREASURY_ACCOUNT_TYPES.has(input.type) || !Number.isFinite(balance) || balance < 0) return null;
+  return { ...input, name, nameAr, balance };
+}
+
+function normalizeTreasuryTransaction(data: AppState, input: Transaction): Transaction | null {
+  const amount = round2(Number(input.amount));
+  const account = data.treasuryAccounts.find(existing => existing.id === input.accountId);
+  const branchId = resolveDocumentBranch(data, input.branchId, input.createdById);
+  if (!account || branchId === null || (branchId && account.branchId && account.branchId !== branchId) || !Number.isFinite(amount) || amount <= 0 || !TREASURY_TRANSACTION_TYPES.has(input.type)) return null;
+  // اسم الحساب مشتق من البطاقة الفعلية، لا من نص قادم من import أو مزامنة.
+  return { ...input, amount, accountName: account.name, ...(branchId ? { branchId } : {}) };
+}
+
+function normalizePurchaseInvoice(data: AppState, input: PurchaseInvoice): PurchaseInvoice {
+  const supplier = data.suppliers.find(candidate => candidate.id === input.supplierId);
+  const items: PurchaseInvoice['items'] = [];
+  for (const requested of input.items) {
+    const source = data.items.find(item => item.id === requested.itemId);
+    const quantity = Number(requested.quantity);
+    if (!source || !Number.isFinite(quantity) || quantity <= 0) continue;
+    const unitPrice = round2(Math.max(0, Number(requested.unitPrice) || 0));
+    const discount = round2(Math.min(unitPrice * quantity, Math.max(0, Number(requested.discount) || 0)));
+    items.push({ ...requested, itemName: source.name, quantity, unitPrice, discount, total: round2(unitPrice * quantity - discount) });
+  }
+  const shippingCost = round2(Math.max(0, Number(input.shippingCost) || 0));
+  const extraCharges = (input.extraCharges || []).flatMap(charge => {
+    const amount = round2(Number(charge.amount));
+    return Number.isFinite(amount) && amount > 0
+      ? [{ ...charge, description: String(charge.description || '').slice(0, 300), amount }]
+      : [];
+  });
+  const subtotal = round2(items.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0));
+  const discount = round2(items.reduce((sum, item) => sum + item.discount, 0));
+  const total = round2(subtotal - discount + shippingCost + extraCharges.reduce((sum, charge) => sum + charge.amount, 0));
+  const requestedPaid = round2(Math.min(total, Math.max(0, Number(input.paid) || 0)));
+  const branchId = resolveDocumentBranch(data, input.branchId, input.createdById);
+  const previous = data.purchaseInvoices.find(invoice => invoice.id === input.id);
+  const tenderInput = previous && documentStatus(previous) === 'posted' && !previous.tenders?.length
+    ? [...purchasePaymentTenders(data, previous), ...(input.tenders || [])]
+    : input.tenders;
+  const tenders = branchId === null ? null : normalizeTenders(data, tenderInput, requestedPaid, 'cash', branchId, input.createdBy);
+  // An invalid injected tender/branch must never turn into a cash movement.
+  const paid = tenders ? requestedPaid : 0;
+  const remaining = round2(total - paid);
+  const paymentStatus: PurchaseInvoice['paymentStatus'] = remaining <= 0 ? 'paid' : paid > 0 ? 'partial' : 'unpaid';
+  return { ...input, lifecycleStatus: documentStatus(input), supplierId: supplier?.id || '', supplierName: supplier?.name || input.supplierName, items, subtotal, discount, shippingCost, extraCharges, total, paid, remaining, paymentStatus, ...(branchId ? { branchId } : {}), tenders: tenders || [] };
+}
+
+function normalizeSaleInvoice(data: AppState, input: SaleInvoice, previous?: SaleInvoice): SaleInvoice | null {
+  const hadItemLines = input.items.length > 0;
+  const availableStock = new Map(data.items.map(item => [item.id, Math.max(0, Number(item.stockQuantity) || 0)]));
+  // While editing, the old invoice is already deducted from inventory and is
+  // therefore available to be put back before applying the replacement lines.
+  previous?.items.forEach(item => availableStock.set(item.itemId, (availableStock.get(item.itemId) || 0) + Math.max(0, Number(item.quantity) || 0)));
+  const allowNegativeStock = data.sectorProfile?.allowNegativeStock === true;
+  const items: SaleItem[] = [];
+  for (const requested of input.items) {
+    const source = data.items.find(item => item.id === requested.itemId);
+    if (!source || (!source.isActive && !previous?.items.some(item => item.itemId === source.id))) continue;
+    const requestedQuantity = Number(requested.quantity);
+    if (!Number.isFinite(requestedQuantity) || requestedQuantity <= 0) continue;
+    const stock = availableStock.get(source.id) || 0;
+    const quantity = allowNegativeStock ? requestedQuantity : Math.min(requestedQuantity, stock);
+    if (quantity <= 0) continue;
+    const unitPrice = round2(Math.max(0, Number(requested.unitPrice) || 0));
+    const discount = round2(Math.min(unitPrice * quantity, Math.max(0, Number(requested.discount) || 0)));
+    availableStock.set(source.id, stock - quantity);
+    items.push({ ...requested, itemName: source.name, quantity, unitPrice, discount, total: round2(unitPrice * quantity - discount) });
+  }
+  const extraCharges = (input.extraCharges || []).flatMap(charge => {
+    const amount = round2(Number(charge.amount));
+    return Number.isFinite(amount) && amount > 0
+      ? [{ ...charge, description: String(charge.description || '').slice(0, 300), amount }]
+      : [];
+  });
+  const subtotal = hadItemLines ? round2(items.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0)) : round2(Math.max(0, Number(input.subtotal) || 0));
+  const lineDiscount = hadItemLines ? round2(items.reduce((sum, item) => sum + item.discount, 0)) : 0;
+  const customer = input.customerId ? data.customers.find(candidate => candidate.id === input.customerId) : undefined;
+  let loyaltyDiscount = 0;
+  let couponDiscount = 0;
+  if (previous && documentStatus(previous) === 'posted') {
+    loyaltyDiscount = previous.loyaltyDiscount || 0;
+    couponDiscount = previous.couponDiscount || 0;
+  } else {
+    try {
+      const eligibleSubtotal = round2(subtotal - lineDiscount);
+      if (input.loyaltyRedemptionPoints) {
+        if (!customer?.loyalty) return null;
+        loyaltyDiscount = redeemLoyaltyPoints(
+          { ...customer.loyalty, customerId: customer.id }, data.loyaltyTiers?.length ? data.loyaltyTiers : defaultLoyaltyTiers,
+          input.loyaltyRedemptionPoints, eligibleSubtotal, `sale-promo-${input.id}:redeem`, new Date().toISOString(),
+        ).discount;
+      }
+      if (input.couponId) {
+        const coupon = data.coupons?.find(candidate => candidate.id === input.couponId);
+        if (!customer || !coupon || coupon.code !== input.couponCode) return null;
+        couponDiscount = quoteCoupon(coupon, eligibleSubtotal - loyaltyDiscount, new Date().toISOString()).discount;
+      }
+    } catch { return null; }
+  }
+  const promotionDiscount = round2(loyaltyDiscount + couponDiscount);
+  const discount = hadItemLines ? round2(Math.min(subtotal, lineDiscount + promotionDiscount)) : round2(Math.min(subtotal, Math.max(0, Number(input.discount) || 0)));
+  const total = hadItemLines ? round2(subtotal - discount + extraCharges.reduce((sum, charge) => sum + charge.amount, 0)) : round2(Math.max(0, Number(input.total) || 0));
+  const previousBalance = round2(Number(input.previousBalance) || 0);
+  const amountDue = round2(Math.max(0, total + previousBalance));
+  const requestedPaid = round2(Math.min(amountDue, Math.max(0, Number(input.paid) || 0)));
+  const branchId = resolveDocumentBranch(data, input.branchId, input.createdById);
+  const tenderInput = previous && documentStatus(previous) === 'posted' && !previous.tenders?.length
+    ? [...saleCollectionTenders(data, previous), ...(input.tenders || [])]
+    : input.tenders;
+  const tenders = branchId === null ? null : normalizeTenders(data, tenderInput, requestedPaid, input.paymentMethod, branchId, input.createdBy);
+  const paid = tenders ? requestedPaid : 0;
+  const remaining = round2(amountDue - paid);
+  const paymentStatus: SaleInvoice['paymentStatus'] = remaining <= 0 ? 'paid' : paid > 0 ? 'partial' : 'credit';
+  return { ...input, loyaltyDiscount, couponDiscount, promotionOperationId: previous?.promotionOperationId, lifecycleStatus: documentStatus(input), customerId: customer ? customer.id : null, customerName: customer?.name || input.customerName, items, subtotal, discount, extraCharges, total, previousBalance, paid, remaining, paymentStatus, downPayment: paid, netAmount: remaining, ...(branchId ? { branchId } : {}), tenders: tenders || [] };
+}
+
+const defaultLoyaltyTiers: LoyaltyTier[] = [{ id: 'standard', name: 'Standard', minimumLifetimePoints: 0, earnPointsPerCurrency: 0.1, redeemCurrencyPerPoint: 1, maximumRedemptionPercent: 25 }];
+function applyPostedSalePromotions(data: AppState, sale: SaleInvoice, trustedActor?: User): AppState | null {
+  if (data.marginPolicy || sale.loyaltyDiscount || sale.couponDiscount) {
+    try {
+      const net = sale.subtotal - sale.items.reduce((sum, item) => sum + item.discount, 0);
+      const factor = net > 0 ? Math.max(0, net - (sale.loyaltyDiscount || 0) - (sale.couponDiscount || 0)) / net : 0;
+      // Approval names in a submitted invoice are not proof of authority.
+      const manager = trustedActor?.isActive && ['owner', 'admin', 'manager'].includes(trustedActor.role) ? trustedActor : undefined;
+      const approval = manager && sale.managerApprovedBy === manager.id && sale.managerApprovalReason?.trim() ? manager.id : undefined;
+      approveDiscountedCheckout(sale.items.map(item => ({ itemId: item.itemId, quantity: item.quantity, unitCost: item.unitCost || 0, listUnitPrice: item.unitPrice, requestedUnitPrice: (item.unitPrice - item.discount / item.quantity) * factor })), data.marginPolicy || { minimumMarginPercent: 0 }, approval);
+    } catch { return null; }
+  }
+  if (!sale.customerId || sale.promotionOperationId) return data;
+  const customer = data.customers.find(candidate => candidate.id === sale.customerId);
+  if (!customer || !canAccessExistingDocumentBranch(data, customer.branchId, sale.createdById)) return null;
+  const operationId = `sale-promo-${sale.id}`;
+  const tiers = data.loyaltyTiers?.length ? data.loyaltyTiers : defaultLoyaltyTiers;
+  let account: LoyaltyAccount = customer.loyalty
+    ? { ...customer.loyalty, customerId: customer.id, transactions: [...customer.loyalty.transactions] }
+    : { customerId: customer.id, points: 0, lifetimeEarnedPoints: 0, transactions: [] };
+  try {
+    if (sale.loyaltyRedemptionPoints) account = redeemLoyaltyPoints(account, tiers, sale.loyaltyRedemptionPoints, sale.subtotal, `${operationId}:redeem`, sale.createdAt).account;
+    if (sale.couponId) {
+      const coupon = (data.coupons || []).find(candidate => candidate.id === sale.couponId);
+      if (!coupon || coupon.code !== sale.couponCode) return null;
+      const consumed = consumeCoupon(coupon, `${operationId}:coupon`, new Date().toISOString());
+      data = { ...data, coupons: (data.coupons || []).map(candidate => candidate.id === coupon.id ? consumed : candidate) };
+    }
+    account = earnLoyaltyPoints(account, tiers, Math.max(0, sale.total), `${operationId}:earn`, sale.createdAt);
+  } catch { return null; }
+  const stamped = { ...sale, promotionOperationId: operationId, ...(trustedActor && sale.managerApprovedBy === trustedActor.id ? { managerApprovedAt: new Date().toISOString() } : {}) };
+  return {
+    ...data,
+    salesInvoices: data.salesInvoices.map(invoice => invoice.id === sale.id ? stamped : invoice),
+    customers: data.customers.map(candidate => candidate.id === customer.id ? { ...candidate, loyalty: { ...account, transactions: [...account.transactions] }, updatedAt: new Date().toISOString() } : candidate),
+    auditLogs: [{ id: generateId('audit'), action: 'sale.promotions_posted', entityType: 'SaleInvoice', entityId: sale.id, description: `Posted CRM promotions for sale ${sale.invoiceNumber}`, after: JSON.stringify({ loyaltyRedemptionPoints: sale.loyaltyRedemptionPoints || 0, couponCode: sale.couponCode, earnedPoints: account.transactions.at(-1)?.points || 0 }), createdAt: new Date().toISOString(), createdBy: sale.createdBy || 'System' }, ...(data.auditLogs || [])].slice(0, 1000),
+  };
+}
+
+function reverseSaleLoyalty(data: AppState, sale: SaleInvoice, operationId: string, full = false): AppState {
+  const customer = data.customers.find(candidate => candidate.id === sale.customerId);
+  if (!customer?.loyalty || !sale.promotionOperationId) return data;
+  const quantity = sale.items.reduce((sum, item) => sum + item.quantity, 0);
+  const value = sale.items.reduce((sum, item) => sum + item.total, 0);
+  const returned = new Map<string, number>();
+  [...data.returns, ...data.exchanges].filter(document => document.originalInvoiceId === sale.id).forEach(document => {
+    ('items' in document ? document.items : document.returnedItems).forEach(item => returned.set(item.itemId, (returned.get(item.itemId) || 0) + item.quantity));
+  });
+  let proportion = 0;
+  for (const item of sale.items) {
+    const count = Math.min(item.quantity, returned.get(item.itemId) || 0);
+    returned.set(item.itemId, Math.max(0, (returned.get(item.itemId) || 0) - count));
+    proportion += value > 0 ? item.total / value * count / item.quantity : count / quantity;
+  }
+  const loyalty = reverseLoyaltyForSale({ ...customer.loyalty, customerId: customer.id }, data.loyaltyTiers?.length ? data.loyaltyTiers : defaultLoyaltyTiers,
+    sale.promotionOperationId, full ? 1 : Math.min(1, proportion), operationId, new Date().toISOString());
+  return { ...data, customers: data.customers.map(candidate => candidate.id === customer.id ? { ...candidate, loyalty } : candidate) };
+}
+
+/** Missing status is the migration-safe representation of a historical posted document. */
+function documentStatus(document: Pick<SaleInvoice | PurchaseInvoice, 'lifecycleStatus'>): FinancialDocumentStatus {
+  return document.lifecycleStatus || 'posted';
+}
+
+function canTransitionDocument(from: FinancialDocumentStatus, to: FinancialDocumentStatus): boolean {
+  return (from === 'draft' && (to === 'draft' || to === 'approved'))
+    || (from === 'approved' && to === 'posted')
+    || (from === 'posted' && to === 'reversed');
+}
+
+/** A posted sale may only accept a later collection; its commercial content is frozen. */
+function isSafeSaleCollectionUpdate(original: SaleInvoice, candidate: SaleInvoice): boolean {
+  const allowed = new Set(['paid', 'remaining', 'paymentStatus', 'downPayment', 'netAmount', 'updatedAt', 'tenders']);
+  const originalFields = original as unknown as Record<string, unknown>;
+  if (!Object.entries(candidate).every(([key, value]) => allowed.has(key) || JSON.stringify(value) === JSON.stringify(originalFields[key]))) return false;
+  const previous = new Map((original.tenders || []).map(tender => [tender.id, tender]));
+  return (candidate.tenders || []).every(tender => !previous.has(tender.id) || JSON.stringify(tender) === JSON.stringify(previous.get(tender.id)));
+}
+
+function isSafePurchasePaymentUpdate(original: PurchaseInvoice, candidate: PurchaseInvoice): boolean {
+  const allowed = new Set(['paid', 'remaining', 'paymentStatus', 'tenders']);
+  const originalFields = original as unknown as Record<string, unknown>;
+  if (!Object.entries(candidate).every(([key, value]) => allowed.has(key) || JSON.stringify(value) === JSON.stringify(originalFields[key]))) return false;
+  const previous = new Map((original.tenders || []).map(tender => [tender.id, tender]));
+  return (candidate.tenders || []).every(tender => !previous.has(tender.id) || JSON.stringify(tender) === JSON.stringify(previous.get(tender.id)));
+}
+
+function appendDocumentAudit(data: AppState, action: string, entityType: 'sale_invoice' | 'purchase_invoice', entityId: string, description: string, createdBy: string): AppState {
+  const audit: AuditLogEntry = {
+    id: generateId('audit'), action, entityType, entityId, description,
+    createdAt: new Date().toISOString(), createdBy: createdBy || 'System',
+  };
+  return { ...data, auditLogs: [audit, ...(data.auditLogs || [])].slice(0, 1000) };
+}
+
+export function appReducer(state: AppContextState, action: Action, trustedActor?: User): AppContextState {
+  // Production supplies identity from AuthContext, never from an invoice or webhook.
+  if (trustedActor) {
+    if (!trustedActor.isActive && !['SET_MODULE', 'SET_STATE'].includes(action.type)) return state;
+    if ('payload' in action && action.payload && typeof action.payload === 'object' && !Array.isArray(action.payload)
+      && ['ADD_SALE', 'ADD_PURCHASE', 'ADD_RETURN', 'ADD_EXCHANGE', 'ADD_CUSTOMER', 'UPDATE_CUSTOMER', 'ADD_TRANSACTION', 'UPDATE_TRANSACTION'].includes(action.type)) {
+      action = { ...action, payload: { ...action.payload, createdById: trustedActor.id } } as Action;
+    }
+  }
   let newData: AppState;
 
   switch (action.type) {
@@ -132,6 +930,15 @@ function appReducer(state: AppContextState, action: Action): AppContextState {
 
     case 'SET_MODULE':
       return { ...state, ui: { ...state.ui, currentModule: action.payload } };
+
+    case 'SET_ACTIVE_BRANCH': {
+      const branchId = (typeof action.payload === 'string' ? action.payload : action.payload?.branchId) || undefined;
+      const actorId = typeof action.payload === 'object' && action.payload ? action.payload.actorId : undefined;
+      if (branchId && (!state.data.branches?.some(branch => branch.id === branchId && branch.isActive) || !hasBranchAccess(state.data, branchId, actorId))) return state;
+      newData = { ...state.data, activeBranchId: branchId };
+      saveState(newData);
+      return { ...state, data: newData };
+    }
 
     case 'ADD_ITEM':
       newData = { ...state.data, items: [...state.data.items, action.payload] };
@@ -144,30 +951,59 @@ function appReducer(state: AppContextState, action: Action): AppContextState {
       return { ...state, data: newData };
 
     case 'STOCK_RECEIPT':
-      newData = { ...state.data, items: applyStockDelta(state.data.items, action.payload.itemId, action.payload.quantity) };
+      newData = { ...state.data, items: adjustItemStock(state.data.items, action.payload.itemId, action.payload.quantity, false, MAIN_WAREHOUSE_ID) };
       saveState(newData);
       return { ...state, data: newData };
 
     case 'STOCK_ISSUE':
-      newData = { ...state.data, items: applyStockDelta(state.data.items, action.payload.itemId, -action.payload.quantity) };
+      newData = {
+        ...state.data,
+        items: adjustItemStock(
+          state.data.items,
+          action.payload.itemId,
+          -action.payload.quantity,
+          state.data.sectorProfile?.allowNegativeStock === true,
+          MAIN_WAREHOUSE_ID,
+        ),
+      };
       saveState(newData);
       return { ...state, data: newData };
 
     case 'STOCK_DAMAGE':
-      newData = { ...state.data, items: applyStockDelta(state.data.items, action.payload.itemId, -action.payload.quantity) };
+      newData = {
+        ...state.data,
+        items: adjustItemStock(
+          state.data.items,
+          action.payload.itemId,
+          -action.payload.quantity,
+          state.data.sectorProfile?.allowNegativeStock === true,
+          MAIN_WAREHOUSE_ID,
+        ),
+      };
       saveState(newData);
       return { ...state, data: newData };
 
     case 'STOCK_ADJUST': {
       const target = state.data.items.find(i => i.id === action.payload.itemId);
       if (!target) return state;
-      const newQty = Math.max(0, action.payload.newQuantity);
-      newData = { ...state.data, items: state.data.items.map(i => i.id === action.payload.itemId ? { ...i, stockQuantity: newQty } : i) };
+      const newQty = state.data.sectorProfile?.allowNegativeStock === true
+        ? round2(action.payload.newQuantity)
+        : Math.max(0, round2(action.payload.newQuantity));
+      const delta = round2(newQty - (Number(target.stockQuantity) || 0));
+      newData = {
+        ...state.data,
+        items: state.data.items.map(i =>
+          i.id === action.payload.itemId
+            ? { ...i, stockQuantity: newQty, stockByWarehouse: syncItemStockByWarehouse(i, delta, MAIN_WAREHOUSE_ID) }
+            : i,
+        ),
+      };
       saveState(newData);
       return { ...state, data: newData };
     }
 
     case 'DELETE_ITEM':
+      if (hasItemReferences(state.data, action.payload)) return state;
       newData = { ...state.data, items: state.data.items.filter(i => i.id !== action.payload) };
       saveState(newData);
       return { ...state, data: newData };
@@ -198,175 +1034,335 @@ function appReducer(state: AppContextState, action: Action): AppContextState {
       return { ...state, data: newData };
 
     case 'DELETE_SUPPLIER':
+      if (hasSupplierReferences(state.data, action.payload)) return state;
       newData = { ...state.data, suppliers: state.data.suppliers.filter(s => s.id !== action.payload) };
       saveState(newData);
       return { ...state, data: newData };
 
     case 'ADD_CUSTOMER':
-      newData = { ...state.data, customers: [...state.data.customers, action.payload] };
+      if (state.data.customers.some(customer => customer.id === action.payload.id)) return state;
+      if (resolveDocumentBranch(state.data, action.payload.branchId, action.payload.createdById) === null) return state;
+      newData = { ...state.data, customers: [...state.data.customers, { ...action.payload, balance: 0, loyalty: undefined, giftCardBalance: 0, storeCreditBalance: 0, segmentIds: [] }] };
       saveState(newData);
       return { ...state, data: newData };
 
-    case 'UPDATE_CUSTOMER':
-      newData = { ...state.data, customers: state.data.customers.map(c => c.id === action.payload.id ? action.payload : c) };
+    case 'UPDATE_CUSTOMER': {
+      const original = state.data.customers.find(customer => customer.id === action.payload.id);
+      if (!original || !canAccessExistingDocumentBranch(state.data, original.branchId, action.payload.createdById)
+        || action.payload.branchId !== original.branchId) return state;
+      newData = { ...state.data, customers: state.data.customers.map(c => c.id === original.id ? { ...action.payload, balance: original.balance, loyalty: original.loyalty, giftCardBalance: original.giftCardBalance, storeCreditBalance: original.storeCreditBalance, segmentIds: original.segmentIds } : c) };
       saveState(newData);
       return { ...state, data: newData };
+    }
 
     case 'DELETE_CUSTOMER':
+      if (hasCustomerReferences(state.data, action.payload)) return state;
       newData = { ...state.data, customers: state.data.customers.filter(c => c.id !== action.payload) };
       saveState(newData);
       return { ...state, data: newData };
 
     case 'ADD_SALE': {
-      newData = { ...state.data, salesInvoices: [...state.data.salesInvoices, action.payload] };
-      // Update item stock
-      action.payload.items.forEach(soldItem => {
-        newData.items = newData.items.map(item =>
-          item.id === soldItem.itemId
-            ? { ...item, stockQuantity: Math.max(0, item.stockQuantity - soldItem.quantity) }
-            : item
-        );
+      if (state.data.salesInvoices.some(invoice => invoice.id === action.payload.id || invoice.invoiceNumber === action.payload.invoiceNumber)) return state;
+      if (resolveDocumentBranch(state.data, action.payload.branchId, action.payload.createdById) === null) return state;
+      const normalized = normalizeSaleInvoice(state.data, action.payload);
+      if (!normalized) return state;
+      if (action.payload.items.length > 0 && normalized.items.length === 0) return state;
+      const sale = snapshotSaleCosts(state.data, normalized);
+      if (sale.lifecycleStatus === 'reversed') return state;
+      const submittedSalePaid = round2(Math.min(Math.max(0, Number(action.payload.paid) || 0), sale.total + (sale.previousBalance || 0)));
+      if (sale.paid !== submittedSalePaid || (sale.paid > 0 && !financialAccountsAreOpen(state.data, sale.tenders))) return state;
+      if (sale.lifecycleStatus !== 'posted') {
+        newData = { ...state.data, salesInvoices: [...state.data.salesInvoices, sale] };
+        newData = appendDocumentAudit(newData, sale.lifecycleStatus === 'approved' ? 'APPROVE' : 'CREATE_DRAFT', 'sale_invoice', sale.id, `Sale ${sale.invoiceNumber} ${sale.lifecycleStatus}`, sale.createdBy);
+        saveState(newData);
+        return { ...state, data: newData };
+      }
+      newData = { ...state.data, salesInvoices: [...state.data.salesInvoices, sale] };
+      const promotedData = applyPostedSalePromotions(newData, sale, trustedActor);
+      if (!promotedData) return state;
+      newData = promotedData;
+      // Update item stock (honoring allowNegativeStock & keeping stockByWarehouse synced)
+      const allowNegativeStock = newData.sectorProfile?.allowNegativeStock === true;
+      sale.items.forEach(soldItem => {
+        newData.items = adjustItemStock(newData.items, soldItem.itemId, -soldItem.quantity, allowNegativeStock, MAIN_WAREHOUSE_ID);
       });
       // Update treasury
-      if (action.payload.paymentMethod !== 'credit' && action.payload.paid > 0) {
-        const accTypeMap: Record<string, string> = { cash: 'safe', card: 'bank', wallet: 'wallet' };
-        const targetType = accTypeMap[action.payload.paymentMethod] || 'safe';
-        let account = newData.treasuryAccounts.find(a => a.type === targetType);
-        if (!account) {
-          console.warn(`Account type ${targetType} not found, falling back to safe`);
-          account = newData.treasuryAccounts.find(a => a.type === 'safe');
-        }
-        if (account) {
-          newData.treasuryAccounts = newData.treasuryAccounts.map(a =>
-            a.id === account!.id ? { ...a, balance: a.balance + action.payload.paid } : a
-          );
-          // Add transaction
-          newData.transactions = [...newData.transactions, {
-            id: generateId('tr'),
-            accountId: account.id,
-            accountName: account.name,
-            type: 'income',
-            amount: action.payload.paid,
-            description: `Sale ${action.payload.invoiceNumber}`,
-            referenceNumber: action.payload.invoiceNumber,
-            category: 'Sales',
-            date: new Date().toISOString().split('T')[0],
-            createdAt: new Date().toISOString(),
-            createdBy: 'System',
-          }];
-        }
+      const saleStamp = sale.postedAt || sale.createdAt || new Date().toISOString();
+      const saleDate = saleStamp.slice(0, 10);
+      for (const tender of sale.tenders || []) {
+        const account = newData.treasuryAccounts.find(candidate => candidate.id === tender.accountId)!;
+        newData.treasuryAccounts = newData.treasuryAccounts.map(candidate => candidate.id === account.id ? { ...candidate, balance: round2(candidate.balance + tender.amount) } : candidate);
+        newData.transactions = [...newData.transactions, { id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'income', amount: tender.amount, description: `Sale ${sale.invoiceNumber}`, referenceNumber: sale.invoiceNumber, category: 'Sales', date: saleDate, createdAt: saleStamp, createdBy: sale.createdBy || 'System', branchId: sale.branchId, tenderId: tender.id }];
       }
       newData = recalcCustomerBalances(newData);
+      const saleTaxAmt = round2(Math.min(sale.total, Math.max(0, Number(sale.taxAmount) || 0)));
+      const netSalesRevenue = round2(sale.total - saleTaxAmt);
+      const arDelta = round2(sale.total - sale.paid);
+      const saleCogs = round2(sale.items.reduce((sum, item) => sum + item.quantity * (item.unitCost ?? 0), 0));
+      const saleJournalLines: JournalLine[] = [
+        ...tenderJournalLines(sale.tenders, 'debit', `Sale ${sale.invoiceNumber}`),
+        ...(arDelta > 0 ? [{ accountId: 'acc-receivable', accountName: 'Accounts Receivable', accountNameAr: 'الذمم المدينة (العملاء)', debit: arDelta, credit: 0, memo: `Sale ${sale.invoiceNumber}` }] : []),
+        ...(arDelta < 0 ? [{ accountId: 'acc-receivable', accountName: 'Accounts Receivable', accountNameAr: 'الذمم المدينة (العملاء)', debit: 0, credit: Math.abs(arDelta), memo: `Prior Balance Settled — Sale ${sale.invoiceNumber}` }] : []),
+        ...(netSalesRevenue > 0 ? [{ accountId: 'acc-sales-revenue', accountName: 'Sales Revenue', accountNameAr: 'إيرادات المبيعات', debit: 0, credit: netSalesRevenue, memo: `Sale ${sale.invoiceNumber}` }] : []),
+        ...(saleTaxAmt > 0 ? [{ accountId: 'acc-vat-output', accountName: 'VAT Output Liability', accountNameAr: 'ضريبة القيمة المضافة المستحقة', debit: 0, credit: saleTaxAmt, memo: `VAT — Sale ${sale.invoiceNumber}` }] : []),
+        ...(saleCogs > 0 ? [
+          { accountId: 'acc-cogs', accountName: 'Cost of Goods Sold', accountNameAr: 'تكلفة البضاعة المباعة', debit: saleCogs, credit: 0, memo: `COGS — Sale ${sale.invoiceNumber}` },
+          { accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: 0, credit: saleCogs, memo: `Inventory Out — Sale ${sale.invoiceNumber}` },
+        ] : []),
+      ];
+      newData = safePostJournal(newData, {
+        sourceType: 'sale',
+        sourceId: sale.id,
+        description: `Sale ${sale.invoiceNumber}`,
+        date: saleDate,
+        createdBy: sale.createdBy || 'System',
+        lines: saleJournalLines,
+      });
       saveState(newData);
       return { ...state, data: newData };
     }
 
     case 'UPDATE_SALE': {
-      const oldInv = state.data.salesInvoices.find(s => s.id === action.payload.id);
-      newData = { ...state.data, salesInvoices: state.data.salesInvoices.map(s => s.id === action.payload.id ? action.payload : s) };
-      if (oldInv) {
-        // مطابقة المخزون: إرجاع كميات الفاتورة القديمة ثم خصم كميات الجديدة
-        const delta = new Map<string, number>();
-        oldInv.items.forEach(it => delta.set(it.itemId, (delta.get(it.itemId) ?? 0) + it.quantity));
-        action.payload.items.forEach(it => delta.set(it.itemId, (delta.get(it.itemId) ?? 0) - it.quantity));
-        delta.forEach((d, itemId) => { if (d !== 0) newData.items = applyStockDelta(newData.items, itemId, d); });
-        // مطابقة الخزينة بفرق المدفوع
-        if (oldInv.paymentMethod !== 'credit' && oldInv.paid > 0) {
-          const accTypeMap: Record<string, string> = { cash: 'safe', card: 'bank', wallet: 'wallet' };
-          const oldTargetType = accTypeMap[oldInv.paymentMethod] || 'safe';
-          const oldAccount = newData.treasuryAccounts.find(a => a.type === oldTargetType) || newData.treasuryAccounts.find(a => a.type === 'safe');
-          if (oldAccount) {
-            newData.treasuryAccounts = newData.treasuryAccounts.map(a => a.id === oldAccount!.id ? { ...a, balance: a.balance - oldInv.paid } : a);
-          }
+      const oldInv = state.data.salesInvoices.find(s => s.id === action.payload.id)!;
+      if (!oldInv) return state;
+      if (!canAccessExistingDocumentBranch(state.data, oldInv.branchId, trustedActor?.id || action.payload.createdById)) return state;
+      if (resolveDocumentBranch(state.data, action.payload.branchId, trustedActor?.id || action.payload.createdById) === null) return state;
+      const normalized = normalizeSaleInvoice(state.data, action.payload, oldInv);
+      if (!normalized) return state;
+      if (action.payload.items.length > 0 && normalized.items.length === 0) return state;
+      const from = documentStatus(oldInv);
+      const to = documentStatus(normalized);
+      if (from === 'posted' && to === 'posted' && isSafeSaleCollectionUpdate({ ...oldInv, lifecycleStatus: 'posted' }, { ...action.payload, lifecycleStatus: documentStatus(action.payload) })) {
+        const sale = snapshotSaleCosts(state.data, normalized, oldInv);
+        const difference = round2(sale.paid - oldInv.paid);
+        const effectiveRemaining = getInvoiceEffectiveRemaining(state.data, oldInv);
+        const submittedSalePaid = round2(Math.min(Math.max(0, Number(action.payload.paid) || 0), sale.total + (sale.previousBalance || 0)));
+        if (sale.paid !== submittedSalePaid || difference < 0 || difference > effectiveRemaining || !financialAccountsAreOpen(state.data, sale.tenders)) return state;
+        const oldTenderIds = new Set(saleCollectionTenders(state.data, oldInv).map(tender => tender.id));
+        const addedTenders = (sale.tenders || []).filter(tender => !oldTenderIds.has(tender.id));
+        if (round2(addedTenders.reduce((sum, tender) => sum + tender.amount, 0)) !== difference) return state;
+        newData = { ...state.data, salesInvoices: state.data.salesInvoices.map(invoice => invoice.id === oldInv.id ? sale : invoice) };
+        const collectionStamp = new Date().toISOString();
+        for (const tender of addedTenders) {
+          const account = newData.treasuryAccounts.find(item => item.id === tender.accountId)!;
+          newData.treasuryAccounts = newData.treasuryAccounts.map(item => item.id === account.id ? { ...item, balance: round2(item.balance + tender.amount) } : item);
+          newData.transactions = [...newData.transactions, { id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'income', amount: tender.amount, description: `Sale ${sale.invoiceNumber}`, referenceNumber: sale.invoiceNumber, category: 'Sales', date: collectionStamp.slice(0, 10), createdAt: collectionStamp, createdBy: sale.createdBy || 'System', branchId: sale.branchId, tenderId: tender.id }];
         }
-        if (action.payload.paymentMethod !== 'credit' && action.payload.paid > 0) {
-          const accTypeMap: Record<string, string> = { cash: 'safe', card: 'bank', wallet: 'wallet' };
-          const newTargetType = accTypeMap[action.payload.paymentMethod] || 'safe';
-          const newAccount = newData.treasuryAccounts.find(a => a.type === newTargetType) || newData.treasuryAccounts.find(a => a.type === 'safe');
-          if (newAccount) {
-            newData.treasuryAccounts = newData.treasuryAccounts.map(a => a.id === newAccount!.id ? { ...a, balance: a.balance + action.payload.paid } : a);
-          }
+        newData = recalcCustomerBalances(newData);
+        if (difference > 0) {
+          newData = safePostJournal(newData, {
+            sourceType: 'payment',
+            sourceId: oldInv.id,
+            description: `Collection for Sale ${oldInv.invoiceNumber}`,
+            date: collectionStamp.slice(0, 10),
+            createdBy: sale.createdBy || 'System',
+            lines: [
+              ...tenderJournalLines(addedTenders, 'debit', `Collection — Sale ${oldInv.invoiceNumber}`),
+              { accountId: 'acc-receivable', accountName: 'Accounts Receivable', accountNameAr: 'الذمم المدينة (العملاء)', debit: 0, credit: difference, memo: `Collection — Sale ${oldInv.invoiceNumber}` },
+            ],
+          });
         }
+        newData = appendDocumentAudit(newData, 'COLLECTION', 'sale_invoice', oldInv.id, `Collected ${difference} for posted sale ${oldInv.invoiceNumber}`, sale.createdBy);
+        saveState(newData);
+        return { ...state, data: newData };
+      }
+      if (!canTransitionDocument(from, to)) return state;
+      if (from === 'draft' && to !== 'posted') {
+        newData = { ...state.data, salesInvoices: state.data.salesInvoices.map(invoice => invoice.id === oldInv.id ? normalized : invoice) };
+        newData = appendDocumentAudit(newData, to === 'approved' ? 'APPROVE' : 'UPDATE_DRAFT', 'sale_invoice', oldInv.id, `Sale ${oldInv.invoiceNumber} ${to}`, normalized.createdBy);
+        saveState(newData);
+        return { ...state, data: newData };
+      }
+      if (from === 'approved' && to === 'posted') {
+        const posted = { ...normalized, postedAt: normalized.postedAt || new Date().toISOString(), postedBy: normalized.postedBy || normalized.createdBy };
+        const withoutDraft = { ...state, data: { ...state.data, salesInvoices: state.data.salesInvoices.filter(invoice => invoice.id !== oldInv.id) } };
+        const result = appReducer(withoutDraft, { type: 'ADD_SALE', payload: posted }, trustedActor);
+        if (result === withoutDraft) return state;
+        const data = appendDocumentAudit(result.data, 'POST', 'sale_invoice', oldInv.id, `Sale ${oldInv.invoiceNumber} posted`, posted.postedBy || posted.createdBy);
+        saveState(data);
+        return { ...result, data };
+      }
+      // A reversal keeps the original document and its posting evidence, then applies its exact inverse.
+      if (hasPostedSaleDescendants(state.data, oldInv.id)) return state;
+      const reversalTenders = saleCollectionTenders(state.data, oldInv);
+      if (oldInv.paid > 0 && !financialAccountsAreOpen(state.data, reversalTenders)) return state;
+      const now = new Date().toISOString();
+      const reversed = { ...oldInv, lifecycleStatus: 'reversed' as const, reversedAt: now, reversedBy: normalized.reversedBy || normalized.createdBy || 'System', reversalReason: String(normalized.reversalReason || '').slice(0, 500), reversalOf: oldInv.id };
+      newData = { ...state.data, salesInvoices: state.data.salesInvoices.map(invoice => invoice.id === oldInv.id ? reversed : invoice) };
+      newData = reverseSaleLoyalty(newData, oldInv, `sale-reversal:${oldInv.id}`, true);
+      oldInv.items.forEach(item => {
+        const existingItem = newData.items.find(candidate => candidate.id === item.itemId);
+        const unitCost = item.unitCost ?? (existingItem ? getInventoryUnitCost(existingItem) : 0);
+        newData.items = applyWeightedAverageReceipt(newData.items, item.itemId, item.quantity, unitCost, MAIN_WAREHOUSE_ID);
+      });
+      for (const tender of reversalTenders) {
+        const account = newData.treasuryAccounts.find(item => item.id === tender.accountId)!;
+        newData.treasuryAccounts = newData.treasuryAccounts.map(item => item.id === account.id ? { ...item, balance: round2(item.balance - tender.amount) } : item);
+        newData.transactions = [...newData.transactions, { id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'expense', amount: tender.amount, description: `Reversal of sale ${oldInv.invoiceNumber}`, referenceNumber: `REV-SALE-${oldInv.id}`, category: 'Sales reversal', date: now.slice(0, 10), createdAt: now, createdBy: reversed.reversedBy, branchId: oldInv.branchId, tenderId: tender.id }];
       }
       newData = recalcCustomerBalances(newData);
+      const revTaxAmt = round2(Math.min(oldInv.total, Math.max(0, Number(oldInv.taxAmount) || 0)));
+      const revNetRevenue = round2(oldInv.total - revTaxAmt);
+      const revArDelta = round2(oldInv.total - oldInv.paid);
+      const revCogs = round2(oldInv.items.reduce((sum, item) => sum + item.quantity * (item.unitCost ?? 0), 0));
+      newData = safePostJournal(newData, {
+        sourceType: 'sale',
+        sourceId: `rev:${oldInv.id}`,
+        description: `Reversal of Sale ${oldInv.invoiceNumber}`,
+        date: now.slice(0, 10),
+        createdBy: reversed.reversedBy,
+        lines: [
+          ...(revNetRevenue > 0 ? [{ accountId: 'acc-sales-revenue', accountName: 'Sales Revenue', accountNameAr: 'إيرادات المبيعات', debit: revNetRevenue, credit: 0, memo: `Reversal — Sale ${oldInv.invoiceNumber}` }] : []),
+          ...(revTaxAmt > 0 ? [{ accountId: 'acc-vat-output', accountName: 'VAT Output Liability', accountNameAr: 'ضريبة القيمة المضافة المستحقة', debit: revTaxAmt, credit: 0, memo: `VAT Reversal — Sale ${oldInv.invoiceNumber}` }] : []),
+          ...(revArDelta < 0 ? [{ accountId: 'acc-receivable', accountName: 'Accounts Receivable', accountNameAr: 'الذمم المدينة (العملاء)', debit: Math.abs(revArDelta), credit: 0, memo: `AR Reversal — Sale ${oldInv.invoiceNumber}` }] : []),
+          ...tenderJournalLines(reversalTenders, 'credit', `Reversal — Sale ${oldInv.invoiceNumber}`),
+          ...(revArDelta > 0 ? [{ accountId: 'acc-receivable', accountName: 'Accounts Receivable', accountNameAr: 'الذمم المدينة (العملاء)', debit: 0, credit: revArDelta, memo: `AR Reversal — Sale ${oldInv.invoiceNumber}` }] : []),
+          ...(revCogs > 0 ? [
+            { accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: revCogs, credit: 0, memo: `Inventory Return — Sale ${oldInv.invoiceNumber}` },
+            { accountId: 'acc-cogs', accountName: 'Cost of Goods Sold', accountNameAr: 'تكلفة البضاعة المباعة', debit: 0, credit: revCogs, memo: `COGS Reversal — Sale ${oldInv.invoiceNumber}` },
+          ] : []),
+        ],
+      });
+      newData = appendDocumentAudit(newData, 'REVERSE', 'sale_invoice', oldInv.id, `Sale ${oldInv.invoiceNumber} reversed: ${reversed.reversalReason || 'No reason supplied'}`, reversed.reversedBy);
       saveState(newData);
       return { ...state, data: newData };
     }
 
     case 'DELETE_SALE': {
       const inv = state.data.salesInvoices.find(s => s.id === action.payload);
+      if (!inv || documentStatus(inv) !== 'draft') return state;
       newData = { ...state.data, salesInvoices: state.data.salesInvoices.filter(s => s.id !== action.payload) };
-      if (inv) {
-        // إرجاع المخزون
-        inv.items.forEach(it => { newData.items = applyStockDelta(newData.items, it.itemId, it.quantity); });
-        // عكس المدفوع من الخزينة
-        if (inv.paymentMethod !== 'credit' && (inv.paid || 0) > 0) {
-          const accTypeMap: Record<string, string> = { cash: 'safe', card: 'bank', wallet: 'wallet' };
-          const targetType = accTypeMap[inv.paymentMethod] || 'safe';
-          const account = newData.treasuryAccounts.find(a => a.type === targetType) || newData.treasuryAccounts.find(a => a.type === 'safe');
-          if (account) {
-            newData.treasuryAccounts = newData.treasuryAccounts.map(a => a.id === account!.id ? { ...a, balance: a.balance - inv.paid } : a);
-          }
-        }
-      }
-      newData = recalcCustomerBalances(newData);
+      // Drafts have never touched inventory, receivables, or treasury. Deleting
+      // one is therefore a document-only operation.
+      newData = appendDocumentAudit(newData, 'DELETE_DRAFT', 'sale_invoice', inv.id, `Sale draft ${inv.invoiceNumber} deleted`, inv.createdBy);
       saveState(newData);
       return { ...state, data: newData };
     }
 
     case 'ADD_RETURN': {
-      const r = action.payload;
+      if (state.data.returns.some(document => document.id === action.payload.id || document.returnNumber === action.payload.returnNumber)) return state;
+      let r = normalizeReturnInvoice(state.data, action.payload);
+      if (r.items.length === 0) return state;
+      const returnOriginal = r.originalInvoiceId ? state.data.salesInvoices.find(invoice => invoice.id === r.originalInvoiceId) : undefined;
+      const returnBranchId = returnOriginal?.branchId || resolveDocumentBranch(state.data, r.branchId, r.createdById);
+      if (returnBranchId === null || (returnOriginal && !canAccessExistingDocumentBranch(state.data, returnOriginal.branchId, r.createdById)) || (returnOriginal?.branchId && r.branchId && r.branchId !== returnOriginal.branchId)) return state;
+      r = { ...r, ...(returnBranchId ? { branchId: returnBranchId } : {}) };
       newData = { ...state.data, returns: [...(state.data.returns || []), r] };
+      if (returnOriginal) newData = reverseSaleLoyalty(newData, returnOriginal, `return-loyalty:${r.id}`);
       // المرتجع يعيد الأصناف إلى المخزون
-      r.items.forEach(it => { newData.items = applyStockDelta(newData.items, it.itemId, it.quantity); });
-      // استرداد نقدي من الخزينة
-      const safe = newData.treasuryAccounts.find(a => a.type === 'safe');
-      if (safe && r.refund) {
-        newData.treasuryAccounts = newData.treasuryAccounts.map(a => a.id === safe.id ? { ...a, balance: a.balance - r.refund } : a);
+      r.items.forEach(it => {
+        const existingItem = newData.items.find(candidate => candidate.id === it.itemId);
+        const unitCost = it.unitCost ?? (existingItem ? getInventoryUnitCost(existingItem) : 0);
+        newData.items = applyWeightedAverageReceipt(newData.items, it.itemId, it.quantity, unitCost, MAIN_WAREHOUSE_ID);
+      });
+      // Refund only into the account that collected the original sale. A card
+      // or wallet receipt must never drain the physical safe.
+      if (r.refund > 0 && round2((r.refundTenders || []).reduce((sum, tender) => sum + tender.amount, 0)) !== r.refund) return state;
+      if ((r.refundTenders || []).some(tender => !treasuryAccountIsOpen(state.data, state.data.treasuryAccounts.find(account => account.id === tender.accountId)))) return state;
+      const returnStamp = r.createdAt || new Date().toISOString();
+      for (const tender of r.refundTenders || []) {
+        const account = newData.treasuryAccounts.find(candidate => candidate.id === tender.accountId);
+        if (!account) return state;
+        newData.treasuryAccounts = newData.treasuryAccounts.map(candidate => candidate.id === account.id ? { ...candidate, balance: round2(candidate.balance - tender.amount) } : candidate);
         newData.transactions = [...newData.transactions, {
-          id: generateId('tr'),
-          accountId: safe.id,
-          accountName: safe.name,
-          type: 'expense',
-          amount: r.refund,
-          description: `Return ${r.returnNumber}`,
-          referenceNumber: r.returnNumber,
-          category: 'Returns',
-          date: new Date().toISOString().split('T')[0],
-          createdAt: new Date().toISOString(),
-          createdBy: r.createdBy || 'System',
+          id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'expense', amount: tender.amount,
+          description: `Return ${r.returnNumber}`, referenceNumber: r.returnNumber, category: 'Returns', date: returnStamp.slice(0, 10),
+          createdAt: returnStamp, createdBy: r.createdBy || 'System', branchId: r.branchId, tenderId: tender.id,
         }];
       }
       newData = recalcCustomerBalances(newData);
+      const returnArCredit = round2(Math.max(0, r.total - r.refund));
+      const returnCogs = round2(r.items.reduce((sum, it) => sum + it.quantity * (it.unitCost ?? 0), 0));
+      newData = safePostJournal(newData, {
+        sourceType: 'return',
+        sourceId: r.id,
+        description: `Sales Return ${r.returnNumber}`,
+        date: returnStamp.slice(0, 10),
+        createdBy: r.createdBy || 'System',
+        lines: [
+          ...(r.total > 0 ? [{ accountId: 'acc-sales-returns', accountName: 'Sales Returns', accountNameAr: 'مردودات المبيعات', debit: r.total, credit: 0, memo: `Return ${r.returnNumber}` }] : []),
+          ...tenderJournalLines(r.refundTenders, 'credit', `Refund — Return ${r.returnNumber}`),
+          ...(returnArCredit > 0 ? [{ accountId: 'acc-receivable', accountName: 'Accounts Receivable', accountNameAr: 'الذمم المدينة (العملاء)', debit: 0, credit: returnArCredit, memo: `Credit — Return ${r.returnNumber}` }] : []),
+          ...(returnCogs > 0 ? [
+            { accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: returnCogs, credit: 0, memo: `Inventory Return — ${r.returnNumber}` },
+            { accountId: 'acc-cogs', accountName: 'Cost of Goods Sold', accountNameAr: 'تكلفة البضاعة المباعة', debit: 0, credit: returnCogs, memo: `COGS Return — ${r.returnNumber}` },
+          ] : []),
+        ],
+      });
       saveState(newData);
       return { ...state, data: newData };
     }
 
     case 'ADD_EXCHANGE': {
-      const ex = action.payload;
+      if (state.data.exchanges.some(document => document.id === action.payload.id || document.exchangeNumber === action.payload.exchangeNumber)) return state;
+      let ex = normalizeExchangeInvoice(state.data, action.payload);
+      if (ex.returnedItems.length === 0 && ex.newItems.length === 0) return state;
+      const exchangeOriginal = ex.originalInvoiceId ? state.data.salesInvoices.find(invoice => invoice.id === ex.originalInvoiceId) : undefined;
+      const exchangeBranchId = exchangeOriginal?.branchId || resolveDocumentBranch(state.data, ex.branchId, ex.createdById);
+      if (exchangeBranchId === null || (exchangeOriginal && !canAccessExistingDocumentBranch(state.data, exchangeOriginal.branchId, ex.createdById)) || (exchangeOriginal?.branchId && ex.branchId && ex.branchId !== exchangeOriginal.branchId)) return state;
+      ex = { ...ex, ...(exchangeBranchId ? { branchId: exchangeBranchId } : {}) };
       newData = { ...state.data, exchanges: [...(state.data.exchanges || []), ex] };
+      if (exchangeOriginal) newData = reverseSaleLoyalty(newData, exchangeOriginal, `exchange-loyalty:${ex.id}`);
       // الأصناف المرتجعة تعود للمخزون، والجديدة تُخصم
-      ex.returnedItems.forEach(it => { newData.items = applyStockDelta(newData.items, it.itemId, it.quantity); });
-      ex.newItems.forEach(it => { newData.items = applyStockDelta(newData.items, it.itemId, -it.quantity); });
-      // فرق السعر المدفوع نقدًا (موجب = دخل، سالب = استرداد)
-      const safe = newData.treasuryAccounts.find(a => a.type === 'safe');
-      if (safe && ex.paid) {
-        newData.treasuryAccounts = newData.treasuryAccounts.map(a => a.id === safe.id ? { ...a, balance: a.balance + ex.paid } : a);
-        newData.transactions = [...newData.transactions, {
-          id: generateId('tr'),
-          accountId: safe.id,
-          accountName: safe.name,
-          type: ex.paid >= 0 ? 'income' : 'expense',
-          amount: Math.abs(ex.paid),
-          description: `Exchange ${ex.exchangeNumber}`,
-          referenceNumber: ex.exchangeNumber,
-          category: 'Exchange',
-          date: new Date().toISOString().split('T')[0],
-          createdAt: new Date().toISOString(),
-          createdBy: ex.createdBy || 'System',
-        }];
+      const exchangeAllowNegative = newData.sectorProfile?.allowNegativeStock === true;
+      ex.returnedItems.forEach(it => {
+        const existingItem = newData.items.find(candidate => candidate.id === it.itemId);
+        const unitCost = it.unitCost ?? (existingItem ? getInventoryUnitCost(existingItem) : 0);
+        newData.items = applyWeightedAverageReceipt(newData.items, it.itemId, it.quantity, unitCost, MAIN_WAREHOUSE_ID);
+      });
+      const newExCogs = round2(ex.newItems.reduce((sum, it) => {
+        const existingItem = newData.items.find(candidate => candidate.id === it.itemId);
+        return sum + it.quantity * (it.unitCost ?? (existingItem ? getInventoryUnitCost(existingItem) : 0));
+      }, 0));
+      ex.newItems.forEach(it => { newData.items = adjustItemStock(newData.items, it.itemId, -it.quantity, exchangeAllowNegative, MAIN_WAREHOUSE_ID); });
+      // A positive difference is a new cash collection. A negative difference
+      // is refunded only from the original collection account.
+      const exStamp = ex.createdAt || new Date().toISOString();
+      let exchangeInSafe: TreasuryAccount | undefined;
+      if (ex.paid < 0) {
+        if (round2((ex.tenders || []).reduce((sum, tender) => sum + tender.amount, 0)) !== Math.abs(ex.paid)) return state;
+        if ((ex.tenders || []).some(tender => !treasuryAccountIsOpen(state.data, state.data.treasuryAccounts.find(account => account.id === tender.accountId)))) return state;
+        for (const tender of ex.tenders || []) {
+          const account = newData.treasuryAccounts.find(candidate => candidate.id === tender.accountId);
+          if (!account) return state;
+          newData.treasuryAccounts = newData.treasuryAccounts.map(candidate => candidate.id === account.id ? { ...candidate, balance: round2(candidate.balance - tender.amount) } : candidate);
+          newData.transactions = [...newData.transactions, { id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'expense', amount: tender.amount, description: `Exchange ${ex.exchangeNumber}`, referenceNumber: ex.exchangeNumber, category: 'Exchange', date: exStamp.slice(0, 10), createdAt: exStamp, createdBy: ex.createdBy || 'System', branchId: ex.branchId, tenderId: tender.id }];
+        }
+      } else if (ex.paid > 0) {
+        const safe = newData.treasuryAccounts.find(account => account.type === 'safe' && account.isActive && (!ex.branchId || !account.branchId || account.branchId === ex.branchId));
+        if (!safe || isTreasuryAccountLocked(state.data, safe.id)) return state;
+        exchangeInSafe = safe;
+        newData.treasuryAccounts = newData.treasuryAccounts.map(account => account.id === safe.id ? { ...account, balance: round2(account.balance + ex.paid) } : account);
+        newData.transactions = [...newData.transactions, { id: generateId('tr'), accountId: safe.id, accountName: safe.name, type: 'income', amount: ex.paid, description: `Exchange ${ex.exchangeNumber}`, referenceNumber: ex.exchangeNumber, category: 'Exchange', date: exStamp.slice(0, 10), createdAt: exStamp, createdBy: ex.createdBy || 'System', branchId: ex.branchId }];
       }
       newData = recalcCustomerBalances(newData);
+      const netExRevenue = round2(ex.newTotal - ex.returnedTotal);
+      const exArChange = round2(netExRevenue - ex.paid);
+      const retExCogs = round2(ex.returnedItems.reduce((sum, it) => sum + it.quantity * (it.unitCost ?? 0), 0));
+      const netExCogs = round2(newExCogs - retExCogs);
+      newData = safePostJournal(newData, {
+        sourceType: 'return',
+        sourceId: ex.id,
+        description: `Exchange ${ex.exchangeNumber}`,
+        date: exStamp.slice(0, 10),
+        createdBy: ex.createdBy || 'System',
+        lines: [
+          ...(ex.returnedTotal > 0 ? [{ accountId: 'acc-sales-returns', accountName: 'Sales Returns', accountNameAr: 'مردودات المبيعات', debit: ex.returnedTotal, credit: 0, memo: `Returned — Exchange ${ex.exchangeNumber}` }] : []),
+          ...(ex.newTotal > 0 ? [{ accountId: 'acc-sales-revenue', accountName: 'Sales Revenue', accountNameAr: 'إيرادات المبيعات', debit: 0, credit: ex.newTotal, memo: `New Items — Exchange ${ex.exchangeNumber}` }] : []),
+          ...(ex.paid > 0 && exchangeInSafe ? [{ accountId: exchangeInSafe.id, accountName: exchangeInSafe.name, debit: ex.paid, credit: 0, memo: `Cash In — Exchange ${ex.exchangeNumber}` }] : []),
+          ...(ex.paid < 0 ? tenderJournalLines(ex.tenders, 'credit', `Refund — Exchange ${ex.exchangeNumber}`) : []),
+          ...(exArChange > 0 ? [{ accountId: 'acc-receivable', accountName: 'Accounts Receivable', accountNameAr: 'الذمم المدينة (العملاء)', debit: exArChange, credit: 0, memo: `AR Debit — Exchange ${ex.exchangeNumber}` }] : []),
+          ...(exArChange < 0 ? [{ accountId: 'acc-receivable', accountName: 'Accounts Receivable', accountNameAr: 'الذمم المدينة (العملاء)', debit: 0, credit: Math.abs(exArChange), memo: `AR Credit — Exchange ${ex.exchangeNumber}` }] : []),
+          ...(netExCogs > 0 ? [
+            { accountId: 'acc-cogs', accountName: 'Cost of Goods Sold', accountNameAr: 'تكلفة البضاعة المباعة', debit: netExCogs, credit: 0, memo: `Net COGS — Exchange ${ex.exchangeNumber}` },
+            { accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: 0, credit: netExCogs, memo: `Net Inventory — Exchange ${ex.exchangeNumber}` },
+          ] : []),
+          ...(netExCogs < 0 ? [
+            { accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: Math.abs(netExCogs), credit: 0, memo: `Net Inventory Return — Exchange ${ex.exchangeNumber}` },
+            { accountId: 'acc-cogs', accountName: 'Cost of Goods Sold', accountNameAr: 'تكلفة البضاعة المباعة', debit: 0, credit: Math.abs(netExCogs), memo: `Net COGS Reversal — Exchange ${ex.exchangeNumber}` },
+          ] : []),
+        ],
+      });
       saveState(newData);
       return { ...state, data: newData };
     }
@@ -379,32 +1375,95 @@ function appReducer(state: AppContextState, action: Action): AppContextState {
     }
 
     case 'ADD_CREDIT_DEBIT_NOTE': {
-      const note = action.payload;
+      const rawNote = action.payload;
+      if ((state.data.creditDebitNotes || []).some(existing => existing.id === rawNote.id || existing.number === rawNote.number)) return state;
+      const noteBranchId = resolveDocumentBranch(state.data, rawNote.branchId, trustedActor?.id || rawNote.createdById);
+      if (noteBranchId === null) return state;
+      const total = round2(Math.max(0, Number(rawNote.totalInclTax ?? rawNote.amount) || 0));
+      const note: CreditDebitNote = {
+        ...rawNote,
+        amount: round2(Math.max(0, Number(rawNote.amount) || 0)),
+        totalInclTax: total,
+        ...(noteBranchId ? { branchId: noteBranchId } : {}),
+      };
+      const safe = state.data.treasuryAccounts.find(a => a.type === 'safe' && a.isActive && (!noteBranchId || !a.branchId || a.branchId === noteBranchId));
+      if (total > 0 && (!safe || isTreasuryAccountLocked(state.data, safe.id))) return state;
+
       newData = { ...state.data, creditDebitNotes: [...(state.data.creditDebitNotes || []), note] };
-      // إشعار دائن (credit) للعميل = استرداد نقدي من الخزينة
-      // إشعار مدين (debit) للعميل = تحصيل نقدي للخزينة
-      if (note.partyType === 'customer') {
-        const safe = newData.treasuryAccounts.find(a => a.type === 'safe');
-        const total = note.totalInclTax ?? note.amount ?? 0;
-        if (safe && total > 0) {
-          const isCredit = note.direction === 'credit';
-          newData.treasuryAccounts = newData.treasuryAccounts.map(a =>
-            a.id === safe.id ? { ...a, balance: a.balance + (isCredit ? -total : total) } : a
-          );
-          newData.transactions = [...newData.transactions, {
-            id: generateId('tr'),
-            accountId: safe.id,
-            accountName: safe.name,
-            type: isCredit ? 'expense' : 'income',
-            amount: total,
-            description: `${isCredit ? 'Credit Note' : 'Debit Note'} ${note.number}`,
-            referenceNumber: note.number,
-            category: 'Notes',
-            date: new Date().toISOString().split('T')[0],
-            createdAt: new Date().toISOString(),
-            createdBy: note.createdBy || 'System',
-          }];
-        }
+      const isCredit = note.direction === 'credit';
+      const noteDate = (note.createdAt || new Date().toISOString()).slice(0, 10);
+      const noteStamp = note.createdAt || new Date().toISOString();
+
+      // إشعار دائن (credit) للعميل = استرداد نقدي من الخزينة؛ إشعار مدين (debit) للعميل = تحصيل نقدي للخزينة
+      if (note.partyType === 'customer' && safe && total > 0) {
+        newData.treasuryAccounts = newData.treasuryAccounts.map(a =>
+          a.id === safe.id ? { ...a, balance: round2(a.balance + (isCredit ? -total : total)) } : a,
+        );
+        newData.transactions = [...newData.transactions, {
+          id: generateId('tr'),
+          accountId: safe.id,
+          accountName: safe.name,
+          type: isCredit ? 'expense' : 'income',
+          amount: total,
+          description: `${isCredit ? 'Credit Note' : 'Debit Note'} ${note.number}`,
+          referenceNumber: note.number,
+          category: 'Notes',
+          date: noteDate,
+          createdAt: noteStamp,
+          createdBy: note.createdBy || 'System',
+          branchId: note.branchId,
+        }];
+        newData = safePostJournal(newData, {
+          sourceType: 'payment',
+          sourceId: note.id,
+          description: `Customer ${isCredit ? 'Credit Note' : 'Debit Note'} ${note.number}`,
+          date: noteDate,
+          createdBy: note.createdBy || 'System',
+          lines: isCredit
+            ? [
+                { accountId: 'acc-sales-returns', accountName: 'Sales Returns', accountNameAr: 'مردودات المبيعات', debit: total, credit: 0, memo: `Credit Note ${note.number}` },
+                { accountId: safe.id, accountName: safe.name, debit: 0, credit: total, memo: `Credit Note ${note.number}` },
+              ]
+            : [
+                { accountId: safe.id, accountName: safe.name, debit: total, credit: 0, memo: `Debit Note ${note.number}` },
+                { accountId: 'acc-other-income', accountName: 'Other Operating Income', accountNameAr: 'إيرادات تشغيلية أخرى', debit: 0, credit: total, memo: `Debit Note ${note.number}` },
+              ],
+        });
+      } else if (note.partyType === 'supplier' && safe && total > 0) {
+        const cashDelta = isCredit ? total : -total;
+        newData.treasuryAccounts = newData.treasuryAccounts.map(a =>
+          a.id === safe.id ? { ...a, balance: round2(a.balance + cashDelta) } : a,
+        );
+        newData.transactions = [...newData.transactions, {
+          id: generateId('tr'),
+          accountId: safe.id,
+          accountName: safe.name,
+          type: isCredit ? 'income' : 'expense',
+          amount: total,
+          description: `${isCredit ? 'Credit Note' : 'Debit Note'} ${note.number}`,
+          referenceNumber: note.number,
+          category: 'Notes',
+          date: noteDate,
+          createdAt: noteStamp,
+          createdBy: note.createdBy || 'System',
+          branchId: note.branchId,
+        }];
+        newData = safePostJournal(newData, {
+          sourceType: 'payment',
+          sourceId: note.id,
+          description: `Supplier ${isCredit ? 'Credit Note' : 'Debit Note'} ${note.number}`,
+          date: noteDate,
+          createdBy: note.createdBy || 'System',
+          lines: isCredit
+            ? [
+                { accountId: safe.id, accountName: safe.name, debit: total, credit: 0, memo: `Supplier Credit Note ${note.number}` },
+                { accountId: 'acc-other-income', accountName: 'Other Operating Income', accountNameAr: 'إيرادات تشغيلية أخرى', debit: 0, credit: total, memo: `Supplier Credit Note ${note.number}` },
+              ]
+            : [
+                { accountId: 'acc-operating-expense', accountName: 'Operating Expense', accountNameAr: 'مصروفات تشغيلية', debit: total, credit: 0, memo: `Supplier Debit Note ${note.number}` },
+                { accountId: safe.id, accountName: safe.name, debit: 0, credit: total, memo: `Supplier Debit Note ${note.number}` },
+              ],
+        });
       }
       newData = recalcCustomerBalances(newData);
       saveState(newData);
@@ -417,78 +1476,278 @@ function appReducer(state: AppContextState, action: Action): AppContextState {
       return { ...state, data: newData };
 
     case 'ADD_PURCHASE': {
-      newData = { ...state.data, purchaseInvoices: [...state.data.purchaseInvoices, action.payload] };
+      if (state.data.purchaseInvoices.some(invoice => invoice.id === action.payload.id || invoice.invoiceNumber === action.payload.invoiceNumber)) return state;
+      if (resolveDocumentBranch(state.data, action.payload.branchId, action.payload.createdById) === null) return state;
+      const purchase = normalizePurchaseInvoice(state.data, action.payload);
+      if (!purchase.supplierId || purchase.items.length === 0) return state;
+      if (purchase.lifecycleStatus === 'reversed') return state;
+      const submittedPurchasePaid = round2(Math.min(Math.max(0, Number(action.payload.paid) || 0), purchase.total));
+      if (purchase.paid !== submittedPurchasePaid || (purchase.paid > 0 && !financialAccountsAreOpen(state.data, purchase.tenders))) return state;
+      if (purchase.lifecycleStatus !== 'posted') {
+        newData = { ...state.data, purchaseInvoices: [...state.data.purchaseInvoices, purchase] };
+        newData = appendDocumentAudit(newData, purchase.lifecycleStatus === 'approved' ? 'APPROVE' : 'CREATE_DRAFT', 'purchase_invoice', purchase.id, `Purchase ${purchase.invoiceNumber} ${purchase.lifecycleStatus}`, purchase.createdBy);
+        saveState(newData);
+        return { ...state, data: newData };
+      }
+      // Snapshot prior quantity and weighted average cost before updating stock so reversals restore exact cost.
+      const previousAverageCosts: Record<string, { quantity: number; averageCost: number }> = {};
+      for (const purchasedItem of purchase.items) {
+        if (!previousAverageCosts[purchasedItem.itemId]) {
+          const current = state.data.items.find(item => item.id === purchasedItem.itemId);
+          if (current) {
+            previousAverageCosts[purchasedItem.itemId] = {
+              quantity: Number(current.stockQuantity) || 0,
+              averageCost: getInventoryUnitCost(current),
+            };
+          }
+        }
+      }
+      const purchaseWithSnapshot: PurchaseInvoice = { ...purchase, previousAverageCosts };
+      newData = { ...state.data, purchaseInvoices: [...state.data.purchaseInvoices, purchaseWithSnapshot] };
       // Update item stock
-      action.payload.items.forEach(purchasedItem => {
-        newData.items = newData.items.map(item =>
-          item.id === purchasedItem.itemId
-            ? { ...item, stockQuantity: item.stockQuantity + purchasedItem.quantity }
-            : item
+      const landedCosts = purchaseLandedUnitCosts(purchaseWithSnapshot);
+      purchaseWithSnapshot.items.forEach(purchasedItem => {
+        newData.items = applyWeightedAverageReceipt(
+          newData.items,
+          purchasedItem.itemId,
+          purchasedItem.quantity,
+          landedCosts.get(purchasedItem.itemId) ?? purchasedItem.unitPrice,
+          MAIN_WAREHOUSE_ID,
         );
       });
+      // المورد يُسجّل عليه المتبقي فقط، وليس إجمالي فاتورة تم دفع جزء منها.
+      newData.suppliers = newData.suppliers.map(supplier =>
+        supplier.id === purchaseWithSnapshot.supplierId
+          ? { ...supplier, balance: round2(supplier.balance + purchaseWithSnapshot.remaining) }
+          : supplier,
+      );
       // Deduct from treasury if paid > 0
-      if (action.payload.paid > 0) {
-        const safe = newData.treasuryAccounts.find(a => a.type === 'safe');
-        if (safe) {
-          newData.treasuryAccounts = newData.treasuryAccounts.map(a =>
-            a.id === safe.id ? { ...a, balance: Math.max(0, a.balance - action.payload.paid) } : a
-          );
-          newData.transactions = [...newData.transactions, {
-            id: generateId('tr'),
-            accountId: safe.id,
-            accountName: safe.name,
-            type: 'expense',
-            amount: action.payload.paid,
-            description: `Payment to ${action.payload.supplierName} — PO ${action.payload.invoiceNumber}`,
-            referenceNumber: action.payload.invoiceNumber,
-            category: 'Purchases',
-            date: new Date().toISOString().split('T')[0],
-            createdAt: new Date().toISOString(),
-            createdBy: action.payload.createdBy || 'System',
-          }];
+      const purchaseStamp = purchaseWithSnapshot.postedAt || purchaseWithSnapshot.createdAt || new Date().toISOString();
+      const purchaseDate = purchaseStamp.slice(0, 10);
+      for (const tender of purchaseWithSnapshot.tenders || []) {
+        const account = newData.treasuryAccounts.find(candidate => candidate.id === tender.accountId)!;
+        newData.treasuryAccounts = newData.treasuryAccounts.map(candidate => candidate.id === account.id ? { ...candidate, balance: round2(candidate.balance - tender.amount) } : candidate);
+        newData.transactions = [...newData.transactions, { id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'expense', amount: tender.amount, description: `Payment to ${purchaseWithSnapshot.supplierName} — PO ${purchaseWithSnapshot.invoiceNumber}`, referenceNumber: purchaseWithSnapshot.invoiceNumber, category: 'Purchases', date: purchaseDate, createdAt: purchaseStamp, createdBy: purchaseWithSnapshot.createdBy || 'System', branchId: purchaseWithSnapshot.branchId, tenderId: tender.id }];
+      }
+      newData = safePostJournal(newData, {
+        sourceType: 'purchase',
+        sourceId: purchaseWithSnapshot.id,
+        description: `Purchase ${purchaseWithSnapshot.invoiceNumber}`,
+        date: purchaseDate,
+        createdBy: purchaseWithSnapshot.createdBy || 'System',
+        lines: [
+          ...(purchaseWithSnapshot.total > 0 ? [{ accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: purchaseWithSnapshot.total, credit: 0, memo: `Purchase ${purchaseWithSnapshot.invoiceNumber}` }] : []),
+          ...tenderJournalLines(purchaseWithSnapshot.tenders, 'credit', `Purchase ${purchaseWithSnapshot.invoiceNumber}`),
+          ...(purchaseWithSnapshot.remaining > 0 ? [{ accountId: 'acc-payable', accountName: 'Accounts Payable', accountNameAr: 'الذمم الدائنة (الموردون)', debit: 0, credit: purchaseWithSnapshot.remaining, memo: `Purchase ${purchaseWithSnapshot.invoiceNumber}` }] : []),
+        ],
+      });
+      saveState(newData);
+      return { ...state, data: newData };
+    }
+
+    case 'UPDATE_PURCHASE': {
+      const oldInv = state.data.purchaseInvoices.find(purchase => purchase.id === action.payload.id)!;
+      if (!oldInv) return state;
+      if (!canAccessExistingDocumentBranch(state.data, oldInv.branchId, trustedActor?.id || action.payload.createdById)) return state;
+      if (resolveDocumentBranch(state.data, action.payload.branchId, trustedActor?.id || action.payload.createdById) === null) return state;
+      const purchase = normalizePurchaseInvoice(state.data, action.payload);
+      if (!purchase.supplierId || purchase.items.length === 0) return state;
+      const from = documentStatus(oldInv);
+      const to = documentStatus(purchase);
+      if (from === 'posted' && to === 'posted' && isSafePurchasePaymentUpdate({ ...oldInv, lifecycleStatus: 'posted' }, { ...action.payload, lifecycleStatus: documentStatus(action.payload) })) {
+        const difference = round2(purchase.paid - oldInv.paid);
+        const effectiveRemaining = getInvoiceEffectiveRemaining(state.data, oldInv);
+        const submittedPurchasePaid = round2(Math.min(Math.max(0, Number(action.payload.paid) || 0), purchase.total));
+        if (purchase.paid !== submittedPurchasePaid || difference < 0 || difference > effectiveRemaining || !financialAccountsAreOpen(state.data, purchase.tenders)) return state;
+        const oldTenderIds = new Set(purchasePaymentTenders(state.data, oldInv).map(tender => tender.id));
+        const addedTenders = (purchase.tenders || []).filter(tender => !oldTenderIds.has(tender.id));
+        if (round2(addedTenders.reduce((sum, tender) => sum + tender.amount, 0)) !== difference) return state;
+        const updatedPurchase: PurchaseInvoice = { ...purchase, previousAverageCosts: oldInv.previousAverageCosts };
+        newData = { ...state.data, purchaseInvoices: state.data.purchaseInvoices.map(invoice => invoice.id === oldInv.id ? updatedPurchase : invoice) };
+        const payStamp = new Date().toISOString();
+        for (const tender of addedTenders) {
+          const account = newData.treasuryAccounts.find(candidate => candidate.id === tender.accountId)!;
+          newData.treasuryAccounts = newData.treasuryAccounts.map(candidate => candidate.id === account.id ? { ...candidate, balance: round2(candidate.balance - tender.amount) } : candidate);
+          newData.transactions = [...newData.transactions, { id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'expense', amount: tender.amount, description: `Payment to ${updatedPurchase.supplierName} — PO ${updatedPurchase.invoiceNumber}`, referenceNumber: updatedPurchase.invoiceNumber, category: 'Purchases', date: payStamp.slice(0, 10), createdAt: payStamp, createdBy: updatedPurchase.createdBy || 'System', branchId: updatedPurchase.branchId, tenderId: tender.id }];
+        }
+        newData.suppliers = newData.suppliers.map(supplier => supplier.id === oldInv.supplierId ? { ...supplier, balance: round2(supplier.balance - difference) } : supplier);
+        if (difference > 0) {
+          newData = safePostJournal(newData, {
+            sourceType: 'payment',
+            sourceId: oldInv.id,
+            description: `Supplier Payment for PO ${oldInv.invoiceNumber}`,
+            date: payStamp.slice(0, 10),
+            createdBy: updatedPurchase.createdBy || 'System',
+            lines: [
+              { accountId: 'acc-payable', accountName: 'Accounts Payable', accountNameAr: 'الذمم الدائنة (الموردون)', debit: difference, credit: 0, memo: `PO ${oldInv.invoiceNumber}` },
+              ...tenderJournalLines(addedTenders, 'credit', `PO ${oldInv.invoiceNumber}`),
+            ],
+          });
+        }
+        newData = appendDocumentAudit(newData, 'PAY_SUPPLIER', 'purchase_invoice', oldInv.id, `Paid ${difference} for posted purchase ${oldInv.invoiceNumber}`, updatedPurchase.createdBy);
+        saveState(newData);
+        return { ...state, data: newData };
+      }
+      if (!canTransitionDocument(from, to)) return state;
+      if (from === 'draft' && to !== 'posted') {
+        newData = { ...state.data, purchaseInvoices: state.data.purchaseInvoices.map(invoice => invoice.id === oldInv.id ? purchase : invoice) };
+        newData = appendDocumentAudit(newData, to === 'approved' ? 'APPROVE' : 'UPDATE_DRAFT', 'purchase_invoice', oldInv.id, `Purchase ${oldInv.invoiceNumber} ${to}`, purchase.createdBy);
+        saveState(newData);
+        return { ...state, data: newData };
+      }
+      if (from === 'approved' && to === 'posted') {
+        const posted = { ...purchase, postedAt: purchase.postedAt || new Date().toISOString(), postedBy: purchase.postedBy || purchase.createdBy };
+        const withoutDraft = { ...state, data: { ...state.data, purchaseInvoices: state.data.purchaseInvoices.filter(invoice => invoice.id !== oldInv.id) } };
+        const result = appReducer(withoutDraft, { type: 'ADD_PURCHASE', payload: posted }, trustedActor);
+        if (result === withoutDraft) return state;
+        const data = appendDocumentAudit(result.data, 'POST', 'purchase_invoice', oldInv.id, `Purchase ${oldInv.invoiceNumber} posted`, posted.postedBy || posted.createdBy);
+        saveState(data);
+        return { ...result, data };
+      }
+      if (hasPurchaseDownstreamDocuments(state.data, oldInv)) return state;
+      const reversalTenders = purchasePaymentTenders(state.data, oldInv);
+      if (oldInv.paid > 0 && !financialAccountsAreOpen(state.data, reversalTenders)) return state;
+      const now = new Date().toISOString();
+      const reversed = { ...oldInv, lifecycleStatus: 'reversed' as const, reversedAt: now, reversedBy: purchase.reversedBy || purchase.createdBy || 'System', reversalReason: String(purchase.reversalReason || '').slice(0, 500), reversalOf: oldInv.id };
+      newData = { ...state.data, purchaseInvoices: state.data.purchaseInvoices.map(invoice => invoice.id === oldInv.id ? reversed : invoice) };
+      newData.items = reversePurchaseStockAndCost(
+        newData.items,
+        oldInv,
+        purchaseLandedUnitCosts(oldInv),
+        newData.sectorProfile?.allowNegativeStock === true,
+      );
+      newData.suppliers = newData.suppliers.map(supplier => supplier.id === oldInv.supplierId ? { ...supplier, balance: round2(supplier.balance - oldInv.remaining) } : supplier);
+      for (const tender of reversalTenders) {
+        const account = newData.treasuryAccounts.find(candidate => candidate.id === tender.accountId)!;
+        newData.treasuryAccounts = newData.treasuryAccounts.map(candidate => candidate.id === account.id ? { ...candidate, balance: round2(candidate.balance + tender.amount) } : candidate);
+        newData.transactions = [...newData.transactions, { id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'income', amount: tender.amount, description: `Reversal of purchase ${oldInv.invoiceNumber}`, referenceNumber: `REV-PURCHASE-${oldInv.id}`, category: 'Purchase reversal', date: now.slice(0, 10), createdAt: now, createdBy: reversed.reversedBy, branchId: oldInv.branchId, tenderId: tender.id }];
+      }
+      newData = safePostJournal(newData, {
+        sourceType: 'purchase',
+        sourceId: `rev:${oldInv.id}`,
+        description: `Reversal of Purchase ${oldInv.invoiceNumber}`,
+        date: now.slice(0, 10),
+        createdBy: reversed.reversedBy,
+        lines: [
+          ...tenderJournalLines(reversalTenders, 'debit', `Reversal — PO ${oldInv.invoiceNumber}`),
+          ...(oldInv.remaining > 0 ? [{ accountId: 'acc-payable', accountName: 'Accounts Payable', accountNameAr: 'الذمم الدائنة (الموردون)', debit: oldInv.remaining, credit: 0, memo: `Reversal — PO ${oldInv.invoiceNumber}` }] : []),
+          ...(oldInv.total > 0 ? [{ accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: 0, credit: oldInv.total, memo: `Reversal — PO ${oldInv.invoiceNumber}` }] : []),
+        ],
+      });
+      newData = appendDocumentAudit(newData, 'REVERSE', 'purchase_invoice', oldInv.id, `Purchase ${oldInv.invoiceNumber} reversed: ${reversed.reversalReason || 'No reason supplied'}`, reversed.reversedBy);
+      saveState(newData);
+      return { ...state, data: newData };
+    }
+
+    case 'DELETE_PURCHASE': {
+      const invoice = state.data.purchaseInvoices.find(existing => existing.id === action.payload);
+      if (!invoice || documentStatus(invoice) !== 'draft') return state;
+      newData = { ...state.data, purchaseInvoices: state.data.purchaseInvoices.filter(existing => existing.id !== invoice.id) };
+      newData = appendDocumentAudit(newData, 'DELETE_DRAFT', 'purchase_invoice', invoice.id, `Purchase draft ${invoice.invoiceNumber} deleted`, invoice.createdBy);
+      saveState(newData);
+      return { ...state, data: newData };
+    }
+
+    case 'ADD_TRANSACTION': {
+      const transaction = normalizeTreasuryTransaction(state.data, action.payload);
+      if (!transaction) return state;
+      if (!treasuryAccountIsOpen(state.data, state.data.treasuryAccounts.find(account => account.id === transaction.accountId))) return state;
+      newData = { ...state.data, transactions: [...state.data.transactions, transaction] };
+      // Update account balance
+      const account = newData.treasuryAccounts.find(a => a.id === transaction.accountId);
+      if (account) {
+        const delta = transaction.type === 'expense' || transaction.type === 'transfer_out'
+          ? -transaction.amount : transaction.amount;
+        newData.treasuryAccounts = newData.treasuryAccounts.map(a =>
+          a.id === account.id ? { ...a, balance: round2(a.balance + delta) } : a
+        );
+        if (!isManagedFinancialTransaction(newData, transaction)) {
+          const isOutflow = transaction.type === 'expense' || transaction.type === 'transfer_out' || transaction.type === 'tax' || transaction.type === 'drawing';
+          const counterAccount = transaction.type === 'opening_balance'
+            ? { id: 'acc-capital-equity', name: 'Owner Equity', nameAr: 'رأس المال' }
+            : transaction.type === 'loan'
+              ? { id: 'acc-loans-payable', name: 'Loans Payable', nameAr: 'قروض مستحقة' }
+              : transaction.type === 'drawing'
+                ? { id: 'acc-drawings-equity', name: 'Owner Drawings', nameAr: 'مسحوبات الشركاء' }
+                : transaction.type === 'transfer_in' || transaction.type === 'transfer_out'
+                  ? { id: 'acc-transfers', name: 'Inter-Account Transfers', nameAr: 'تحويلات بين الخزائن' }
+                  : transaction.type === 'tax'
+                    ? { id: 'acc-tax-expense', name: 'Tax Expense', nameAr: 'مصروفات ضريبية' }
+                    : isOutflow
+                      ? { id: 'acc-operating-expense', name: 'Operating Expenses', nameAr: 'مصروفات تشغيلية' }
+                      : { id: 'acc-other-income', name: 'Other Operating Income', nameAr: 'إيرادات أخرى' };
+          newData = safePostJournal(newData, {
+            sourceType: 'payment',
+            sourceId: transaction.id,
+            description: transaction.description || `${transaction.category} (${transaction.type})`,
+            date: transaction.date || new Date().toISOString().slice(0, 10),
+            createdBy: transaction.createdBy || 'System',
+            lines: isOutflow
+              ? [
+                  { accountId: counterAccount.id, accountName: counterAccount.name, accountNameAr: counterAccount.nameAr, debit: transaction.amount, credit: 0, memo: transaction.description },
+                  { accountId: account.id, accountName: account.name, debit: 0, credit: transaction.amount, memo: transaction.description },
+                ]
+              : [
+                  { accountId: account.id, accountName: account.name, debit: transaction.amount, credit: 0, memo: transaction.description },
+                  { accountId: counterAccount.id, accountName: counterAccount.name, accountNameAr: counterAccount.nameAr, debit: 0, credit: transaction.amount, memo: transaction.description },
+                ],
+          });
         }
       }
       saveState(newData);
       return { ...state, data: newData };
     }
 
-    case 'UPDATE_PURCHASE':
-      newData = { ...state.data, purchaseInvoices: state.data.purchaseInvoices.map(p => p.id === action.payload.id ? action.payload : p) };
-      saveState(newData);
-      return { ...state, data: newData };
-
-    case 'ADD_TRANSACTION': {
-      newData = { ...state.data, transactions: [...state.data.transactions, action.payload] };
-      // Update account balance
-      const account = newData.treasuryAccounts.find(a => a.id === action.payload.accountId);
-      if (account) {
-        const delta = action.payload.type === 'expense' || action.payload.type === 'transfer_out'
-          ? -action.payload.amount : action.payload.amount;
-        newData.treasuryAccounts = newData.treasuryAccounts.map(a =>
-          a.id === account.id ? { ...a, balance: round2(a.balance + delta) } : a
-        );
-      }
-      saveState(newData);
-      return { ...state, data: newData };
-    }
-
     case 'ADD_MULTIPLE_TRANSACTIONS': {
-      newData = { ...state.data, transactions: [...state.data.transactions, ...action.payload] };
+      const transactions = action.payload.map(transaction => normalizeTreasuryTransaction(state.data, transaction));
+      if (transactions.length === 0 || transactions.some(transaction => transaction === null)) return state;
+      const validTransactions = transactions as Transaction[];
+      if (validTransactions.some(transaction => !treasuryAccountIsOpen(state.data, state.data.treasuryAccounts.find(account => account.id === transaction.accountId)))) return state;
+      newData = { ...state.data, transactions: [...state.data.transactions, ...validTransactions] };
       const accountDeltas: Record<string, number> = {};
-      action.payload.forEach(tr => {
+      validTransactions.forEach(tr => {
         const delta = tr.type === 'expense' || tr.type === 'transfer_out' ? -tr.amount : tr.amount;
         accountDeltas[tr.accountId] = (accountDeltas[tr.accountId] || 0) + delta;
       });
       newData.treasuryAccounts = newData.treasuryAccounts.map(a =>
         accountDeltas[a.id] !== undefined ? { ...a, balance: round2(a.balance + accountDeltas[a.id]) } : a
       );
+      for (const tr of validTransactions) {
+        const acc = newData.treasuryAccounts.find(a => a.id === tr.accountId);
+        if (!acc || isManagedFinancialTransaction(newData, tr)) continue;
+        const isOutflow = tr.type === 'expense' || tr.type === 'transfer_out' || tr.type === 'tax' || tr.type === 'drawing';
+        const counterId = tr.type === 'transfer_in' || tr.type === 'transfer_out' ? 'acc-transfers' : isOutflow ? 'acc-operating-expense' : 'acc-other-income';
+        const counterName = tr.type === 'transfer_in' || tr.type === 'transfer_out' ? 'Inter-Account Transfers' : isOutflow ? 'Operating Expenses' : 'Other Operating Income';
+        newData = safePostJournal(newData, {
+          sourceType: 'payment',
+          sourceId: tr.id,
+          description: tr.description || `${tr.category} (${tr.type})`,
+          date: tr.date || new Date().toISOString().slice(0, 10),
+          createdBy: tr.createdBy || 'System',
+          lines: isOutflow
+            ? [
+                { accountId: counterId, accountName: counterName, debit: tr.amount, credit: 0, memo: tr.description },
+                { accountId: acc.id, accountName: acc.name, debit: 0, credit: tr.amount, memo: tr.description },
+              ]
+            : [
+                { accountId: acc.id, accountName: acc.name, debit: tr.amount, credit: 0, memo: tr.description },
+                { accountId: counterId, accountName: counterName, debit: 0, credit: tr.amount, memo: tr.description },
+              ],
+        });
+      }
       saveState(newData);
       return { ...state, data: newData };
     }
 
     case 'UPDATE_TRANSACTION': {
-      const oldTr = state.data.transactions.find(t => t.id === action.payload.id);
-      newData = { ...state.data, transactions: state.data.transactions.map(t => t.id === action.payload.id ? action.payload : t) };
+      const transaction = normalizeTreasuryTransaction(state.data, action.payload);
+      if (!transaction) return state;
+      const oldTr = state.data.transactions.find(t => t.id === transaction.id);
+      if (!oldTr) return state;
+      if (isManagedFinancialTransaction(state.data, oldTr)) return state;
+      if (!treasuryAccountIsOpen(state.data, state.data.treasuryAccounts.find(account => account.id === oldTr.accountId))
+        || !treasuryAccountIsOpen(state.data, state.data.treasuryAccounts.find(account => account.id === transaction.accountId))) return state;
+      newData = { ...state.data, transactions: state.data.transactions.map(t => t.id === transaction.id ? transaction : t) };
       
       const accountDeltas: Record<string, number> = {};
       
@@ -499,8 +1758,8 @@ function appReducer(state: AppContextState, action: Action): AppContextState {
       }
       
       // Apply new transaction impact
-      const newDelta = action.payload.type === 'expense' || action.payload.type === 'transfer_out' ? -action.payload.amount : action.payload.amount;
-      accountDeltas[action.payload.accountId] = (accountDeltas[action.payload.accountId] || 0) + newDelta;
+      const newDelta = transaction.type === 'expense' || transaction.type === 'transfer_out' ? -transaction.amount : transaction.amount;
+      accountDeltas[transaction.accountId] = (accountDeltas[transaction.accountId] || 0) + newDelta;
       
       newData.treasuryAccounts = newData.treasuryAccounts.map(a =>
         accountDeltas[a.id] !== undefined ? { ...a, balance: round2(a.balance + accountDeltas[a.id]) } : a
@@ -511,6 +1770,8 @@ function appReducer(state: AppContextState, action: Action): AppContextState {
 
     case 'DELETE_TRANSACTION': {
       const target = state.data.transactions.find(t => t.id === action.payload);
+      if (target && isManagedFinancialTransaction(state.data, target)) return state;
+      if (target && !treasuryAccountIsOpen(state.data, state.data.treasuryAccounts.find(account => account.id === target.accountId))) return state;
       newData = { ...state.data, transactions: state.data.transactions.filter(t => t.id !== action.payload) };
       if (target) {
         const account = newData.treasuryAccounts.find(a => a.id === target.accountId);
@@ -526,10 +1787,33 @@ function appReducer(state: AppContextState, action: Action): AppContextState {
       return { ...state, data: newData };
     }
 
-    case 'UPDATE_TREASURY_ACCOUNT':
-      newData = { ...state.data, treasuryAccounts: state.data.treasuryAccounts.map(a => a.id === action.payload.id ? action.payload : a) };
+    case 'UPDATE_TREASURY_ACCOUNT': {
+      const existing = state.data.treasuryAccounts.find(account => account.id === action.payload.id);
+      if (!existing) return state;
+      // Account metadata can be corrected, but the running balance is derived
+      // only from transactions and must never be overwritten by a form payload.
+      const account = normalizeTreasuryAccount({ ...action.payload, balance: existing.balance });
+      if (!account) return state;
+      newData = { ...state.data, treasuryAccounts: state.data.treasuryAccounts.map(existingAccount => existingAccount.id === account.id ? account : existingAccount) };
       saveState(newData);
       return { ...state, data: newData };
+    }
+
+    case 'ADD_TREASURY_ACCOUNT': {
+      const account = normalizeTreasuryAccount(action.payload);
+      if (!account || state.data.treasuryAccounts.some(existing => existing.id === account.id)) return state;
+      newData = { ...state.data, treasuryAccounts: [...state.data.treasuryAccounts, account] };
+      if (account.balance > 0) {
+        const createdAt = new Date().toISOString();
+        newData.transactions = [...newData.transactions, {
+          id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'opening_balance', amount: account.balance,
+          description: `Opening balance for ${account.name}`, referenceNumber: `OPEN-${account.id}`, category: 'Opening Balance',
+          date: createdAt.split('T')[0], createdAt, createdBy: 'System',
+        }];
+      }
+      saveState(newData);
+      return { ...state, data: newData };
+    }
 
     case 'ADD_EMPLOYEE':
       newData = { ...state.data, employees: [...state.data.employees, action.payload] };
@@ -542,6 +1826,7 @@ function appReducer(state: AppContextState, action: Action): AppContextState {
       return { ...state, data: newData };
 
     case 'DELETE_EMPLOYEE':
+      if (hasEmployeeReferences(state.data, action.payload)) return state;
       newData = { ...state.data, employees: state.data.employees.filter(e => e.id !== action.payload) };
       saveState(newData);
       return { ...state, data: newData };
@@ -561,25 +1846,220 @@ function appReducer(state: AppContextState, action: Action): AppContextState {
       saveState(newData);
       return { ...state, data: newData };
 
-    case 'UPDATE_PAYROLL':
-      newData = { ...state.data, payrollRecords: state.data.payrollRecords.map(p => p.id === action.payload.id ? action.payload : p) };
+    case 'UPDATE_PAYROLL': {
+      const oldPayroll = state.data.payrollRecords.find(payroll => payroll.id === action.payload.id);
+      const payroll = action.payload;
+      newData = { ...state.data, payrollRecords: state.data.payrollRecords.map(existing => existing.id === payroll.id ? payroll : existing) };
+      if (oldPayroll) {
+        const oldPayment = oldPayroll.status === 'paid' ? round2(Math.max(0, oldPayroll.netSalary || 0)) : 0;
+        const newPayment = payroll.status === 'paid' ? round2(Math.max(0, payroll.netSalary || 0)) : 0;
+        const netOutflow = round2(newPayment - oldPayment);
+        if (oldPayment !== newPayment || newPayment > 0) {
+          const safe = newData.treasuryAccounts.find(account =>
+            account.type === 'safe' && account.isActive && (!state.data.activeBranchId || !account.branchId || account.branchId === state.data.activeBranchId),
+          );
+          if (!safe || isTreasuryAccountLocked(state.data, safe.id)) return state;
+          const branchId = safe.branchId || state.data.activeBranchId;
+          newData.treasuryAccounts = newData.treasuryAccounts.map(account =>
+            account.id === safe.id ? { ...account, balance: round2(account.balance - netOutflow) } : account
+          );
+          const previousAutoPayment = newData.transactions.find(transaction => isAutomaticPayrollPayment(transaction, oldPayroll));
+          newData.transactions = newData.transactions.filter(transaction => !isAutomaticPayrollPayment(transaction, oldPayroll));
+          const payDate = previousAutoPayment?.date || new Date().toISOString().split('T')[0];
+          if (newPayment > 0) {
+            newData.transactions = [...newData.transactions, {
+              id: previousAutoPayment?.id || generateId('tr'), accountId: safe.id, accountName: safe.name,
+              type: 'expense', amount: newPayment, category: 'Salaries',
+              description: `Payroll for ${payroll.employeeName} (${payroll.month} ${payroll.year})`, referenceNumber: payroll.id,
+              date: payDate,
+              createdAt: previousAutoPayment?.createdAt || new Date().toISOString(),
+              createdBy: previousAutoPayment?.createdBy || 'System',
+              ...(branchId ? { branchId } : {}),
+            }];
+          }
+          if (netOutflow !== 0) {
+            newData = safePostJournal(newData, {
+              sourceType: 'payroll',
+              sourceId: payroll.id,
+              description: `Payroll ${netOutflow > 0 ? 'Payment' : 'Reversal'} — ${payroll.employeeName} (${payroll.month} ${payroll.year})`,
+              date: payDate,
+              createdBy: 'System',
+              lines: netOutflow > 0
+                ? [
+                    { accountId: 'acc-salaries-expense', accountName: 'Salaries & Wages Expense', accountNameAr: 'مصروف الرواتب والأجور', debit: netOutflow, credit: 0, memo: `Payroll ${payroll.employeeName}` },
+                    { accountId: safe.id, accountName: safe.name, debit: 0, credit: netOutflow, memo: `Payroll ${payroll.employeeName}` },
+                  ]
+                : [
+                    { accountId: safe.id, accountName: safe.name, debit: Math.abs(netOutflow), credit: 0, memo: `Payroll Reversal ${payroll.employeeName}` },
+                    { accountId: 'acc-salaries-expense', accountName: 'Salaries & Wages Expense', accountNameAr: 'مصروف الرواتب والأجور', debit: 0, credit: Math.abs(netOutflow), memo: `Payroll Reversal ${payroll.employeeName}` },
+                  ],
+            });
+          }
+        }
+      }
       saveState(newData);
       return { ...state, data: newData };
+    }
 
-    case 'ADD_EMPLOYEE_ADVANCE':
-      newData = { ...state.data, employeeAdvances: [...state.data.employeeAdvances, action.payload] };
+    case 'ADD_EMPLOYEE_ADVANCE': {
+      const advance = normalizeEmployeeAdvance(action.payload);
+      newData = { ...state.data, employeeAdvances: [...state.data.employeeAdvances, advance] };
+      if (advance.amount > 0 || advance.repaidAmount > 0) {
+        const safe = newData.treasuryAccounts.find(account =>
+          account.type === 'safe' && account.isActive && (!state.data.activeBranchId || !account.branchId || account.branchId === state.data.activeBranchId),
+        );
+        if (!safe || isTreasuryAccountLocked(state.data, safe.id)) return state;
+        const branchId = safe.branchId || state.data.activeBranchId;
+        newData.treasuryAccounts = newData.treasuryAccounts.map(account =>
+          account.id === safe.id
+            ? { ...account, balance: round2(account.balance - advance.amount + advance.repaidAmount) }
+            : account
+        );
+        const createdAt = new Date().toISOString();
+        const date = advance.date || createdAt.split('T')[0];
+        if (advance.amount > 0) {
+          newData.transactions = [...newData.transactions, {
+            id: generateId('tr'), accountId: safe.id, accountName: safe.name, type: 'expense', amount: advance.amount,
+            category: 'Advances', description: `Advance to ${advance.employeeName}`, referenceNumber: advance.id,
+            date, createdAt, createdBy: 'System', ...(branchId ? { branchId } : {}),
+          }];
+          newData = safePostJournal(newData, {
+            sourceType: 'payroll',
+            sourceId: `${advance.id}:disburse`,
+            description: `Employee Advance to ${advance.employeeName}`,
+            date,
+            createdBy: 'System',
+            lines: [
+              { accountId: 'acc-employee-advances', accountName: 'Employee Advances Receivable', accountNameAr: 'سلف الموظفين', debit: advance.amount, credit: 0, memo: `Advance to ${advance.employeeName}` },
+              { accountId: safe.id, accountName: safe.name, debit: 0, credit: advance.amount, memo: `Advance to ${advance.employeeName}` },
+            ],
+          });
+        }
+        if (advance.repaidAmount > 0) {
+          newData.transactions = [...newData.transactions, {
+            id: generateId('tr'), accountId: safe.id, accountName: safe.name, type: 'income', amount: advance.repaidAmount,
+            category: 'Advances', description: `Advance Repayment from ${advance.employeeName}`, referenceNumber: advance.id,
+            date, createdAt, createdBy: 'System', ...(branchId ? { branchId } : {}),
+          }];
+          newData = safePostJournal(newData, {
+            sourceType: 'payroll',
+            sourceId: `${advance.id}:repay`,
+            description: `Advance Repayment from ${advance.employeeName}`,
+            date,
+            createdBy: 'System',
+            lines: [
+              { accountId: safe.id, accountName: safe.name, debit: advance.repaidAmount, credit: 0, memo: `Repayment from ${advance.employeeName}` },
+              { accountId: 'acc-employee-advances', accountName: 'Employee Advances Receivable', accountNameAr: 'سلف الموظفين', debit: 0, credit: advance.repaidAmount, memo: `Repayment from ${advance.employeeName}` },
+            ],
+          });
+        }
+      }
       saveState(newData);
       return { ...state, data: newData };
+    }
 
-    case 'UPDATE_EMPLOYEE_ADVANCE':
-      newData = { ...state.data, employeeAdvances: state.data.employeeAdvances.map(a => a.id === action.payload.id ? action.payload : a) };
+    case 'UPDATE_EMPLOYEE_ADVANCE': {
+      const oldAdvance = state.data.employeeAdvances.find(advance => advance.id === action.payload.id);
+      const advance = normalizeEmployeeAdvance(action.payload);
+      newData = { ...state.data, employeeAdvances: state.data.employeeAdvances.map(existing => existing.id === advance.id ? advance : existing) };
+      if (oldAdvance) {
+        const netCashDelta = round2(oldAdvance.amount - oldAdvance.repaidAmount - advance.amount + advance.repaidAmount);
+        if (oldAdvance.amount !== advance.amount || oldAdvance.repaidAmount !== advance.repaidAmount) {
+          const safe = newData.treasuryAccounts.find(account =>
+            account.type === 'safe' && account.isActive && (!state.data.activeBranchId || !account.branchId || account.branchId === state.data.activeBranchId),
+          );
+          if (!safe || isTreasuryAccountLocked(state.data, safe.id)) return state;
+          const branchId = safe.branchId || state.data.activeBranchId;
+          newData.treasuryAccounts = newData.treasuryAccounts.map(account =>
+            account.id === safe.id
+              ? { ...account, balance: round2(account.balance + netCashDelta) }
+              : account
+          );
+          const previousDisbursement = newData.transactions.find(transaction => isAutomaticAdvanceDisbursement(transaction, oldAdvance));
+          const previousRepayment = newData.transactions.find(transaction => isAutomaticAdvanceRepayment(transaction, oldAdvance));
+          newData.transactions = newData.transactions.filter(transaction =>
+            !isAutomaticAdvanceDisbursement(transaction, oldAdvance) && !isAutomaticAdvanceRepayment(transaction, oldAdvance)
+          );
+          const fallbackDate = advance.date || new Date().toISOString().split('T')[0];
+          if (advance.amount > 0) {
+            newData.transactions = [...newData.transactions, {
+              id: previousDisbursement?.id || generateId('tr'), accountId: safe.id, accountName: safe.name, type: 'expense', amount: advance.amount,
+              category: 'Advances', description: `Advance to ${advance.employeeName}`, referenceNumber: advance.id,
+              date: previousDisbursement?.date || fallbackDate, createdAt: previousDisbursement?.createdAt || new Date().toISOString(),
+              createdBy: previousDisbursement?.createdBy || 'System', ...(branchId ? { branchId } : {}),
+            }];
+          }
+          if (advance.repaidAmount > 0) {
+            newData.transactions = [...newData.transactions, {
+              id: previousRepayment?.id || generateId('tr'), accountId: safe.id, accountName: safe.name, type: 'income', amount: advance.repaidAmount,
+              category: 'Advances', description: `Advance Repayment from ${advance.employeeName}`, referenceNumber: advance.id,
+              date: previousRepayment?.date || fallbackDate, createdAt: previousRepayment?.createdAt || new Date().toISOString(),
+              createdBy: previousRepayment?.createdBy || 'System', ...(branchId ? { branchId } : {}),
+            }];
+          }
+          if (netCashDelta !== 0) {
+            newData = safePostJournal(newData, {
+              sourceType: 'payroll',
+              sourceId: `${advance.id}:update`,
+              description: `Advance Adjustment — ${advance.employeeName}`,
+              date: fallbackDate,
+              createdBy: 'System',
+              lines: netCashDelta < 0
+                ? [
+                    { accountId: 'acc-employee-advances', accountName: 'Employee Advances Receivable', accountNameAr: 'سلف الموظفين', debit: Math.abs(netCashDelta), credit: 0, memo: `Advance ${advance.employeeName}` },
+                    { accountId: safe.id, accountName: safe.name, debit: 0, credit: Math.abs(netCashDelta), memo: `Advance ${advance.employeeName}` },
+                  ]
+                : [
+                    { accountId: safe.id, accountName: safe.name, debit: netCashDelta, credit: 0, memo: `Advance Repayment ${advance.employeeName}` },
+                    { accountId: 'acc-employee-advances', accountName: 'Employee Advances Receivable', accountNameAr: 'سلف الموظفين', debit: 0, credit: netCashDelta, memo: `Advance Repayment ${advance.employeeName}` },
+                  ],
+            });
+          }
+        }
+      }
       saveState(newData);
       return { ...state, data: newData };
+    }
 
-    case 'DELETE_EMPLOYEE_ADVANCE':
-      newData = { ...state.data, employeeAdvances: state.data.employeeAdvances.filter(a => a.id !== action.payload) };
+    case 'DELETE_EMPLOYEE_ADVANCE': {
+      const advance = state.data.employeeAdvances.find(existing => existing.id === action.payload);
+      newData = { ...state.data, employeeAdvances: state.data.employeeAdvances.filter(existing => existing.id !== action.payload) };
+      if (advance) {
+        const netCashDelta = round2(advance.amount - advance.repaidAmount);
+        if (netCashDelta !== 0) {
+          const safe = newData.treasuryAccounts.find(account =>
+            account.type === 'safe' && account.isActive && (!state.data.activeBranchId || !account.branchId || account.branchId === state.data.activeBranchId),
+          );
+          if (!safe || isTreasuryAccountLocked(state.data, safe.id)) return state;
+          newData.treasuryAccounts = newData.treasuryAccounts.map(account =>
+            account.id === safe.id
+              ? { ...account, balance: round2(account.balance + netCashDelta) }
+              : account
+          );
+          newData = safePostJournal(newData, {
+            sourceType: 'payroll',
+            sourceId: `${advance.id}:delete`,
+            description: `Reversal of Employee Advance — ${advance.employeeName}`,
+            date: new Date().toISOString().split('T')[0],
+            createdBy: 'System',
+            lines: netCashDelta > 0
+              ? [
+                  { accountId: safe.id, accountName: safe.name, debit: netCashDelta, credit: 0, memo: `Deleted Advance ${advance.employeeName}` },
+                  { accountId: 'acc-employee-advances', accountName: 'Employee Advances Receivable', accountNameAr: 'سلف الموظفين', debit: 0, credit: netCashDelta, memo: `Deleted Advance ${advance.employeeName}` },
+                ]
+              : [
+                  { accountId: 'acc-employee-advances', accountName: 'Employee Advances Receivable', accountNameAr: 'سلف الموظفين', debit: Math.abs(netCashDelta), credit: 0, memo: `Deleted Advance ${advance.employeeName}` },
+                  { accountId: safe.id, accountName: safe.name, debit: 0, credit: Math.abs(netCashDelta), memo: `Deleted Advance ${advance.employeeName}` },
+                ],
+          });
+        }
+        newData.transactions = newData.transactions.filter(transaction =>
+          !isAutomaticAdvanceDisbursement(transaction, advance) && !isAutomaticAdvanceRepayment(transaction, advance)
+        );
+      }
       saveState(newData);
       return { ...state, data: newData };
+    }
 
     case 'ADD_INSTALLMENT':
       newData = { ...state.data, installments: [...state.data.installments, action.payload] };
@@ -646,15 +2126,61 @@ function appReducer(state: AppContextState, action: Action): AppContextState {
       saveState(newData);
       return { ...state, data: newData };
 
-    case 'ADD_JOURNAL_ENTRY':
-      newData = { ...state.data, journalEntries: [action.payload, ...(state.data.journalEntries || [])] };
+    case 'ADD_JOURNAL_ENTRY': {
+      try {
+        newData = postJournalEntry(state.data, action.payload).updatedState;
+      } catch {
+        return state;
+      }
       saveState(newData);
       return { ...state, data: newData };
+    }
 
-    case 'ADD_MAINTENANCE_RECEIPT':
-      newData = { ...state.data, maintenanceReceipts: [action.payload, ...(state.data.maintenanceReceipts || [])] };
+    case 'ADD_MAINTENANCE_RECEIPT': {
+      const receipt = action.payload;
+      if ((state.data.maintenanceReceipts || []).some(existing => existing.id === receipt.id)) return state;
+      const deposit = round2(Math.max(0, Number(receipt.depositPaid) || 0));
+      newData = { ...state.data, maintenanceReceipts: [receipt, ...(state.data.maintenanceReceipts || [])] };
+      if (deposit > 0) {
+        const safe = newData.treasuryAccounts.find(account =>
+          account.type === 'safe' && account.isActive && (!state.data.activeBranchId || !account.branchId || account.branchId === state.data.activeBranchId),
+        );
+        if (!safe || isTreasuryAccountLocked(state.data, safe.id)) return state;
+        const stamp = receipt.createdAt || new Date().toISOString();
+        const txDate = (receipt.receivedDate || stamp).slice(0, 10);
+        const branchId = safe.branchId || state.data.activeBranchId;
+        newData.treasuryAccounts = newData.treasuryAccounts.map(account =>
+          account.id === safe.id ? { ...account, balance: round2(account.balance + deposit) } : account,
+        );
+        newData.transactions = [...newData.transactions, {
+          id: generateId('tr'),
+          accountId: safe.id,
+          accountName: safe.name,
+          type: 'income',
+          amount: deposit,
+          category: 'Maintenance Deposit',
+          description: `Maintenance Deposit — ${receipt.receiptNumber} (${receipt.customerName})`,
+          referenceNumber: receipt.receiptNumber,
+          date: txDate,
+          createdAt: stamp,
+          createdBy: receipt.createdBy || 'System',
+          ...(branchId ? { branchId } : {}),
+        }];
+        newData = safePostJournal(newData, {
+          sourceType: 'maintenance',
+          sourceId: receipt.id,
+          description: `Maintenance Deposit ${receipt.receiptNumber}`,
+          date: txDate,
+          createdBy: receipt.createdBy || 'System',
+          lines: [
+            { accountId: safe.id, accountName: safe.name, debit: deposit, credit: 0, memo: `Deposit ${receipt.receiptNumber}` },
+            { accountId: 'acc-maintenance-deposits-liability', accountName: 'Maintenance Deposits Liability', accountNameAr: 'أمانات وعربون الصيانة', debit: 0, credit: deposit, memo: `Deposit ${receipt.receiptNumber}` },
+          ],
+        });
+      }
       saveState(newData);
       return { ...state, data: newData };
+    }
 
     case 'UPDATE_MAINTENANCE_STATUS':
       newData = {
@@ -667,10 +2193,15 @@ function appReducer(state: AppContextState, action: Action): AppContextState {
       return { ...state, data: newData };
 
     case 'ADD_CUSTOMER_TRANSACTION': {
+      const transaction = action.payload;
+      const amount = round2(Number(transaction.amount));
+      const hasCustomer = state.data.customers.some(customer => customer.id === transaction.customerId);
+      if (!hasCustomer || !Number.isFinite(amount) || amount <= 0 || !['debit', 'credit'].includes(transaction.direction)) return state;
       newData = {
         ...state.data,
-        customerTransactions: [...(state.data.customerTransactions || []), action.payload],
+        customerTransactions: [...(state.data.customerTransactions || []), { ...transaction, amount }],
       };
+      newData = recalcCustomerBalances(newData);
       saveState(newData);
       return { ...state, data: newData };
     }
@@ -706,7 +2237,8 @@ const READ_ONLY_ALLOWED_ACTIONS = new Set<Action['type']>(['SET_STATE', 'SET_MOD
 // ─── Provider ──────────────────────────────────────────────────
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
-  const [state, rawDispatch] = useReducer(appReducer, {
+  const { user: authenticatedUser } = useAuth();
+  const [state, rawDispatch] = useReducer((current: AppContextState, action: Action) => appReducer(current, action, authenticatedUser || undefined), {
     data: getDefaultState(),
     ui: {
       currentModule: 'dashboard',
@@ -715,8 +2247,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       toast: null,
     },
   });
-  const [booted, setBooted] = useState(false);
+  const [bootStatus, setBootStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [bootAttempt, setBootAttempt] = useState(0);
   const [readOnly, setReadOnly] = useState(false);
+  const loadGenerationRef = useRef(0);
 
   // غلاف dispatch يمنع إجراءات الكتابة عند انتهاء صلاحية الترخيص (قراءة فقط)
   const dispatch: React.Dispatch<Action> = useCallback((action: Action) => {
@@ -727,75 +2262,69 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     rawDispatch(action);
   }, [readOnly]);
 
-  // تحميل الحالة من قاعدة البيانات المحلية (IndexedDB) عند الإقلاع
+  // تحميل الحالة من قاعدة البيانات المحلية/السحابية مع حراسة الهوية والمهلة
   useEffect(() => {
     let mounted = true;
+    const generation = ++loadGenerationRef.current;
+    const targetTeamId = authenticatedUser?.teamId ?? null;
+    setBootStatus('loading');
+    setBootError(null);
+
     (async () => {
-      // Keep a broken/slow cloud request from permanently blocking the UI.
-      let stored = getDefaultState();
       try {
-        stored = await Promise.race([
-          loadStateAsync(),
-          new Promise<AppState>((resolve) => window.setTimeout(() => resolve(getDefaultState()), 8000)),
+        const stored = await Promise.race([
+          loadStateAsync(targetTeamId),
+          new Promise<never>((_, reject) =>
+            window.setTimeout(() => reject(new Error('انتهت مهلة تحميل بيانات المتجر. تحقق من الاتصال وأعد المحاولة.')), 8000),
+          ),
         ]);
+        if (!mounted || generation !== loadGenerationRef.current) return;
+        rawDispatch({ type: 'SET_STATE', payload: stored });
+        setBootStatus('ready');
+        void runDailyBackupIfNeeded(stored);
       } catch (error) {
         console.error('App data bootstrap error:', error);
-      }
-      if (mounted) {
-        dispatch({ type: 'SET_STATE', payload: stored });
-        setBooted(true);
-        // تشغيل النسخ الاحتياطي التلقائي اليومي بعد الإقلاع (تحت Tauri فقط)
-        void runDailyBackupIfNeeded(stored);
+        if (!mounted || generation !== loadGenerationRef.current) return;
+        setBootError(error instanceof Error ? error.message : 'تعذر تحميل بيانات الشركة.');
+        setBootStatus('error');
       }
     })();
     return () => { mounted = false; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [authenticatedUser?.id, authenticatedUser?.teamId, bootAttempt]);
 
   // المزامنة اللحظية للبيانات بين أعضاء الفريق (Real-time synchronization for team_data)
   useEffect(() => {
-    if (!booted) return;
-    
-    let channel: any = null;
+    if (bootStatus !== 'ready' || !authenticatedUser?.teamId) return;
+
+    let channel: RealtimeChannel | null = null;
     let cleanup = false;
+    const teamId = authenticatedUser.teamId;
 
-    import('@/services/auth').then(({ getCurrentUser }) => {
-      getCurrentUser().then(user => {
-        if (cleanup || !user || !user.teamId) return;
-
-        import('@/services/supabase').then(({ supabase }) => {
-          if (cleanup) return;
-          // Legacy monolithic sync
-          channel = supabase
-            .channel('team_data_changes')
-            .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'team_data', filter: `team_id=eq.${user.teamId}` },
-              (payload) => {
-                const newState = payload.new.state_json as AppState;
-                if (newState && Object.keys(newState).length > 0) rawDispatch({ type: 'SET_STATE', payload: newState });
-              }
-            ).subscribe();
-            
-          // New Module Sync: Items
-          supabase.channel('items_realtime')
-            .on('postgres_changes', { event: '*', schema: 'public', table: 'items', filter: `team_id=eq.${user.teamId}` },
-              () => {
-                 // The real way would be to fetch all or merge. For now, we trigger a refresh or handle it gracefully.
-              }
-            ).subscribe();
-        });
-      });
+    import('@/services/supabase').then(({ supabase }) => {
+      if (cleanup) return;
+      channel = supabase
+        .channel(`team_data_changes:${teamId}`)
+        .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'team_data', filter: `team_id=eq.${teamId}` },
+          (payload) => {
+            const nextRow = payload.new as { state_json?: AppState; version?: number };
+            const newState = nextRow.state_json;
+            if (newState && Object.keys(newState).length > 0) {
+              void applyRemoteStateToCache(teamId, newState, nextRow.version);
+              rawDispatch({ type: 'SET_STATE', payload: newState });
+            }
+          },
+        ).subscribe();
     });
 
     return () => {
       cleanup = true;
       if (channel) {
         import('@/services/supabase').then(({ supabase }) => {
-          supabase.removeChannel(channel);
-          supabase.removeChannel(supabase.channel('items_realtime'));
+          if (channel) supabase.removeChannel(channel);
         });
       }
     };
-  }, [booted]);
+  }, [bootStatus, authenticatedUser?.teamId]);
 
   const setModule = useCallback((module: ModuleId) => {
     dispatch({ type: 'SET_MODULE', payload: module });
@@ -823,14 +2352,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     toast.dismiss();
   }, []);
 
-  // Persist on unload
+  // Persist on unload only when state booted cleanly
   useEffect(() => {
+    if (bootStatus !== 'ready') return;
     const handleBeforeUnload = () => {
       saveState(state.data);
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [state.data]);
+  }, [bootStatus, state.data]);
 
   const value: AppContextValue = {
     state,
@@ -842,11 +2372,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setReadOnly,
   };
 
-  if (!booted) {
+  if (bootStatus === 'loading') {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center gap-3 bg-background text-foreground">
         <div className="w-10 h-10 border-4 border-primary/30 border-t-primary rounded-full animate-spin" />
         <p className="text-sm text-muted-foreground">جارٍ تحميل البيانات...</p>
+      </div>
+    );
+  }
+
+  if (bootStatus === 'error') {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center gap-4 bg-background text-foreground p-6 text-center">
+        <div className="max-w-md rounded-xl border border-destructive/30 bg-card p-6 shadow-sm space-y-3">
+          <h2 className="text-base font-semibold text-destructive">تعذّر تحميل بيانات الشركة بأمان</h2>
+          <p className="text-xs text-muted-foreground">{bootError || 'حدث خطأ أثناء الاتصال بقاعدة البيانات. لم يتم استبدال بياناتك.'}</p>
+          <button
+            onClick={() => setBootAttempt(c => c + 1)}
+            className="px-4 py-2 rounded-lg bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90"
+          >
+            إعادة المحاولة
+          </button>
+        </div>
       </div>
     );
   }

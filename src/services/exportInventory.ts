@@ -3,6 +3,7 @@
 // Read-only: لا يعدّل أي بيانات في قاعدة البيانات
 // ============================================================
 import * as XLSX from 'xlsx';
+import { saveFile } from './saveFile';
 import type { Item, Category } from '@/types';
 
 export interface InventoryExportOptions {
@@ -21,7 +22,7 @@ export function exportInventoryToExcel({
   categories,
   currencySymbol = '',
   isRTL = true,
-}: InventoryExportOptions): void {
+}: InventoryExportOptions): Promise<boolean> {
   const getCategoryName = (catId: string) => {
     const cat = categories.find((c) => c.id === catId);
     return isRTL ? (cat?.nameAr || cat?.name || 'بدون فئة') : (cat?.name || cat?.nameAr || 'Uncategorized');
@@ -41,7 +42,7 @@ export function exportInventoryToExcel({
     [`سعر البيع / Sale Price (${currencySymbol})`]: item.salePrice,
     [`سعر الجملة / Wholesale Price (${currencySymbol})`]: item.wholesalePrice,
     [`قيمة المخزون / Stock Value (${currencySymbol})`]:
-      +(item.purchasePrice * item.stockQuantity).toFixed(2),
+      +((item.averageCost ?? item.purchasePrice) * item.stockQuantity).toFixed(2),
     'الحالة / Status': item.isActive ? 'نشط / Active' : 'غير نشط / Inactive',
     'تاريخ الإضافة / Created At': new Date(item.createdAt).toLocaleDateString('ar-EG'),
   }));
@@ -62,7 +63,7 @@ export function exportInventoryToExcel({
     { 'البيان / Item': 'إجمالي الأصناف / Total Items', 'القيمة / Value': items.length },
     {
       'البيان / Item': 'إجمالي قيمة المخزون (تكلفة) / Total Stock Value (Cost)',
-      'القيمة / Value': +items.reduce((s, i) => s + i.purchasePrice * i.stockQuantity, 0).toFixed(2),
+      'القيمة / Value': +items.reduce((s, i) => s + (i.averageCost ?? i.purchasePrice) * i.stockQuantity, 0).toFixed(2),
     },
     {
       'البيان / Item': 'إجمالي قيمة المخزون (بيع) / Total Stock Value (Retail)',
@@ -81,5 +82,5 @@ export function exportInventoryToExcel({
   XLSX.utils.book_append_sheet(wb, wsSummary, isRTL ? 'ملخص' : 'Summary');
 
   const fileName = `inventory_${new Date().toISOString().slice(0, 10)}.xlsx`;
-  XLSX.writeFile(wb, fileName);
+  return saveFile(new Blob([XLSX.write(wb, { bookType: 'xlsx', type: 'array' })], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), fileName);
 }

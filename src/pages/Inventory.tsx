@@ -1,3 +1,4 @@
+import { printDocument } from '@/services/printDocument';
 import { useState, useMemo, useRef, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
@@ -5,15 +6,17 @@ import {
   Plus, Search, Edit2, Trash2, Package, AlertTriangle, X, ChevronRight, ChevronLeft,
   Barcode, Download, Upload, Layers, Tag, Ruler, Boxes, Printer, ImagePlus,
 } from 'lucide-react';
-import { useApp } from '@/context/AppContext';
+import { hasItemReferences, useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { generateId } from '@/db';
 import type { Item, Category, ItemSubUnit } from '@/types';
 import { PageAIInput } from '@/components/ai/PageAIInput';
 import { exportInventoryToExcel } from '@/services/exportInventory';
+import { MAX_IMPORT_ROWS, sanitizeWorkbookRows } from '@/services/excel';
 
 const NEW_CATEGORY_VALUE = '__new__';
 const CATEGORY_COLORS = ['#00355f', '#304054', '#059669', '#D97706', '#DC2626', '#7C3AED', '#DB2777'];
+const MAX_IMPORT_FILE_BYTES = 10 * 1024 * 1024;
 
 type FilterStatus = 'all' | 'in_stock' | 'low_stock' | 'out_of_stock';
 type StockAction = 'receipt' | 'issue' | 'damage' | 'adjust';
@@ -141,6 +144,10 @@ export function Inventory() {
   };
 
   const handleDelete = (itemId: string) => {
+    if (hasItemReferences(state.data, itemId)) {
+      toast.warning(isRTL ? 'لا يمكن حذف صنف له حركة بيع أو شراء أو مرتجع. عطّله بدلًا من ذلك.' : 'This item has sales, purchases, or returns. Deactivate it instead.');
+      return;
+    }
     if (window.confirm(t('notifications.confirmDelete'))) {
       dispatch({ type: 'DELETE_ITEM', payload: itemId });
     }
@@ -215,7 +222,7 @@ export function Inventory() {
   };
   const submitStock = () => {
     const qty = Number(stockQty);
-    if (!stockModal.item || !qty || qty <= 0) return;
+    if (!stockModal.item || Number.isNaN(qty) || (stockModal.action === 'adjust' ? qty < 0 : qty <= 0)) return;
     const { action, item } = stockModal;
     if (action === 'receipt') dispatch({ type: 'STOCK_RECEIPT', payload: { itemId: item!.id, quantity: qty, note: stockNote } });
     else if (action === 'issue') dispatch({ type: 'STOCK_ISSUE', payload: { itemId: item!.id, quantity: qty, note: stockNote } });
@@ -243,6 +250,8 @@ export function Inventory() {
         id: generateId('item'),
         name, nameAr,
         size: combo.size, color: combo.color,
+        stockQuantity: 0,
+        stockByWarehouse: undefined,
         barcode: Math.floor(Math.random() * 9000000000000 + 1000000000000).toString(),
         barcodes: [], subUnits: base.subUnits || [],
         createdAt: new Date().toISOString(),
@@ -282,39 +291,83 @@ export function Inventory() {
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > MAX_IMPORT_FILE_BYTES) {
+      toast.error('ملف Excel كبير جدًا. الحد الأقصى 10 ميجابايت.');
+      e.target.value = '';
+      return;
+    }
     const reader = new FileReader();
     reader.onload = async (ev) => {
-      const XLSX = await import('xlsx');
-      const wb = XLSX.read(ev.target?.result as ArrayBuffer, { type: 'array' });
-      const ws = wb.Sheets[wb.SheetNames[0]];
-      const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws);
-      const parsed: Partial<Item>[] = rows.map(r => ({
-        barcode: String(r.barcode || ''),
-        name: String(r.name || ''),
-        nameAr: String(r.nameAr || r.name || ''),
-        categoryId: '',
-        unit: String(r.unit || 'piece'),
-        purchasePrice: Number(r.purchasePrice) || 0,
-        salePrice: Number(r.salePrice) || 0,
-        wholesalePrice: Number(r.wholesalePrice) || 0,
-        stockQuantity: Number(r.stockQuantity) || 0,
-        minStockLevel: Number(r.minStockLevel) || 0,
-        size: r.size ? String(r.size) : '',
-        color: r.color ? String(r.color) : '',
-        manufacturer: r.manufacturer ? String(r.manufacturer) : '',
-        profitMargin: r.profitMargin ? Number(r.profitMargin) : 0,
-        barcodes: r.barcodes ? String(r.barcodes).split(';').map((s: string) => s.trim()).filter(Boolean) : [],
-        subUnits: [],
-      }));
-      setImportRows(parsed.filter(r => r.name && r.barcode));
+      try {
+        const XLSX = await import('xlsx');
+        const wb = XLSX.read(ev.target?.result as ArrayBuffer, {
+          type: 'array',
+          cellFormula: false,
+          cellHTML: false,
+          bookVBA: false,
+          WTF: false,
+          sheetRows: MAX_IMPORT_ROWS + 1,
+        });
+        const ws = wb.Sheets[wb.SheetNames[0]];
+        const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws);
+        const rows = sanitizeWorkbookRows(rawRows);
+        const pick = (row: Record<string, unknown>, ...prefixes: string[]): unknown => {
+          for (const key of prefixes) {
+            if (row[key] !== undefined && row[key] !== '') return row[key];
+          }
+          for (const [k, v] of Object.entries(row)) {
+            if (v !== undefined && v !== '' && prefixes.some(p => k.toLowerCase().startsWith(p.toLowerCase()))) return v;
+          }
+          return undefined;
+        };
+        const parsed = rows.map(r => {
+          const nameEn = String(pick(r, 'name', 'Item Name (EN)', 'اسم الصنف') || '');
+          const nameAr = String(pick(r, 'nameAr', 'اسم الصنف (AR) / Item Name', 'اسم الصنف (AR)') || nameEn);
+          const categoryLabel = String(pick(r, 'category', 'categoryId', 'الفئة / Category', 'الفئة') || '').trim();
+          const matchedCat = categories.find(c =>
+            c.id === categoryLabel ||
+            c.name.toLowerCase() === categoryLabel.toLowerCase() ||
+            c.nameAr.toLowerCase() === categoryLabel.toLowerCase() ||
+            getCategoryName(c.id).toLowerCase() === categoryLabel.toLowerCase(),
+          );
+          return {
+            barcode: String(pick(r, 'barcode', 'الكود / Code', 'Code', 'الكود') || ''),
+            name: nameEn || nameAr,
+            nameAr,
+            categoryId: matchedCat?.id || '',
+            unit: String(pick(r, 'unit', 'الوحدة / Unit', 'الوحدة') || 'piece'),
+            purchasePrice: Number(pick(r, 'purchasePrice', 'سعر الشراء / Purchase Price', 'Purchase Price')) || 0,
+            salePrice: Number(pick(r, 'salePrice', 'سعر البيع / Sale Price', 'Sale Price')) || 0,
+            wholesalePrice: Number(pick(r, 'wholesalePrice', 'سعر الجملة / Wholesale Price', 'Wholesale Price')) || 0,
+            stockQuantity: Number(pick(r, 'stockQuantity', 'الكمية / Qty', 'Qty', 'الكمية')) || 0,
+            minStockLevel: Number(pick(r, 'minStockLevel', 'الحد الأدنى / Min Stock', 'Min Stock')) || 0,
+            size: pick(r, 'size', 'المقاس') ? String(pick(r, 'size', 'المقاس')) : '',
+            color: pick(r, 'color', 'اللون') ? String(pick(r, 'color', 'اللون')) : '',
+            manufacturer: pick(r, 'manufacturer', 'الشركة المصنعة') ? String(pick(r, 'manufacturer', 'الشركة المصنعة')) : '',
+            profitMargin: Number(pick(r, 'profitMargin', 'هامش الربح')) || 0,
+            barcodes: r.barcodes ? String(r.barcodes).split(';').map((s: string) => s.trim()).filter(Boolean) : [],
+            subUnits: [],
+            ...(categoryLabel ? { _categoryLabel: categoryLabel } : {}),
+          };
+        });
+        setImportRows(parsed.filter(r => r.name && r.barcode));
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : (isRTL ? 'تعذر قراءة ملف الاستيراد.' : 'Failed to parse import file.'));
+      }
     };
     reader.readAsArrayBuffer(file);
   };
 
   const confirmImport = () => {
     importRows.forEach(r => {
-      const cat = categories.find(c => getCategoryName(c.id) === String((r as Record<string, unknown>).category ?? ''));
-      dispatch({ type: 'ADD_ITEM', payload: { ...emptyForm(cat?.id || categories[0]?.id || NEW_CATEGORY_VALUE), ...r, categoryId: cat?.id || categories[0]?.id || NEW_CATEGORY_VALUE, id: generateId('item'), createdAt: new Date().toISOString() } as Item });
+      const catLabel = String((r as Record<string, unknown>)._categoryLabel ?? '');
+      const matched = categories.find(c =>
+        c.id === r.categoryId ||
+        (catLabel && (c.name.toLowerCase() === catLabel.toLowerCase() || c.nameAr.toLowerCase() === catLabel.toLowerCase() || getCategoryName(c.id).toLowerCase() === catLabel.toLowerCase())),
+      );
+      const resolvedCatId = matched?.id || r.categoryId || categories[0]?.id || NEW_CATEGORY_VALUE;
+      const { _categoryLabel: _drop, ...cleanRow } = r as Record<string, unknown>;
+      dispatch({ type: 'ADD_ITEM', payload: { ...emptyForm(resolvedCatId), ...cleanRow, categoryId: resolvedCatId, id: generateId('item'), createdAt: new Date().toISOString() } as Item });
     });
     setImportRows([]);
     setImportModal(false);
@@ -759,7 +812,10 @@ export function Inventory() {
             <div className={`flex items-center justify-between mb-4 ${isRTL ? 'flex-row-reverse' : ''}`}>
               <h3 className="text-lg font-bold text-foreground">{t('inventory.printBarcodes')} ({selectedItems.length})</h3>
               <div className={`flex gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                <button onClick={() => window.print()} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90">{t('common.print')}</button>
+                <button onClick={() => {
+                  const labels = document.querySelector('.print-barcodes');
+                  if (labels) printDocument(`<!doctype html><html><head><title>Barcodes</title><style>body{font-family:Arial}.labels{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.labels>div{border:1px solid #ddd;text-align:center;padding:12px;break-inside:avoid}svg{max-width:100%;height:60px}</style></head><body><div class="labels">${labels.innerHTML}</div></body></html>`);
+                }} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90">{t('common.print')}</button>
                 <button onClick={() => setBarcodeModal(false)} className="px-4 py-2 border border-border rounded-lg text-sm text-muted-foreground hover:bg-accent">{t('common.close')}</button>
               </div>
             </div>

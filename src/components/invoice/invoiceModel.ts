@@ -50,7 +50,9 @@ export function normalizeInvoice(
   const partyName =
     'customerName' in invoice ? invoice.customerName : invoice.supplierName;
   const prevBal = previousBalance ?? party?.balance ?? 0;
-  const downPayment = ('downPayment' in invoice ? invoice.downPayment : undefined) ?? 0;
+  const downPayment = ('downPayment' in invoice && typeof invoice.downPayment === 'number')
+    ? invoice.downPayment
+    : (invoice.paid ?? 0);
   const netAmount = invoice.total + prevBal - downPayment;
   return {
     invoiceNumber: invoice.invoiceNumber,

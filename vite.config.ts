@@ -4,9 +4,9 @@ import { defineConfig } from "vite"
 import { inspectAttr } from 'kimi-plugin-inspect-react'
 
 // https://vite.dev/config/
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   base: './',
-  plugins: [inspectAttr(), react()],
+  plugins: [...(mode === 'development' ? [inspectAttr()] : []), react()],
   server: {
     port: 3000,
     // Tauri writes locked .dll/.exe files here while Vite is watching. Watching
@@ -21,15 +21,30 @@ export default defineConfig({
     },
   },
   build: {
+    // A manifest makes lazy-route and vendor-chunk relationships inspectable in
+    // CI without changing Tauri's relative-asset loading behaviour.
+    manifest: true,
     rollupOptions: {
       output: {
-        manualChunks: {
-          'react-vendor': ['react', 'react-dom', 'react-router', 'react-router-dom'],
-          'radix-vendor': ['@radix-ui/react-dialog', '@radix-ui/react-select', '@radix-ui/react-tooltip'],
-          'charts': ['recharts'],
-          'i18n': ['i18next', 'react-i18next', 'i18next-browser-languagedetector'],
+        manualChunks(id) {
+          // Keep large, feature-specific libraries out of the application entry
+          // chunk. This preserves Vite's dynamic page imports and is compatible
+          // with Tauri's locally served, relative asset paths.
+          if (id.includes('node_modules/pdfjs-dist')) return 'pdf';
+          if (id.includes('node_modules/jspdf')) return 'pdf';
+          if (id.includes('node_modules/xlsx')) return 'xlsx';
+          if (id.includes('node_modules/recharts')) return 'charts';
+
+          if (id.includes('node_modules/react-dom') ||
+              id.includes('node_modules/react-router') ||
+              id.includes('node_modules/react/')) return 'react-vendor';
+
+          if (id.includes('node_modules/@radix-ui/')) return 'radix-vendor';
+
+          if (id.includes('node_modules/i18next') ||
+              id.includes('node_modules/react-i18next')) return 'i18n';
         },
       },
     },
   },
-});
+}));

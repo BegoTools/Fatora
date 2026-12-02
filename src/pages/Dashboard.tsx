@@ -17,7 +17,11 @@ export function Dashboard() {
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
   const { state } = useApp();
-  const { items, salesInvoices, employees, notifications } = state.data;
+  const { items, salesInvoices, employees, notifications, activeBranchId } = state.data;
+  const postedSales = useMemo(
+    () => salesInvoices.filter(s => (s.lifecycleStatus || 'posted') === 'posted' && (!activeBranchId || !s.branchId || s.branchId === activeBranchId)),
+    [salesInvoices, activeBranchId],
+  );
   const [revenueRange, setRevenueRange] = useState<'week' | 'month' | 'year'>('week');
 
   const dashboardStats = useMemo(() => {
@@ -26,13 +30,13 @@ export function Dashboard() {
   const activeItems = items.filter(i => i.isActive).length;
 
   const today = new Date().toISOString().split('T')[0];
-  const todaySales = salesInvoices.filter(s => s.createdAt.startsWith(today));
+  const todaySales = postedSales.filter(s => s.createdAt.startsWith(today));
   const todayRevenue = todaySales.reduce((sum, s) => sum + s.total, 0);
 
   const yesterdayDate = new Date();
   yesterdayDate.setDate(yesterdayDate.getDate() - 1);
   const yesterday = yesterdayDate.toISOString().split('T')[0];
-  const yesterdaySales = salesInvoices.filter(s => s.createdAt.startsWith(yesterday));
+  const yesterdaySales = postedSales.filter(s => s.createdAt.startsWith(yesterday));
   const yesterdayRevenue = yesterdaySales.reduce((sum, s) => sum + s.total, 0);
   
   const revenueChangePct = yesterdayRevenue === 0 
@@ -43,7 +47,7 @@ export function Dashboard() {
   const activeStaff = employees.filter(e => e.isActive).length;
   const unreadAlerts = notifications.filter(n => !n.isRead && n.type === 'warning').length;
     return { lowStockItems, outOfStockItems, activeItems, todaySales, todayRevenue, yesterdaySales, yesterdayRevenue, revenueChangePct, revenueTrend, activeStaff, unreadAlerts };
-  }, [items, salesInvoices, employees, notifications]);
+  }, [items, postedSales, employees, notifications]);
 
   const { lowStockItems, outOfStockItems, activeItems, todayRevenue, revenueChangePct, revenueTrend, activeStaff, unreadAlerts } = dashboardStats;
 
@@ -55,7 +59,7 @@ export function Dashboard() {
         return d.toISOString().split('T')[0];
       });
       return last7Days.map(date => {
-        const daySales = salesInvoices.filter(s => s.createdAt.startsWith(date));
+        const daySales = postedSales.filter(s => s.createdAt.startsWith(date));
         return {
           day: new Date(date).toLocaleDateString(isRTL ? 'ar-EG' : 'en-US', { weekday: 'short' }),
           sales: daySales.reduce((sum, s) => sum + s.total, 0),
@@ -71,7 +75,7 @@ export function Dashboard() {
       return last4Weeks.map((date, i) => {
         const weekEnd = new Date(date);
         weekEnd.setDate(weekEnd.getDate() + 7);
-        const weekSales = salesInvoices.filter(s => {
+        const weekSales = postedSales.filter(s => {
           const sDate = new Date(s.createdAt);
           return sDate >= date && sDate < weekEnd;
         });
@@ -88,7 +92,7 @@ export function Dashboard() {
         return d;
       });
       return last12Months.map(date => {
-        const monthSales = salesInvoices.filter(s => {
+        const monthSales = postedSales.filter(s => {
           const sDate = new Date(s.createdAt);
           return sDate.getMonth() === date.getMonth() && sDate.getFullYear() === date.getFullYear();
         });
@@ -99,7 +103,7 @@ export function Dashboard() {
         };
       });
     }
-  }, [revenueRange, salesInvoices, isRTL]);
+  }, [revenueRange, postedSales, isRTL]);
 
   const salesByCategory = state.data.categories
     .filter(c => !c.parentId)
@@ -109,7 +113,7 @@ export function Dashboard() {
         const subCats = state.data.categories.filter(sc => sc.parentId === cat.id);
         return subCats.some(sc => sc.id === i.categoryId);
       });
-      const catRevenue = salesInvoices.reduce((sum, inv) => {
+      const catRevenue = postedSales.reduce((sum, inv) => {
         const catSaleItems = inv.items.filter(si => catItems.some(ci => ci.id === si.itemId));
         return sum + catSaleItems.reduce((s, ci) => s + ci.total, 0);
       }, 0);
@@ -118,7 +122,7 @@ export function Dashboard() {
     .filter(c => c.value > 0);
 
   const itemSalesMap: Record<string, { name: string; nameAr: string; quantity: number; revenue: number }> = {};
-  salesInvoices.forEach(inv => {
+  postedSales.forEach(inv => {
     inv.items.forEach(item => {
       if (!itemSalesMap[item.itemId]) {
         const fullItem = items.find(i => i.id === item.itemId);
@@ -360,7 +364,7 @@ export function Dashboard() {
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
-              {salesInvoices.slice(-5).reverse().map(inv => (
+              {postedSales.slice(-5).reverse().map(inv => (
                 <tr key={inv.id} className="hover:bg-muted/50 transition-colors">
                   <td className="px-5 py-3 font-mono text-primary font-medium">{inv.invoiceNumber}</td>
                   <td className="px-5 py-3 text-foreground">{inv.customerName}</td>

@@ -2,63 +2,85 @@
 // Easy Store ERP - بناء سياق البيانات للذكاء الاصطناعي
 // ============================================================
 // يجمع هذا الملف بيانات من حالة التطبيق لإرسالها مع طلب AI
+// مع احترام صلاحيات المستخدم والفرع النشط ومنع تسريب البيانات الحساسة.
 // ============================================================
 
 import type { AppState } from '@/types';
+import type { PermissionAction, PermissionModule } from '@/types/permissions';
+
+export interface AIContextScopeOptions {
+  can?: (module: PermissionModule, action?: PermissionAction) => boolean;
+  branchId?: string;
+}
+
+const isPostedDoc = (doc: { lifecycleStatus?: string }) => (doc.lifecycleStatus || 'posted') === 'posted';
 
 // ============================================================
 // بناء ملخص للبيانات الحالية لإرساله مع طلب AI
 // ============================================================
-export function buildAIContext(state: AppState): string {
-  const { items, customers, suppliers, salesInvoices, purchaseInvoices } = state;
+export function buildAIContext(state: AppState, scope?: AIContextScopeOptions): string {
+  const canView = (mod: PermissionModule) => (scope?.can ? scope.can(mod, 'view') : true);
+  const branchId = scope?.branchId ?? state.activeBranchId;
+  const inBranch = <T extends { branchId?: string }>(row: T) => !branchId || !row.branchId || row.branchId === branchId;
 
-  // حساب الإحصائيات الأساسية
-  const totalItems = items.length;
-  const lowStock = items.filter(i => i.stockQuantity > 0 && i.stockQuantity <= i.minStockLevel).length;
-  const outOfStock = items.filter(i => i.stockQuantity === 0).length;
-  const totalCustomers = customers.length;
-  const totalSuppliers = suppliers.length;
-  const totalSales = salesInvoices.reduce((sum, inv) => sum + inv.total, 0);
-  const totalPurchases = purchaseInvoices.reduce((sum, inv) => sum + inv.total, 0);
+  const lines: string[] = ['## إحصائيات النظام المتاحة حسب صلاحياتك:'];
 
-  const totalCostOfGoodsSold = salesInvoices.reduce((sum, inv) => {
-    return sum + inv.items.reduce((itemSum, saleItem) => {
-      const item = items.find(i => i.id === saleItem.itemId);
-      const cost = item ? (item.purchasePrice * saleItem.quantity) : 0;
-      return itemSum + cost;
-    }, 0);
-  }, 0);
+  if (canView('inventory')) {
+    const items = state.items || [];
+    const lowStock = items.filter(i => i.stockQuantity > 0 && i.stockQuantity <= i.minStockLevel).length;
+    const outOfStock = items.filter(i => i.stockQuantity === 0).length;
+    lines.push(`- إجمالي الأصناف: ${items.length}`);
+    lines.push(`- أصناف منخفضة المخزون: ${lowStock}`);
+    lines.push(`- أصناف نفذت من المخزون: ${outOfStock}`);
+  }
 
-  const totalExpenses = (state.transactions || [])
-    .filter(t => t.type === 'expense')
-    .reduce((sum, t) => sum + t.amount, 0);
+  if (canView('customers')) {
+    const customers = (state.customers || []).filter(inBranch);
+    const totalCustomerDebt = customers.reduce((sum, c) => sum + c.balance, 0);
+    lines.push(`- إجمالي العملاء: ${customers.length}`);
+    lines.push(`- إجمالي مديونية العملاء: ${totalCustomerDebt.toLocaleString()}`);
+  }
 
-  const totalProfit = totalSales - totalCostOfGoodsSold - totalExpenses;
-  
-  const totalCustomerDebt = customers.reduce((sum, c) => sum + c.balance, 0);
-  const totalSupplierDebt = suppliers.reduce((sum, s) => sum + s.balance, 0);
+  const postedSales = (state.salesInvoices || []).filter(inv => isPostedDoc(inv) && inBranch(inv));
+  if (canView('sales')) {
+    const totalSales = postedSales.reduce((sum, inv) => sum + inv.total, 0);
+    lines.push(`- إجمالي المبيعات المرحلة: ${totalSales.toLocaleString()}`);
+  }
 
-  return `
-## إحصائيات النظام:
-- إجمالي الأصناف: ${totalItems}
-- أصناف منخفضة المخزون: ${lowStock}
-- أصناف نفذت من المخزون: ${outOfStock}
-- إجمالي العملاء: ${totalCustomers}
-- إجمالي الموردين: ${totalSuppliers}
-- إجمالي المبيعات: ${totalSales.toLocaleString()}
-- إجمالي المشتريات: ${totalPurchases.toLocaleString()}
-- إجمالي الأرباح: ${totalProfit.toLocaleString()}
-- إجمالي مديونية العملاء: ${totalCustomerDebt.toLocaleString()}
-- إجمالي مديونية الموردين: ${totalSupplierDebt.toLocaleString()}
+  const postedPurchases = (state.purchaseInvoices || []).filter(inv => isPostedDoc(inv) && inBranch(inv));
+  if (canView('purchases')) {
+    const suppliers = state.suppliers || [];
+    const totalPurchases = postedPurchases.reduce((sum, inv) => sum + inv.total, 0);
+    const totalSupplierDebt = suppliers.reduce((sum, s) => sum + s.balance, 0);
+    lines.push(`- إجمالي الموردين: ${suppliers.length}`);
+    lines.push(`- إجمالي المشتريات المرحلة: ${totalPurchases.toLocaleString()}`);
+    lines.push(`- إجمالي مديونية الموردين: ${totalSupplierDebt.toLocaleString()}`);
+  }
 
-## آخر 5 مبيعات:
-${salesInvoices.slice(-5).map(inv =>
-  `- ${inv.invoiceNumber}: ${inv.customerName} - ${inv.total.toLocaleString()} (${inv.paymentStatus})`
-).join('\n')}
+  if (canView('reports')) {
+    const itemMap = new Map((state.items || []).map(i => [i.id, i]));
+    const totalSales = postedSales.reduce((sum, inv) => sum + inv.total, 0);
+    const totalCOGS = postedSales.reduce((sum, inv) => sum + inv.items.reduce((s, li) => {
+      const it = itemMap.get(li.itemId);
+      const cost = li.unitCost ?? it?.averageCost ?? it?.purchasePrice ?? 0;
+      return s + cost * li.quantity;
+    }, 0), 0);
+    lines.push(`- مجمل ربح المبيعات التقديري: ${(totalSales - totalCOGS).toLocaleString()}`);
+  }
 
-## آخر 5 مشتريات:
-${purchaseInvoices.slice(-5).map(inv =>
-  `- ${inv.invoiceNumber}: ${inv.supplierName} - ${inv.total.toLocaleString()} (${inv.paymentStatus})`
-).join('\n')}
-  `.trim();
+  if (canView('sales') && postedSales.length > 0) {
+    lines.push('', '## آخر 5 مبيعات (ملخص بدون بيانات شخصية):');
+    for (const inv of postedSales.slice(-5)) {
+      lines.push(`- ${inv.invoiceNumber}: ${inv.total.toLocaleString()} (${inv.paymentStatus})`);
+    }
+  }
+
+  if (canView('purchases') && postedPurchases.length > 0) {
+    lines.push('', '## آخر 5 مشتريات (ملخص بدون بيانات شخصية):');
+    for (const inv of postedPurchases.slice(-5)) {
+      lines.push(`- ${inv.invoiceNumber}: ${inv.total.toLocaleString()} (${inv.paymentStatus})`);
+    }
+  }
+
+  return lines.join('\n').trim();
 }

@@ -13,8 +13,13 @@ import {
   normalizePermissions,
   canDo,
 } from '@/types/permissions';
+import { supabase } from '@/services/supabase';
+import { getCurrentUser } from '@/services/auth';
 
 const ROLES_KEY = 'auth_roles';
+function rolesStorageKey(teamId?: string | null): string {
+  return `${ROLES_KEY}:${teamId || 'local'}`;
+}
 
 // ------------------------------------------------------------
 // الرتب المدمجة الافتراضية
@@ -174,9 +179,6 @@ export function isSystemRoleId(id: string): boolean {
 // ------------------------------------------------------------
 // التحميل والحفظ (مع زرع الرتب المدمجة وضمان اكتمال الهيكل)
 // ------------------------------------------------------------
-import { supabase } from '@/services/supabase';
-import { getCurrentUser } from '@/services/auth';
-
 export async function getRoles(): Promise<RoleDefinition[]> {
   const defaults = defaultRoles();
   const byId = new Map<string, RoleDefinition>();
@@ -184,8 +186,10 @@ export async function getRoles(): Promise<RoleDefinition[]> {
   for (const def of defaults) byId.set(def.id, def);
 
   let stored: RoleDefinition[] = [];
+  let teamId: string | null = null;
   try {
     const user = await getCurrentUser();
+    teamId = user?.teamId ?? null;
     if (user && user.teamId) {
       const { data, error } = await supabase
         .from('team_data')
@@ -195,16 +199,16 @@ export async function getRoles(): Promise<RoleDefinition[]> {
       
       if (!error && data?.state_json?.customRoles) {
         stored = data.state_json.customRoles;
-        // Keep IDB as a local backup
-        await idbSet(ROLES_KEY, stored);
+        // Keep IDB as a tenant-scoped local backup
+        await idbSet(rolesStorageKey(teamId), stored);
       } else {
-        stored = (await idbGet<RoleDefinition[]>(ROLES_KEY)) ?? [];
+        stored = (await idbGet<RoleDefinition[]>(rolesStorageKey(teamId))) ?? [];
       }
     } else {
-      stored = (await idbGet<RoleDefinition[]>(ROLES_KEY)) ?? [];
+      stored = (await idbGet<RoleDefinition[]>(rolesStorageKey(null))) ?? [];
     }
   } catch {
-    stored = (await idbGet<RoleDefinition[]>(ROLES_KEY)) ?? [];
+    stored = (await idbGet<RoleDefinition[]>(rolesStorageKey(teamId))) ?? [];
   }
 
   for (const role of stored) {
@@ -228,31 +232,46 @@ export async function getRoles(): Promise<RoleDefinition[]> {
   });
 }
 
-async function saveRoles(roles: RoleDefinition[]): Promise<void> {
+async function saveRoles(roles: RoleDefinition[]): Promise<{ ok: boolean; error?: string }> {
   const customRoles = roles.filter(r => r.id !== 'owner');
-  await idbSet(ROLES_KEY, customRoles);
-  
-  try {
-    const user = await getCurrentUser();
-    if (user && user.teamId) {
-      // Fetch current state, append customRoles, save back
-      const { data } = await supabase
-        .from('team_data')
-        .select('state_json')
-        .eq('team_id', user.teamId)
-        .single();
-      
-      if (data) {
-        const state_json = { ...data.state_json, customRoles };
-        await supabase
-          .from('team_data')
-          .update({ state_json, updated_at: new Date().toISOString() })
-          .eq('team_id', user.teamId);
-      }
+  const user = await getCurrentUser();
+  const teamId = user?.teamId ?? null;
+  await idbSet(rolesStorageKey(teamId), customRoles);
+
+  if (!user || !user.teamId) return { ok: true };
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const { data, error: readErr } = await supabase
+      .from('team_data')
+      .select('state_json, version')
+      .eq('team_id', user.teamId)
+      .single();
+
+    if (readErr || !data) {
+      return { ok: false, error: readErr?.message || 'team_data_unavailable' };
     }
-  } catch (err) {
-    console.error('Failed to sync roles to supabase:', err);
+
+    const currentVersion = typeof (data as { version?: unknown }).version === 'number'
+      ? (data as { version: number }).version
+      : 1;
+    const state_json = { ...(data.state_json || {}), customRoles };
+    const { data: updated, error: updateErr } = await supabase
+      .from('team_data')
+      .update({ state_json, updated_at: new Date().toISOString(), version: currentVersion + 1 })
+      .eq('team_id', user.teamId)
+      .eq('version', currentVersion)
+      .select('version')
+      .maybeSingle();
+
+    if (updateErr) {
+      return { ok: false, error: updateErr.message };
+    }
+    if (updated) {
+      return { ok: true };
+    }
   }
+
+  return { ok: false, error: 'concurrent_role_update_conflict' };
 }
 
 export async function getRole(id: string): Promise<RoleDefinition | undefined> {
@@ -293,7 +312,8 @@ export async function createRole(
     permissions: normalizePermissions(permissions),
     createdAt: new Date().toISOString(),
   };
-  await saveRoles([...roles, role]);
+  const saved = await saveRoles([...roles, role]);
+  if (!saved.ok) return { ok: false, error: 'invalid' };
   return { ok: true, role };
 }
 
@@ -315,23 +335,35 @@ export async function updateRole(
     permissions: changes.permissions ? normalizePermissions(changes.permissions) : role.permissions,
   };
   const next = roles.map(r => (r.id === id ? updated : r));
-  await saveRoles(next);
+  const saved = await saveRoles(next);
+  if (!saved.ok) return { ok: false, error: 'invalid' };
 
   // Sync these updated permissions to all users who have this role
   if (changes.permissions) {
     try {
       const user = await getCurrentUser();
       if (user && user.teamId) {
-        const { data: members } = await supabase
+        const { data: members, error: membersErr } = await supabase
           .from('team_members')
           .select('id')
           .eq('team_id', user.teamId)
           .eq('role', id);
+        if (membersErr) return { ok: false, error: 'invalid' };
         
         if (members && members.length > 0) {
-          const permsToInsert: any[] = [];
+          const permsToInsert: Array<{
+            team_member_id: string;
+            team_id: string;
+            module: PermissionModule;
+            can_view: boolean;
+            can_create: boolean;
+            can_edit: boolean;
+            can_delete: boolean;
+            updated_at: string;
+          }> = [];
           for (const member of members) {
-            for (const [module, p] of Object.entries(updated.permissions)) {
+            for (const module of Object.keys(updated.permissions) as PermissionModule[]) {
+              const p = updated.permissions[module];
               permsToInsert.push({
                 team_member_id: member.id,
                 team_id: user.teamId,
@@ -346,7 +378,10 @@ export async function updateRole(
           }
           if (permsToInsert.length > 0) {
             const { error: upsertErr } = await supabase.from('permissions').upsert(permsToInsert, { onConflict: 'team_member_id, module' });
-            if (upsertErr) console.warn('updateRole permissions sync warning:', upsertErr.message);
+            if (upsertErr) {
+              console.warn('updateRole permissions sync warning:', upsertErr.message);
+              return { ok: false, error: 'invalid' };
+            }
             
             // Broadcast the change to immediately update connected clients
             for (const member of members) {
@@ -361,6 +396,7 @@ export async function updateRole(
       }
     } catch (err) {
       console.error('Failed to sync updated role permissions to users:', err);
+      return { ok: false, error: 'invalid' };
     }
   }
 
@@ -371,7 +407,8 @@ export async function deleteRole(id: string): Promise<RoleSaveResult> {
   if (isSystemRoleId(id)) return { ok: false, error: 'protected' };
   const roles = await getRoles();
   if (!roles.some(r => r.id === id)) return { ok: false, error: 'not_found' };
-  await saveRoles(roles.filter(r => r.id !== id));
+  const saved = await saveRoles(roles.filter(r => r.id !== id));
+  if (!saved.ok) return { ok: false, error: 'invalid' };
   return { ok: true };
 }
 

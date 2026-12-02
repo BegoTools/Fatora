@@ -1,50 +1,42 @@
 import { createClient } from '@supabase/supabase-js';
 
-const supabaseUrl = 'https://xlbunuzlvnbzmfuhuuna.supabase.co';
-const supabaseAnonKey = 'sb_publishable_d23J02xg8mHofZR91WxaZA_wb4PwpEc';
+const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
+const supabaseAnonKey = process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY;
+const email = process.env.TEST_USER_EMAIL;
+const password = process.env.TEST_USER_PASSWORD;
+
+if (!supabaseUrl || !supabaseAnonKey || !email || !password) {
+  console.error('Required env vars: SUPABASE_URL, SUPABASE_ANON_KEY, TEST_USER_EMAIL, TEST_USER_PASSWORD');
+  process.exit(1);
+}
 
 const supabase = createClient(supabaseUrl, supabaseAnonKey);
 
 async function checkUser() {
   console.log('--- Checking Owner Account Login ---');
-  const email = 'sss@gmail.com';
-  const password = 'ssssssss';
-
   const { data, error } = await supabase.auth.signInWithPassword({ email, password });
 
   if (error) {
-    console.error('❌ Owner Login Error:', error);
+    console.error('Owner Login Error:', error);
+    process.exitCode = 1;
     return;
   }
 
-  console.log('✅ Owner Login Successful!');
-  console.log('User ID:', data.user.id);
-  console.log('User Email:', data.user.email);
+  console.log('Owner Login Successful! User ID:', data.user.id);
 
-  // Check team_members
   const { data: member, error: memberErr } = await supabase
     .from('team_members')
     .select('*')
     .eq('user_id', data.user.id);
-
   console.log('Team Members record:', member, memberErr);
 
-  // Check teams
-  const { data: teams, error: teamsErr } = await supabase
-    .from('teams')
-    .select('*');
+  const { data: teams, error: teamsErr } = await supabase.from('teams').select('*');
   console.log('Teams record:', teams, teamsErr);
 
-  // Check team_invitations
-  const { data: invites, error: invitesErr } = await supabase
-    .from('team_invitations')
-    .select('*');
+  const { data: invites, error: invitesErr } = await supabase.from('team_invitations').select('*');
   console.log('Invitations:', invites, invitesErr);
 
-  // Check permissions
-  const { data: perms, error: permsErr } = await supabase
-    .from('permissions')
-    .select('*');
+  const { data: perms, error: permsErr } = await supabase.from('permissions').select('*');
   console.log('Permissions:', perms, permsErr);
 }
 

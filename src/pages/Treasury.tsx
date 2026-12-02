@@ -1,30 +1,49 @@
 import { useState, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
-import { Plus, Search, ArrowRightLeft, TrendingUp, TrendingDown, Landmark, Wallet, Vault, X } from 'lucide-react';
+import { Plus, Search, ArrowRightLeft, TrendingUp, TrendingDown, Landmark, Wallet, Vault, X, ChevronLeft, ChevronRight } from 'lucide-react';
 
 import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { generateId } from '@/db';
 import { round2 } from '@/services/tax';
-import type { Transaction } from '@/types';
+import { CashAuditModal } from '@/components/cashAudit/CashAuditModal';
+import type { TreasuryAccount } from '@/types';
+import { closeTreasuryShift, createTreasuryAccountWithOpeningBalance, isTreasuryAccountLocked, postPartyVoucher, reopenTreasuryShift, transferTreasuryFunds } from '@/services/treasuryControls';
 
 export function Treasury() {
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
   const { state, dispatch } = useApp();
-  const { user, can } = useAuth();
-  const { treasuryAccounts, transactions } = state.data;
+  const { user, can, isOwner } = useAuth();
+  const { treasuryAccounts, transactions, customers, suppliers, branches = [], branchMemberships = [], activeBranchId } = state.data;
+  const accessibleBranches = useMemo(() => {
+    if (user?.role === 'owner' || branchMemberships.length === 0) return branches.filter(branch => branch.isActive);
+    return branches.filter(branch => branch.isActive && branchMemberships.some(member => member.branchId === branch.id && member.userId === user?.id && member.isActive));
+  }, [branches, branchMemberships, user?.id, user?.role]);
+  const isAccountInActiveBranch = (account: TreasuryAccount) => !activeBranchId || !account.branchId || account.branchId === activeBranchId;
+  const branchAccounts = treasuryAccounts.filter(isAccountInActiveBranch);
 
   const [view, setView] = useState<'accounts' | 'transactions' | 'assets'>('accounts');
   const [showTransactionModal, setShowTransactionModal] = useState(false);
   const [showTransferModal, setShowTransferModal] = useState(false);
+  const [showAccountModal, setShowAccountModal] = useState(false);
+  const [showCashAuditModal, setShowCashAuditModal] = useState(false);
+  const [showShiftModal, setShowShiftModal] = useState(false);
+  const [showReopenModal, setShowReopenModal] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [currentPage, setCurrentPage] = useState(1);
+  const itemsPerPage = 20;
+
+  const emptyAccountForm = { name: '', nameAr: '', type: 'safe' as TreasuryAccount['type'], openingBalance: 0, accountNumber: '', bankName: '' };
+  const [accountForm, setAccountForm] = useState(emptyAccountForm);
 
   const [transactionForm, setTransactionForm] = useState({
     accountId: '', type: 'income' as 'income' | 'expense', amount: 0,
-    description: '', referenceNumber: '', category: '',
+    description: '', referenceNumber: '', category: '', partyType: 'none' as 'none' | 'customer' | 'supplier', partyId: '',
   });
+  const [shiftForm, setShiftForm] = useState({ accountId: '', countedBalance: 0, notes: '', referenceNumber: '' });
+  const [reopenForm, setReopenForm] = useState({ accountId: '', reason: '', referenceNumber: '' });
 
   const [transferForm, setTransferForm] = useState({
     fromAccountId: '', toAccountId: '', amount: 0, description: '',
@@ -41,10 +60,10 @@ export function Treasury() {
     }
   };
 
-  const totalBalance = round2(treasuryAccounts.reduce((sum, a) => sum + (a.balance ?? 0), 0));
+  const totalBalance = round2(branchAccounts.reduce((sum, a) => sum + (a.balance ?? 0), 0));
 
   const filteredTransactions = useMemo(() => {
-    let result = transactions;
+    let result = transactions.filter(transaction => !activeBranchId || !transaction.branchId || transaction.branchId === activeBranchId);
     if (searchQuery) {
       const q = searchQuery.toLowerCase();
       result = result.filter(t =>
@@ -53,68 +72,91 @@ export function Treasury() {
       );
     }
     return result.slice().sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-  }, [transactions, searchQuery]);
+  }, [transactions, searchQuery, activeBranchId]);
 
   const handleAddTransaction = () => {
-    const account = treasuryAccounts.find(a => a.id === transactionForm.accountId);
-    if (!account) return;
-
-    const newTransaction: Transaction = {
-      id: generateId('tr'),
-      accountId: transactionForm.accountId,
-      accountName: account.name,
-      type: transactionForm.type,
-      amount: transactionForm.amount,
-      description: transactionForm.description,
-      referenceNumber: transactionForm.referenceNumber || `REF-${Date.now()}`,
-      category: transactionForm.category,
-      date: new Date().toISOString().split('T')[0],
-      createdAt: new Date().toISOString(),
-      createdBy: user?.name || 'System',
-    };
-
-    dispatch({ type: 'ADD_TRANSACTION', payload: newTransaction });
-    setShowTransactionModal(false);
-    setTransactionForm({ accountId: '', type: 'income', amount: 0, description: '', referenceNumber: '', category: '' });
-    toast.success(t('notifications.itemAdded'));
+    try {
+      const account = branchAccounts.find(candidate => candidate.id === transactionForm.accountId);
+      if (!account) throw new Error('Choose a treasury account in the active branch.');
+      const result = postPartyVoucher(state.data, {
+        kind: transactionForm.type === 'income' ? 'receipt' : 'payment', accountId: transactionForm.accountId,
+        amount: transactionForm.amount, description: transactionForm.description,
+        referenceNumber: transactionForm.referenceNumber || generateId(transactionForm.type === 'income' ? 'RV' : 'PV'),
+        createdBy: user?.name || 'System',
+        ...(transactionForm.partyType === 'customer' ? { customerId: transactionForm.partyId } : {}),
+        ...(transactionForm.partyType === 'supplier' ? { supplierId: transactionForm.partyId } : {}),
+      });
+      dispatch({ type: 'SET_STATE', payload: result.updatedState });
+      setShowTransactionModal(false);
+      setTransactionForm({ accountId: '', type: 'income', amount: 0, description: '', referenceNumber: '', category: '', partyType: 'none', partyId: '' });
+      toast.success(t('notifications.itemAdded'));
+    } catch (error) { toast.error(error instanceof Error ? error.message : 'Voucher could not be posted.'); }
   };
 
   const handleTransfer = () => {
     if (!transferForm.fromAccountId || !transferForm.toAccountId || transferForm.amount <= 0) return;
     if (transferForm.fromAccountId === transferForm.toAccountId) return;
 
-    const fromAcc = treasuryAccounts.find(a => a.id === transferForm.fromAccountId);
-    if (!fromAcc || fromAcc.balance < transferForm.amount) return;
-
-    const outTransaction: Transaction = {
-      id: generateId('tr'), accountId: transferForm.fromAccountId,
-      accountName: fromAcc.name, type: 'transfer_out',
-      amount: transferForm.amount, description: `Transfer to ${treasuryAccounts.find(a => a.id === transferForm.toAccountId)?.name}: ${transferForm.description}`,
-      referenceNumber: `TF-${Date.now()}`, category: 'Transfer',
-      date: new Date().toISOString().split('T')[0], createdAt: new Date().toISOString(), createdBy: user?.name || 'System',
-    };
-
-    const toAcc = treasuryAccounts.find(a => a.id === transferForm.toAccountId);
-    const inTransaction: Transaction = {
-      id: generateId('tr'), accountId: transferForm.toAccountId,
-      accountName: toAcc?.name || '', type: 'transfer_in',
-      amount: transferForm.amount, description: `Transfer from ${fromAcc.name}: ${transferForm.description}`,
-      referenceNumber: `TF-${Date.now()}`, category: 'Transfer',
-      date: new Date().toISOString().split('T')[0], createdAt: new Date().toISOString(), createdBy: user?.name || 'System',
-    };
-
-    dispatch({ type: 'ADD_MULTIPLE_TRANSACTIONS', payload: [outTransaction, inTransaction] });
-
-    setShowTransferModal(false);
-    setTransferForm({ fromAccountId: '', toAccountId: '', amount: 0, description: '' });
-    toast.success(t('notifications.itemAdded'));
+    try {
+      if (!branchAccounts.some(account => account.id === transferForm.fromAccountId) || !branchAccounts.some(account => account.id === transferForm.toAccountId)) throw new Error('Transfers must use accounts in the active branch.');
+      const result = transferTreasuryFunds(state.data, { ...transferForm, referenceNumber: generateId('TV'), createdBy: user?.name || 'System' });
+      dispatch({ type: 'SET_STATE', payload: result.updatedState });
+      setShowTransferModal(false);
+      setTransferForm({ fromAccountId: '', toAccountId: '', amount: 0, description: '' });
+      toast.success(t('notifications.itemAdded'));
+    } catch (error) { toast.error(error instanceof Error ? error.message : 'Transfer could not be posted.'); }
   };
 
-  const totalIncome = round2(transactions.filter(t => t.type === 'income').reduce((sum, t) => sum + (t.amount ?? 0), 0));
-  const totalExpense = round2(transactions.filter(t => t.type === 'expense').reduce((sum, t) => sum + (t.amount ?? 0), 0));
+  const handleAddAccount = () => {
+    if (!accountForm.name.trim() && !accountForm.nameAr.trim()) return;
+    const newAccount: TreasuryAccount = {
+      id: generateId('acc'),
+      name: accountForm.name.trim() || accountForm.nameAr.trim(),
+      nameAr: accountForm.nameAr.trim() || accountForm.name.trim(),
+      type: accountForm.type,
+      balance: round2(accountForm.openingBalance || 0),
+      accountNumber: accountForm.accountNumber.trim() || undefined,
+      bankName: accountForm.bankName.trim() || undefined,
+      isActive: true,
+      createdAt: new Date().toISOString(),
+      branchId: activeBranchId,
+    };
+    try {
+      dispatch({ type: 'SET_STATE', payload: createTreasuryAccountWithOpeningBalance(state.data, newAccount, user?.name || 'System') });
+      setShowAccountModal(false);
+      setAccountForm(emptyAccountForm);
+      toast.success(t('notifications.itemAdded'));
+    } catch (error) { toast.error(error instanceof Error ? error.message : 'Account could not be created.'); }
+  };
+
+  const handleCloseShift = () => {
+    try {
+      dispatch({ type: 'SET_STATE', payload: closeTreasuryShift(state.data, { ...shiftForm, referenceNumber: shiftForm.referenceNumber || `SC-${Date.now()}`, createdBy: user?.name || 'System' }) });
+      setShowShiftModal(false); toast.success('Treasury shift closed.');
+    } catch (error) { toast.error(error instanceof Error ? error.message : 'Shift could not be closed.'); }
+  };
+  const handleReopenShift = () => {
+    try {
+      dispatch({ type: 'SET_STATE', payload: reopenTreasuryShift(state.data, { ...reopenForm, referenceNumber: reopenForm.referenceNumber || `SR-${Date.now()}`, createdBy: user?.name || 'System', authorized: isOwner }) });
+      setShowReopenModal(false); toast.success('Treasury shift reopened.');
+    } catch (error) { toast.error(error instanceof Error ? error.message : 'Shift could not be reopened.'); }
+  };
+
+  const totalIncome = round2(filteredTransactions.filter(t => t.type === 'income').reduce((sum, t) => sum + (t.amount ?? 0), 0));
+  const totalExpense = round2(filteredTransactions.filter(t => t.type === 'expense').reduce((sum, t) => sum + (t.amount ?? 0), 0));
+  const totalTxPages = Math.max(1, Math.ceil(filteredTransactions.length / itemsPerPage));
+  const safeTxPage = Math.min(currentPage, totalTxPages);
+  const paginatedTransactions = filteredTransactions.slice((safeTxPage - 1) * itemsPerPage, safeTxPage * itemsPerPage);
 
   return (
     <div className="space-y-4">
+      {branches.length > 0 && <div className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm">
+        <label htmlFor="active-branch" className="text-muted-foreground">{isRTL ? 'الفرع النشط' : 'Active branch'}</label>
+        <select id="active-branch" value={activeBranchId || ''} onChange={event => dispatch({ type: 'SET_ACTIVE_BRANCH', payload: { branchId: event.target.value || null, actorId: user?.id } })} className="min-w-40 rounded border border-border bg-background px-2 py-1">
+          <option value="">{isRTL ? 'اختر فرعًا' : 'Select branch'}</option>
+          {accessibleBranches.map(branch => <option key={branch.id} value={branch.id}>{isRTL ? branch.nameAr : branch.name}</option>)}
+        </select>
+      </div>}
       {/* Summary Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="bg-card rounded-xl border border-border p-5">
@@ -161,7 +203,27 @@ export function Treasury() {
             </button>
           ))}
         </div>
-        <div className={`flex gap-2 ${isRTL ? 'mr-auto' : 'ml-auto'}`}>
+        <div className={`flex flex-wrap gap-2 ${isRTL ? 'mr-auto' : 'ml-auto'}`}>
+          {can('treasury', 'create') && (
+            <button onClick={() => setShowCashAuditModal(true)} className="flex items-center gap-1.5 px-3 py-2 border border-emerald-600 text-emerald-700 dark:text-emerald-400 rounded-lg text-sm hover:bg-emerald-50 dark:hover:bg-emerald-950/50 transition-colors">
+              <TrendingUp size={14} /> {t('treasury.cashAudit')}
+            </button>
+          )}
+          {can('treasury', 'create') && (
+            <button onClick={() => { const accountId = treasuryAccounts.find(account => !isTreasuryAccountLocked(state.data, account.id))?.id || ''; setShiftForm({ accountId, countedBalance: treasuryAccounts.find(account => account.id === accountId)?.balance || 0, notes: '', referenceNumber: '' }); setShowShiftModal(true); }} className="flex items-center gap-1.5 px-3 py-2 border border-amber-600 text-amber-700 dark:text-amber-400 rounded-lg text-sm hover:bg-amber-50 dark:hover:bg-amber-950/50 transition-colors">
+              <Vault size={14} /> Close shift
+            </button>
+          )}
+          {isOwner && treasuryAccounts.some(account => isTreasuryAccountLocked(state.data, account.id)) && (
+            <button onClick={() => { setReopenForm({ accountId: treasuryAccounts.find(account => isTreasuryAccountLocked(state.data, account.id))?.id || '', reason: '', referenceNumber: '' }); setShowReopenModal(true); }} className="flex items-center gap-1.5 px-3 py-2 border border-amber-600 text-amber-700 dark:text-amber-400 rounded-lg text-sm hover:bg-amber-50 dark:hover:bg-amber-950/50 transition-colors">
+              <Vault size={14} /> Reopen shift
+            </button>
+          )}
+          {can('treasury', 'create') && (
+            <button onClick={() => setShowAccountModal(true)} className="flex items-center gap-1.5 px-3 py-2 border border-primary text-primary rounded-lg text-sm hover:bg-primary/10 transition-colors">
+              <Plus size={14} /> {t('treasury.newAccount')}
+            </button>
+          )}
           {can('treasury', 'create') && (
             <button onClick={() => setShowTransferModal(true)} className="flex items-center gap-1.5 px-3 py-2 border border-primary text-primary rounded-lg text-sm hover:bg-primary/10 transition-colors">
               <ArrowRightLeft size={14} /> {t('treasury.transferFunds')}
@@ -178,7 +240,7 @@ export function Treasury() {
       {/* Accounts View */}
       {view === 'accounts' && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          {treasuryAccounts.map(acc => (
+          {branchAccounts.map(acc => (
             <div key={acc.id} className="bg-card rounded-xl border border-border p-5 hover:shadow-md transition-shadow">
               <div className={`flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
                 <div className={`flex items-center gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
@@ -213,7 +275,7 @@ export function Treasury() {
           <div className="p-4 border-b border-border">
             <div className="relative max-w-xs">
               <Search className={`absolute top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground/60 ${isRTL ? 'right-3' : 'left-3'}`} />
-              <input type="text" value={searchQuery} onChange={e => setSearchQuery(e.target.value)} placeholder={t('common.search')} className={`w-full ${isRTL ? 'pr-9 pl-3' : 'pl-9 pr-3'} py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary`} />
+              <input type="text" value={searchQuery} onChange={e => { setSearchQuery(e.target.value); setCurrentPage(1); }} placeholder={t('common.search')} className={`w-full ${isRTL ? 'pr-9 pl-3' : 'pl-9 pr-3'} py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary`} />
             </div>
           </div>
           <div className="overflow-x-auto">
@@ -227,7 +289,7 @@ export function Treasury() {
                 <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.amount')}</th>
               </tr></thead>
               <tbody className="divide-y divide-border">
-                {filteredTransactions.slice(0, 20).map(tr => (
+                {paginatedTransactions.map(tr => (
                   <tr key={tr.id} className="hover:bg-muted/50 transition-colors">
                     <td className="px-4 py-3 text-muted-foreground">{tr.date}</td>
                     <td className="px-4 py-3 font-mono text-xs text-primary">{tr.referenceNumber}</td>
@@ -242,6 +304,13 @@ export function Treasury() {
               </tbody>
             </table>
           </div>
+          {totalTxPages > 1 && (
+            <div className={'px-4 py-3 border-t border-border flex items-center justify-center gap-2 ' + (isRTL ? 'flex-row-reverse' : '')}>
+              <button onClick={() => setCurrentPage(p => Math.max(1, p - 1))} disabled={safeTxPage === 1} className='p-1 rounded hover:bg-accent disabled:opacity-30'>{isRTL ? <ChevronRight size={16} /> : <ChevronLeft size={16} />}</button>
+              <span className='text-xs text-muted-foreground px-2'>{safeTxPage} / {totalTxPages}</span>
+              <button onClick={() => setCurrentPage(p => Math.min(totalTxPages, p + 1))} disabled={safeTxPage === totalTxPages} className='p-1 rounded hover:bg-accent disabled:opacity-30'>{isRTL ? <ChevronLeft size={16} /> : <ChevronRight size={16} />}</button>
+            </div>
+          )}
         </div>
       )}
 
@@ -288,7 +357,7 @@ export function Treasury() {
                 <label className="block text-xs font-medium text-muted-foreground mb-1">{t('treasury.accountName')}</label>
                 <select value={transactionForm.accountId} onChange={e => setTransactionForm({ ...transactionForm, accountId: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary bg-card">
                   <option value="">{t('common.select')}...</option>
-                  {treasuryAccounts.map(a => <option key={a.id} value={a.id}>{isRTL ? a.nameAr : a.name}</option>)}
+                  {branchAccounts.map(a => <option key={a.id} value={a.id} disabled={isTreasuryAccountLocked(state.data, a.id)}>{isRTL ? a.nameAr : a.name}{isTreasuryAccountLocked(state.data, a.id) ? ' (closed)' : ''}</option>)}
                 </select>
               </div>
               <div>
@@ -306,25 +375,30 @@ export function Treasury() {
                 <input type="number" value={transactionForm.amount} onChange={e => setTransactionForm({ ...transactionForm, amount: Number(e.target.value) })} min={0} step={0.01} className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono focus:ring-2 focus:ring-primary" />
               </div>
               <div>
+                <label className="block text-xs font-medium text-muted-foreground mb-1">Settlement party (optional)</label>
+                <select value={transactionForm.partyType} onChange={e => setTransactionForm({ ...transactionForm, partyType: e.target.value as 'none' | 'customer' | 'supplier', partyId: '' })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary bg-card">
+                  <option value="none">No party — general ledger voucher</option>
+                  <option value="customer" disabled={transactionForm.type !== 'income'}>Customer receipt</option>
+                  <option value="supplier" disabled={transactionForm.type !== 'expense'}>Supplier payment</option>
+                </select>
+              </div>
+              {transactionForm.partyType !== 'none' && (
+                <div>
+                  <label className="block text-xs font-medium text-muted-foreground mb-1">{transactionForm.partyType === 'customer' ? 'Customer' : 'Supplier'}</label>
+                  <select value={transactionForm.partyId} onChange={e => setTransactionForm({ ...transactionForm, partyId: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary bg-card">
+                    <option value="">{t('common.select')}...</option>
+                    {(transactionForm.partyType === 'customer' ? customers : suppliers).map(party => <option key={party.id} value={party.id}>{isRTL ? party.nameAr : party.name} ({formatCurrency(party.balance)})</option>)}
+                  </select>
+                </div>
+              )}
+              <div>
                 <label className="block text-xs font-medium text-muted-foreground mb-1">{t('treasury.description')}</label>
                 <input type="text" value={transactionForm.description} onChange={e => setTransactionForm({ ...transactionForm, description: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary" />
               </div>
-              <div>
-                <label className="block text-xs font-medium text-muted-foreground mb-1">{t('treasury.category')}</label>
-                <select value={transactionForm.category} onChange={e => setTransactionForm({ ...transactionForm, category: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary bg-card">
-                  <option value="">{t('common.select')}...</option>
-                  <option value="Sales">{t('nav.sales')}</option>
-                  <option value="Purchases">{t('nav.purchases')}</option>
-                  <option value="Suppliers">{t('nav.purchases')} - {t('common.supplier')}</option>
-                  <option value="Customers">{t('nav.sales')} - {t('common.customer')}</option>
-                  <option value="Office">{t('common.office')}</option>
-                  <option value="Utilities">{t('common.utilities')}</option>
-                  <option value="Transfer">{t('treasury.transfer')}</option>
-                </select>
-              </div>
+              <div><label className="block text-xs font-medium text-muted-foreground mb-1">{t('treasury.reference')}</label><input value={transactionForm.referenceNumber} onChange={e => setTransactionForm({ ...transactionForm, referenceNumber: e.target.value })} placeholder="Auto-generated if empty" className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono focus:ring-2 focus:ring-primary" /></div>
               <div className={`flex justify-end gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
                 <button onClick={() => setShowTransactionModal(false)} className="px-4 py-2 border border-border rounded-lg text-sm text-muted-foreground">{t('common.cancel')}</button>
-                <button onClick={handleAddTransaction} disabled={!transactionForm.accountId || transactionForm.amount <= 0} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50">{t('common.save')}</button>
+                <button onClick={handleAddTransaction} disabled={!transactionForm.accountId || transactionForm.amount <= 0 || (transactionForm.partyType !== 'none' && !transactionForm.partyId)} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50">Post voucher</button>
               </div>
             </div>
           </div>
@@ -345,14 +419,14 @@ export function Treasury() {
                   <label className="block text-xs font-medium text-muted-foreground mb-1">{t('treasury.transfer')} {t('common.from')}</label>
                   <select value={transferForm.fromAccountId} onChange={e => setTransferForm({ ...transferForm, fromAccountId: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary bg-card">
                     <option value="">{t('common.select')}...</option>
-                    {treasuryAccounts.map(a => <option key={a.id} value={a.id}>{isRTL ? a.nameAr : a.name} ({formatCurrency(a.balance)})</option>)}
+                    {branchAccounts.map(a => <option key={a.id} value={a.id}>{isRTL ? a.nameAr : a.name} ({formatCurrency(a.balance)})</option>)}
                   </select>
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-muted-foreground mb-1">{t('treasury.transfer')} {t('common.to')}</label>
                   <select value={transferForm.toAccountId} onChange={e => setTransferForm({ ...transferForm, toAccountId: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary bg-card">
                     <option value="">{t('common.select')}...</option>
-                    {treasuryAccounts.map(a => <option key={a.id} value={a.id}>{isRTL ? a.nameAr : a.name}</option>)}
+                    {branchAccounts.map(a => <option key={a.id} value={a.id}>{isRTL ? a.nameAr : a.name}</option>)}
                   </select>
                 </div>
               </div>
@@ -372,6 +446,92 @@ export function Treasury() {
           </div>
         </div>
       )}
+
+      {/* New Account Modal */}
+      {showAccountModal && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
+          <div className="bg-card rounded-xl shadow-xl w-full max-w-md">
+            <div className={`p-5 border-b border-border flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
+              <h3 className="text-lg font-semibold">{t('treasury.newAccount')}</h3>
+              <button onClick={() => setShowAccountModal(false)} className="p-1.5 rounded hover:bg-accent"><X size={18} /></button>
+            </div>
+            <div className="p-5 space-y-4">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-muted-foreground mb-1">{t('treasury.accountName')} (EN)</label>
+                  <input type="text" value={accountForm.name} onChange={e => setAccountForm({ ...accountForm, name: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary" />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-muted-foreground mb-1">{t('treasury.accountName')} (AR)</label>
+                  <input type="text" value={accountForm.nameAr} onChange={e => setAccountForm({ ...accountForm, nameAr: e.target.value })} dir="rtl" className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary" />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-muted-foreground mb-1">{t('treasury.accountType')}</label>
+                <div className="grid grid-cols-3 gap-2">
+                  {(['safe', 'bank', 'wallet'] as const).map(type => (
+                    <button key={type} onClick={() => setAccountForm({ ...accountForm, type })} className={`py-2 rounded-lg text-sm font-medium border transition-colors ${accountForm.type === type ? 'bg-primary text-primary-foreground border-primary' : 'border-border text-muted-foreground hover:bg-accent'}`}>
+                      {t(`treasury.${type}`)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-muted-foreground mb-1">{t('treasury.openingBalance')}</label>
+                <input type="number" min={0} value={accountForm.openingBalance} onChange={e => setAccountForm({ ...accountForm, openingBalance: Number(e.target.value) })} step={0.01} className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono focus:ring-2 focus:ring-primary" />
+              </div>
+              {accountForm.type === 'bank' && (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-muted-foreground mb-1">{t('treasury.bankName')}</label>
+                    <input type="text" value={accountForm.bankName} onChange={e => setAccountForm({ ...accountForm, bankName: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary" />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-muted-foreground mb-1">{t('treasury.accountNumber')}</label>
+                    <input type="text" value={accountForm.accountNumber} onChange={e => setAccountForm({ ...accountForm, accountNumber: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono focus:ring-2 focus:ring-primary" />
+                  </div>
+                </div>
+              )}
+              <div className={`flex justify-end gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                <button onClick={() => setShowAccountModal(false)} className="px-4 py-2 border border-border rounded-lg text-sm text-muted-foreground">{t('common.cancel')}</button>
+                <button onClick={handleAddAccount} disabled={!accountForm.name.trim() && !accountForm.nameAr.trim()} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50">{t('common.save')}</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showShiftModal && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
+          <div className="bg-card rounded-xl shadow-xl w-full max-w-md p-5 space-y-4">
+            <div className={`flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}><h3 className="text-lg font-semibold">Close treasury shift</h3><button onClick={() => setShowShiftModal(false)} className="p-1.5 rounded hover:bg-accent"><X size={18} /></button></div>
+            <p className="text-sm text-muted-foreground">Closing requires a matching count and locks this account until an owner reopens it.</p>
+            <select value={shiftForm.accountId} onChange={e => { const account = treasuryAccounts.find(candidate => candidate.id === e.target.value); setShiftForm({ ...shiftForm, accountId: e.target.value, countedBalance: account?.balance || 0 }); }} className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-card">
+              <option value="">{t('common.select')}...</option>{treasuryAccounts.filter(account => !isTreasuryAccountLocked(state.data, account.id)).map(account => <option key={account.id} value={account.id}>{isRTL ? account.nameAr : account.name} ({formatCurrency(account.balance)})</option>)}
+            </select>
+            <input type="number" min={0} step={0.01} value={shiftForm.countedBalance} onChange={e => setShiftForm({ ...shiftForm, countedBalance: Number(e.target.value) })} aria-label="Counted balance" className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono" />
+            <input value={shiftForm.notes} onChange={e => setShiftForm({ ...shiftForm, notes: e.target.value })} placeholder="Closing notes" className="w-full px-3 py-2 border border-border rounded-lg text-sm" />
+            <div className="flex justify-end gap-3"><button onClick={() => setShowShiftModal(false)} className="px-4 py-2 border border-border rounded-lg text-sm">{t('common.cancel')}</button><button onClick={handleCloseShift} disabled={!shiftForm.accountId} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm disabled:opacity-50">Close shift</button></div>
+          </div>
+        </div>
+      )}
+
+      {showReopenModal && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
+          <div className="bg-card rounded-xl shadow-xl w-full max-w-md p-5 space-y-4">
+            <div className={`flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}><h3 className="text-lg font-semibold">Reopen treasury shift</h3><button onClick={() => setShowReopenModal(false)} className="p-1.5 rounded hover:bg-accent"><X size={18} /></button></div>
+            <p className="text-sm text-muted-foreground">Owner authorization is recorded in the audit trail.</p>
+            <select value={reopenForm.accountId} onChange={e => setReopenForm({ ...reopenForm, accountId: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-card">
+              {treasuryAccounts.filter(account => isTreasuryAccountLocked(state.data, account.id)).map(account => <option key={account.id} value={account.id}>{isRTL ? account.nameAr : account.name}</option>)}
+            </select>
+            <input value={reopenForm.reason} onChange={e => setReopenForm({ ...reopenForm, reason: e.target.value })} placeholder="Authorization reason" className="w-full px-3 py-2 border border-border rounded-lg text-sm" />
+            <div className="flex justify-end gap-3"><button onClick={() => setShowReopenModal(false)} className="px-4 py-2 border border-border rounded-lg text-sm">{t('common.cancel')}</button><button onClick={handleReopenShift} disabled={!reopenForm.accountId || !reopenForm.reason.trim()} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm disabled:opacity-50">Reopen</button></div>
+          </div>
+        </div>
+      )}
+
+      {/* Cash Audit Modal */}
+      <CashAuditModal isOpen={showCashAuditModal} onClose={() => setShowCashAuditModal(false)} />
     </div>
   );
 }

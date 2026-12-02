@@ -13,7 +13,10 @@ export function Exchange() {
   const isRTL = i18n.language === 'ar';
   const { state, dispatch } = useApp();
   const { user, can } = useAuth();
-  const { exchanges, salesInvoices, customers, items } = state.data;
+  const { exchanges, salesInvoices, customers, items, activeBranchId } = state.data;
+  const eligibleInvoices = salesInvoices.filter(
+    i => (i.lifecycleStatus || 'posted') === 'posted' && (!activeBranchId || !i.branchId || i.branchId === activeBranchId),
+  );
 
   const [showModal, setShowModal] = useState(false);
   const [invoiceId, setInvoiceId] = useState('');
@@ -25,13 +28,30 @@ export function Exchange() {
 
   const formatCurrency = (v: number) => `${(v || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
 
-  const selectedInvoice = salesInvoices.find(i => i.id === invoiceId);
+  const selectedInvoice = eligibleInvoices.find(i => i.id === invoiceId);
+  const returnedQuantityByItem = new Map<string, number>();
+  if (selectedInvoice) {
+    [...(state.data.returns || []), ...exchanges]
+      .filter(document => document.originalInvoiceId === selectedInvoice.id)
+      .forEach(document => {
+        const rows = 'items' in document ? document.items : document.returnedItems;
+        rows.forEach(item => returnedQuantityByItem.set(item.itemId, (returnedQuantityByItem.get(item.itemId) || 0) + item.quantity));
+      });
+  }
+  const selectedReturnedByItem = new Map<string, number>(returnedQuantityByItem);
   const returnedItems: SaleItem[] = selectedInvoice
     ? selectedInvoice.items
-        .map(li => ({ ...li, quantity: returnedQtys[li.itemId] || 0, total: (returnedQtys[li.itemId] || 0) * li.unitPrice }))
+        .map((li, index) => {
+          const lineKey = `${index}:${li.itemId}`;
+          const available = Math.max(0, li.quantity - (selectedReturnedByItem.get(li.itemId) || 0));
+          const q = Math.max(0, Math.min(available, returnedQtys[lineKey] ?? returnedQtys[li.itemId] ?? 0));
+          selectedReturnedByItem.set(li.itemId, (selectedReturnedByItem.get(li.itemId) || 0) + q);
+          const total = li.quantity > 0 ? Math.round((li.total / li.quantity) * q * 100) / 100 : 0;
+          return { ...li, quantity: q, total };
+        })
         .filter(li => li.quantity > 0)
     : [];
-  const returnedTotal = returnedItems.reduce((s, li) => s + li.unitPrice * li.quantity, 0);
+  const returnedTotal = Math.round(returnedItems.reduce((s, li) => s + li.total, 0) * 100) / 100;
   const newTotal = newRows.reduce((s, li) => s + li.unitPrice * li.quantity, 0);
   const priceDifference = Math.round((newTotal - returnedTotal) * 100) / 100;
 
@@ -43,7 +63,9 @@ export function Exchange() {
     const it = items.find(i => i.id === itemId);
     if (!it) return;
     if (newRows.some(r => r.itemId === itemId)) return;
-    setNewRows([...newRows, { itemId: it.id, itemName: isRTL ? it.nameAr : it.name, quantity: 1, unitPrice: it.salePrice, discount: 0, total: it.salePrice }]);
+    // The reducer snapshots again on posting; retaining it in the UI payload
+    // makes the draft/preview truthful as well.
+    setNewRows([...newRows, { itemId: it.id, itemName: isRTL ? it.nameAr : it.name, quantity: 1, unitPrice: it.salePrice, unitCost: it.averageCost ?? it.purchasePrice, discount: 0, total: it.salePrice }]);
     setAddItemId('');
   };
 
@@ -138,7 +160,10 @@ export function Exchange() {
                 <label className="block text-xs text-muted-foreground mb-1">{t('returns.originalInvoice')}</label>
                 <select value={invoiceId} onChange={e => { setInvoiceId(e.target.value); setReturnedQtys({}); }} className={inp}>
                   <option value="">{t('returns.selectInvoice')}</option>
-                  {salesInvoices.slice().reverse().map(i => (
+                  {eligibleInvoices.length === 0 && (
+                    <option value="" disabled>{t('returns.noInvoices')}</option>
+                  )}
+                  {eligibleInvoices.slice().reverse().map(i => (
                     <option key={i.id} value={i.id}>#{i.invoiceNumber} — {i.customerName} — {formatCurrency(i.total)}</option>
                   ))}
                 </select>
@@ -148,17 +173,22 @@ export function Exchange() {
                 <div>
                   <p className="text-xs font-semibold text-muted-foreground mb-1">{t('exchange.returnedItems')}</p>
                   <div className="border border-border rounded-lg divide-y divide-border">
-                    {selectedInvoice.items.map(li => (
-                      <div key={li.itemId} className={`flex items-center gap-3 p-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                    {selectedInvoice.items.map((li, index) => {
+                      const lineKey = `${index}:${li.itemId}`;
+                      const prevBefore = selectedInvoice.items.slice(0, index).reduce((s, p, pi) => p.itemId === li.itemId ? s + Math.max(0, returnedQtys[`${pi}:${p.itemId}`] ?? 0) : s, 0);
+                      const available = Math.max(0, li.quantity - (returnedQuantityByItem.get(li.itemId) || 0) - prevBefore);
+                      const unitNet = li.quantity > 0 ? Math.round((li.total / li.quantity) * 100) / 100 : li.unitPrice;
+                      return (
+                      <div key={lineKey} className={`flex items-center gap-3 p-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
                         <div className="flex-1 min-w-0">
                           <p className="text-sm text-foreground truncate">{li.itemName}</p>
-                          <p className="text-xs text-muted-foreground font-mono">{formatCurrency(li.unitPrice)} × {li.quantity}</p>
+                          <p className="text-xs text-muted-foreground font-mono">{formatCurrency(unitNet)} × {li.quantity} ({isRTL ? 'متاح' : 'Avail'}: {available})</p>
                         </div>
-                        <input type="number" min={0} max={li.quantity} value={returnedQtys[li.itemId] || 0}
-                          onChange={e => setReturnedQtys({ ...returnedQtys, [li.itemId]: Math.max(0, Math.min(li.quantity, Number(e.target.value))) })}
+                        <input type="number" min={0} max={available} value={returnedQtys[lineKey] ?? returnedQtys[li.itemId] ?? 0}
+                          onChange={e => setReturnedQtys({ ...returnedQtys, [lineKey]: Math.max(0, Math.min(available, Number(e.target.value))) })}
                           className="w-16 text-center text-sm font-mono border border-border rounded-md py-1 bg-card focus:ring-2 focus:ring-primary focus:outline-none" />
                       </div>
-                    ))}
+                    );})}
                   </div>
                 </div>
               )}

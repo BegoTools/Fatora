@@ -39,10 +39,12 @@ export function InvoiceView({ invoice, type, party, onClose }: InvoiceViewProps)
     if (!partyId) return party?.balance ?? 0;
     const list =
       type === 'purchase' ? state.data.purchaseInvoices : state.data.salesInvoices;
+    const invoiceCreatedAt = +new Date(invoice.createdAt);
     const prior = list
       .filter(inv => {
         const pid = 'customerId' in inv ? inv.customerId : inv.supplierId;
-        return pid === partyId && inv.id !== invoice.id;
+        const status = ('lifecycleStatus' in inv ? inv.lifecycleStatus : undefined) || 'posted';
+        return pid === partyId && inv.id !== invoice.id && status === 'posted' && +new Date(inv.createdAt) < invoiceCreatedAt;
       })
       .filter(inv => Math.max(0, inv.total - inv.paid) > 0)
       .sort((a, b) => +new Date(b.createdAt) - +new Date(a.createdAt));

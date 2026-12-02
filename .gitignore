@@ -38,3 +38,8 @@ testsprite_tests/
 # pnpm (project uses npm)
 pnpm-lock.yaml
 pnpm-workspace.yaml
+testsprite_tests/tmp/
+testsprite_tests/tmp/config.json
+
+# Local database backups (never commit raw backups)
+*.bak

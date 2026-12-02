@@ -27,6 +27,41 @@ export type UserRole = BuiltinRole | (string & {});
 export type PaymentStatus = 'paid' | 'partial' | 'unpaid' | 'credit';
 export type PaymentMethod = 'cash' | 'card' | 'installment' | 'wallet' | 'credit';
 
+/**
+ * Immutable allocation of a financial document collection/payment.  `credit`
+ * has no treasury account; every collected tender must name its exact account.
+ * Rows are append-only business evidence, not a UI-only split-payment draft.
+ */
+export interface TenderAllocation {
+  id: string;
+  accountId: string | null;
+  accountName: string;
+  method: PaymentMethod;
+  amount: number;
+  createdAt: string;
+  createdBy: string;
+  createdById?: string;
+  /** Source tender id when this row is a refund/reversal allocation. */
+  reversesTenderId?: string;
+}
+
+/** Local-first branch identity.  Membership is deliberately explicit so the
+ * same model can be persisted through the existing Supabase branch RLS later. */
+export interface Branch {
+  id: string;
+  name: string;
+  nameAr: string;
+  isActive: boolean;
+  createdAt: string;
+}
+
+export interface BranchMembership {
+  branchId: string;
+  userId: string;
+  role?: UserRole;
+  isActive: boolean;
+}
+
 export interface Category {
   id: string;
   name: string;
@@ -55,6 +90,12 @@ export interface Item {
   manufacturer?: string; // brand / manufacturing company
   supplierId?: string;
   purchasePrice: number;
+  /**
+   * Moving weighted-average inventory cost.  It is intentionally separate from
+   * purchasePrice, which remains the editable last/expected vendor price.
+   * Older backups omit this field and safely fall back to purchasePrice.
+   */
+  averageCost?: number;
   salePrice: number;
   wholesalePrice: number;
   profitMargin?: number; // percentage used to auto-compute sale price
@@ -64,6 +105,7 @@ export interface Item {
   isActive: boolean;
   createdAt: string;
   image?: string;       // base64/blob صورة الصنف (مخزّنة محلياً في الـ DB)
+  stockByWarehouse?: import('../services/warehouse').StockByWarehouse[];
   // ── الضريبة (Tax) ──
   taxable?: boolean;            // هل الصنف خاضع للضريبة (افتراضي true)
   taxRateOverride?: number;     // نسبة ضريبة خاصة بهذا الصنف (يتجاوز الإعداد العام)
@@ -95,6 +137,14 @@ export interface Customer {
   isActive: boolean;
   createdAt: string;
   updatedAt?: string;
+  /** Optional branch preserves single-store backups while enforcing scoping for new records. */
+  branchId?: string;
+  createdById?: string;
+  /** Persisted CRM profile. Missing values represent a safe zero-balance legacy profile. */
+  loyalty?: Omit<import('../services/loyalty').LoyaltyAccount, 'customerId'>;
+  giftCardBalance?: number;
+  storeCreditBalance?: number;
+  segmentIds?: string[];
 }
 
 export interface SaleInvoice {
@@ -113,18 +163,46 @@ export interface SaleInvoice {
   downPayment?: number;               // تحت الحساب (مبلغ مقدّم)
   netAmount?: number;                 // الصافي = الإجمالي + حساب سابق - تحت الحساب
   paymentMethod: PaymentMethod;
+  /** Immutable posted/collected payment evidence. Old records omit this. */
+  tenders?: TenderAllocation[];
+  /** Undefined means a legacy, pre-branch record and remains readable. */
+  branchId?: string;
   paymentStatus: PaymentStatus;
   notes: string;
   extraCharges: ExtraCharge[];
   createdAt: string;
   createdBy: string;
+  /** Stable operator identity; names remain display-only audit text. */
+  createdById?: string;
   updatedAt?: string;
+  /** Documents created before this workflow existed are interpreted as posted. */
+  lifecycleStatus?: FinancialDocumentStatus;
+  approvedAt?: string;
+  approvedBy?: string;
+  postedAt?: string;
+  postedBy?: string;
+  reversedAt?: string;
+  reversedBy?: string;
+  reversalReason?: string;
+  reversalOf?: string;
+  /** Pre-receipt inventory snapshots so reversals restore exact moving average cost. */
+  previousAverageCosts?: Record<string, { quantity: number; averageCost: number }>;
   // ── الضريبة (VAT) ──
   pricesIncludeVat?: boolean;  // هل الأسعار شاملة الضريبة في هذه الفاتورة
   taxRate?: number;            // نسبة الضريبة المطبّقة
   taxableAmount?: number;      // صافي القيمة الخاضعة للضريبة (قبل الضريبة)
   taxAmount?: number;          // قيمة الضريبة
   totalInclTax?: number;       // الإجمالي شامل الضريبة
+  /** Immutable promotion evidence created at posting, never recomputed from today's rules. */
+  promotionOperationId?: string;
+  loyaltyRedemptionPoints?: number;
+  loyaltyDiscount?: number;
+  couponId?: string;
+  couponCode?: string;
+  couponDiscount?: number;
+  managerApprovedBy?: string;
+  managerApprovalReason?: string;
+  managerApprovedAt?: string;
 }
 
 export interface SaleItem {
@@ -132,6 +210,8 @@ export interface SaleItem {
   itemName: string;
   quantity: number;
   unitPrice: number;
+  /** Cost per unit frozen when the sale is posted; used for auditable COGS. */
+  unitCost?: number;
   discount: number;
   total: number;
   // ── الضريبة (VAT) لكل سطر ──
@@ -154,10 +234,26 @@ export interface PurchaseInvoice {
   paid: number;
   remaining: number;
   paymentStatus: PaymentStatus;
+  tenders?: TenderAllocation[];
+  branchId?: string;
   notes: string;
   extraCharges: ExtraCharge[];
   createdAt: string;
   createdBy: string;
+  /** Stable operator identity; names remain display-only audit text. */
+  createdById?: string;
+  /** Documents created before this workflow existed are interpreted as posted. */
+  lifecycleStatus?: FinancialDocumentStatus;
+  approvedAt?: string;
+  approvedBy?: string;
+  postedAt?: string;
+  postedBy?: string;
+  reversedAt?: string;
+  reversedBy?: string;
+  reversalReason?: string;
+  reversalOf?: string;
+  /** Pre-receipt inventory snapshots so reversals restore exact moving average cost. */
+  previousAverageCosts?: Record<string, { quantity: number; averageCost: number }>;
   // ── الضريبة (VAT) ──
   pricesIncludeVat?: boolean;
   taxRate?: number;
@@ -165,6 +261,8 @@ export interface PurchaseInvoice {
   taxAmount?: number;
   totalInclTax?: number;
 }
+
+export type FinancialDocumentStatus = 'draft' | 'approved' | 'posted' | 'reversed';
 
 export interface PurchaseItem {
   itemId: string;
@@ -193,6 +291,10 @@ export interface ReturnInvoice {
   notes: string;
   createdAt: string;
   createdBy: string;
+  createdById?: string;
+  branchId?: string;
+  /** Exact account mapping for cash refunded to the customer. */
+  refundTenders?: TenderAllocation[];
 }
 
 export interface ExchangeInvoice {
@@ -211,6 +313,9 @@ export interface ExchangeInvoice {
   notes: string;
   createdAt: string;
   createdBy: string;
+  createdById?: string;
+  branchId?: string;
+  tenders?: TenderAllocation[];
 }
 
 export interface CustomerAdjustment {
@@ -247,6 +352,8 @@ export interface CreditDebitNote {
   totalInclTax?: number;
   createdAt: string;
   createdBy: string;
+  createdById?: string;
+  branchId?: string;
   notes?: string;
 }
 
@@ -272,6 +379,7 @@ export interface TreasuryAccount {
   bankName?: string;
   isActive: boolean;
   createdAt: string;
+  branchId?: string;
 }
 
 export interface Transaction {
@@ -286,6 +394,10 @@ export interface Transaction {
   date: string;
   createdAt: string;
   createdBy: string;
+  /** Stable operator identity for local branch-membership validation. */
+  createdById?: string;
+  branchId?: string;
+  tenderId?: string;
 }
 
 export interface Employee {
@@ -421,6 +533,8 @@ export interface CompanySettings {
   vatRate?: number;          // نسبة الضريبة الافتراضية (مصر 0.14)
   taxAuthority?: string;    // جهة الضرائب
   pricesIncludeVat?: boolean; // هل الأسعار شاملة الضريبة افتراضيًا
+  socialInsuranceRate?: number; // نسبة التأمينات الاجتماعية (افتراضي 8%)
+  commissionBasis?: 'salary' | 'sales'; // أساس احتساب عمولة الموظف
 }
 
 export interface ExtraCharge {
@@ -444,11 +558,15 @@ export interface InvoiceCustomField {
 export interface InvoiceSheetCellStyle {
   bold?: boolean;
   italic?: boolean;
+  fontFamily?: string;
   fontSize?: number;
   color?: string;
   backgroundColor?: string;
   align?: 'left' | 'center' | 'right';
+  verticalAlign?: 'top' | 'middle' | 'bottom';
   border?: boolean;
+  borderWidth?: number;
+  borderStyle?: 'solid' | 'dashed' | 'dotted';
 }
 
 export interface InvoiceSheetCell {
@@ -456,6 +574,11 @@ export interface InvoiceSheetCell {
   row: number;
   column: number;
   value: string;
+  /** Locally selected logo, signature, seal, or other bitmap for this cell. */
+  imageData?: string;
+  imageAlt?: string;
+  /** Original static content used to create a QR image, so it can be regenerated. */
+  qrValue?: string;
   rowSpan?: number;
   columnSpan?: number;
   style?: InvoiceSheetCellStyle;
@@ -585,6 +708,23 @@ export interface CustomerTransaction {
   createdBy: string;
 }
 
+export interface PaymentAllocation {
+  id: string;
+  voucherRef: string;
+  partyType: 'customer' | 'supplier';
+  partyId: string;
+  invoiceId: string;
+  amount: number;
+  createdAt: string;
+  createdBy: string;
+}
+
+export interface TreasuryShiftLock {
+  closedAt: string;
+  referenceNumber: string;
+  closedBy: string;
+}
+
 export interface AppState {
   company: CompanySettings;
   invoiceDesign: InvoiceDesign;
@@ -613,11 +753,23 @@ export interface AppState {
   sectorProfile?: SectorProfile;
   maintenanceReceipts?: MaintenanceReceipt[];
   customerTransactions?: CustomerTransaction[]; // حركات حساب العملاء
+  branches?: Branch[];
+  branchMemberships?: BranchMembership[];
+  /** Active local operator branch. Undefined preserves legacy single-branch backups. */
+  activeBranchId?: string;
+  /** Optional CRM catalogues; omitted by legacy backups and initialized lazily. */
+  loyaltyTiers?: import('../services/loyalty').LoyaltyTier[];
+  coupons?: import('../services/loyalty').Coupon[];
+  customerSegments?: import('../services/loyalty').CustomerSegment[];
+  segmentPriceRules?: import('../services/loyalty').SegmentPriceRule[];
+  marginPolicy?: import('../services/loyalty').MarginPolicy;
   
   // Warehouse State
   warehouses?: import('../services/warehouse').Warehouse[];
   stockTransfers?: import('../services/warehouse').StockTransfer[];
   bundleAssemblies?: import('../services/warehouse').BundleAssembly[];
+  paymentAllocations?: PaymentAllocation[];
+  lockedTreasuryAccounts?: Record<string, TreasuryShiftLock>;
 }
 
 // ============================================================

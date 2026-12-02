@@ -51,7 +51,7 @@ function openDB(): Promise<IDBDatabase> {
   return dbPromise;
 }
 
-export async function idbGet<T>(key: string): Promise<T | null> {
+export async function idbGet<T>(key: string, strict = false): Promise<T | null> {
   try {
     const db = await openDB();
     return new Promise((resolve, reject) => {
@@ -61,36 +61,55 @@ export async function idbGet<T>(key: string): Promise<T | null> {
       req.onerror = () => reject(req.error);
     });
   } catch (err) {
+    if (strict) throw new Error('Durable storage could not be read', { cause: err });
     console.warn('idbGet fallback:', err);
     return null;
   }
 }
 
-export async function idbSet(key: string, value: unknown): Promise<void> {
+export async function idbSet(key: string, value: unknown, strict = false): Promise<void> {
+  return idbSetMany([[key, value]], strict);
+}
+
+export async function idbSetMany(entries: Array<[string, unknown]>, strict = false): Promise<void> {
+  if (entries.length === 0) return;
   try {
     const db = await openDB();
     return new Promise((resolve, reject) => {
       const tx = db.transaction(STORE, 'readwrite');
-      tx.objectStore(STORE).put(value, key);
+      const store = tx.objectStore(STORE);
+      for (const [key, value] of entries) {
+        store.put(value, key);
+      }
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('Storage transaction aborted'));
     });
   } catch (err) {
-    console.warn('idbSet fallback:', err);
+    if (strict) throw new Error('Durable storage could not be written', { cause: err });
+    console.warn('idbSetMany fallback:', err);
   }
 }
 
 export async function idbDelete(key: string): Promise<void> {
+  return idbDeleteMany([key]);
+}
+
+export async function idbDeleteMany(keys: string[]): Promise<void> {
+  if (keys.length === 0) return;
   try {
     const db = await openDB();
     return new Promise((resolve, reject) => {
       const tx = db.transaction(STORE, 'readwrite');
-      tx.objectStore(STORE).delete(key);
+      const store = tx.objectStore(STORE);
+      for (const key of keys) {
+        store.delete(key);
+      }
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
   } catch (err) {
-    console.warn('idbDelete fallback:', err);
+    console.warn('idbDeleteMany fallback:', err);
   }
 }
 

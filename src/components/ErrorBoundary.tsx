@@ -1,3 +1,4 @@
+import { saveFile } from '@/services/saveFile';
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { AlertTriangle, RefreshCcw, Download } from 'lucide-react';
 
@@ -41,12 +42,7 @@ export class ErrorBoundary extends Component<Props, State> {
       time: new Date().toISOString()
     };
     const blob = new Blob([JSON.stringify(errorData, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `error_report_${Date.now()}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    void saveFile(blob, `error_report_${Date.now()}.json`);
   };
 
   public render() {

@@ -14,6 +14,23 @@ import * as XLSX from 'xlsx';
 import type { Item, Customer, Supplier, Category } from '@/types';
 import { generateId } from '@/db';
 
+const MAX_WORKBOOK_BYTES = 10 * 1024 * 1024;
+export const MAX_IMPORT_ROWS = 10_000;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function sanitizeWorkbookRows(rawRows: Record<string, unknown>[]): Record<string, unknown>[] {
+  if (rawRows.length > MAX_IMPORT_ROWS) {
+    throw new Error(`عدد الصفوف يتجاوز الحد الأقصى المسموح (${MAX_IMPORT_ROWS} صف).`);
+  }
+  return rawRows.map(row => {
+    const clean: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    for (const [key, value] of Object.entries(row)) {
+      if (!FORBIDDEN_KEYS.has(key)) clean[key] = value;
+    }
+    return { ...clean };
+  });
+}
+
 export type ExcelEntity = 'items' | 'customers' | 'suppliers';
 
 // ============================================================
@@ -94,11 +111,12 @@ function buildHeaderMap(headers: string[], specs: ColumnSpec[]): Map<string, str
 // قراءة ملف Excel إلى صفوف من الكائنات (row objects)
 // ============================================================
 export function readWorkbook(file: ArrayBuffer): Record<string, unknown>[] {
-  const wb = XLSX.read(file, { type: 'array' });
+  if (file.byteLength > MAX_WORKBOOK_BYTES) throw new Error('ملف Excel كبير جدًا. الحد الأقصى 10 ميجابايت.');
+  const wb = XLSX.read(file, { type: 'array', cellFormula: false, cellHTML: false, bookVBA: false, WTF: false, sheetRows: MAX_IMPORT_ROWS + 1 });
   const firstSheet = wb.SheetNames[0];
   if (!firstSheet) return [];
   const ws = wb.Sheets[firstSheet];
-  return XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: '' });
+  return sanitizeWorkbookRows(XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: '' }));
 }
 
 // ============================================================

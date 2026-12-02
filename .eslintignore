@@ -1,5 +1,0 @@
-dist
-dist-ssr
-*.local
-node_modules
-.agents

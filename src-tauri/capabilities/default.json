@@ -8,6 +8,7 @@
   "permissions": [
     "core:default",
     "fs:default",
+    "fs:allow-write-file",
     "os:default",
     "dialog:default"
   ]

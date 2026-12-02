@@ -2,11 +2,13 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { FocusTrap } from '@/components/ui/FocusTrap';
 import { useApp } from '@/context/AppContext';
+import { useAuth } from '@/context/AuthContext';
 import { clearTransactionsOnly, resetEntireDatabase } from '@/services/databaseMaintenance';
 import { Database, AlertOctagon, RefreshCw, Trash2 } from 'lucide-react';
 
 export function DatabaseMaintenanceModal({ isOpen, onClose }: { isOpen: boolean; onClose: () => void }) {
-  const { state, dispatch, showToast } = useApp();
+  const { state, dispatch, showToast, readOnly } = useApp();
+  const { isOwner, user } = useAuth();
   const { t, i18n } = useTranslation();
   const [confirmText, setConfirmText] = useState('');
   const [mode, setMode] = useState<'transactions' | 'entire' | null>(null);
@@ -14,24 +16,36 @@ export function DatabaseMaintenanceModal({ isOpen, onClose }: { isOpen: boolean;
   if (!isOpen) return null;
 
   const handleExecute = () => {
+    if (!isOwner) {
+      showToast('صلاحية المالك مطلوبة لتنفيذ هذه العملية.', 'error');
+      return;
+    }
+    if (readOnly) {
+      showToast('التطبيق في وضع القراءة فقط.', 'error');
+      return;
+    }
     if (confirmText !== t('database.confirmWord')) {
       showToast(t('database.typeConfirmToStart'), 'error');
       return;
     }
 
-    if (mode === 'transactions') {
-      const cleaned = clearTransactionsOnly(state.data);
-      dispatch({ type: 'SET_STATE', payload: cleaned });
-      showToast(t('database.transactionsCleared'), 'success');
-    } else if (mode === 'entire') {
-      const fresh = resetEntireDatabase();
-      dispatch({ type: 'SET_STATE', payload: fresh });
-      showToast(t('database.factoryResetSuccess'), 'success');
+    try {
+      const actor = { isOwner, readOnly, actorName: user?.name || 'Owner' };
+      if (mode === 'transactions') {
+        const cleaned = clearTransactionsOnly(state.data, actor);
+        dispatch({ type: 'SET_STATE', payload: cleaned });
+        showToast(t('database.transactionsCleared'), 'success');
+      } else if (mode === 'entire') {
+        const fresh = resetEntireDatabase(actor);
+        dispatch({ type: 'SET_STATE', payload: fresh });
+        showToast(t('database.factoryResetSuccess'), 'success');
+      }
+      setMode(null);
+      setConfirmText('');
+      onClose();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'تعذر تنفيذ عملية الصيانة.', 'error');
     }
-
-    setMode(null);
-    setConfirmText('');
-    onClose();
   };
 
   return (
@@ -48,7 +62,11 @@ export function DatabaseMaintenanceModal({ isOpen, onClose }: { isOpen: boolean;
           </div>
         </div>
 
-        {!mode ? (
+        {!isOwner ? (
+          <div className="p-3 bg-rose-100/70 border border-rose-200 text-rose-900 rounded-xl text-xs">
+            صلاحية مالك المتجر مطلوبة للوصول إلى أدوات صيانة قاعدة البيانات.
+          </div>
+        ) : !mode ? (
           <div className="space-y-3">
             <button
               onClick={() => setMode('transactions')}
@@ -110,7 +128,7 @@ export function DatabaseMaintenanceModal({ isOpen, onClose }: { isOpen: boolean;
           >
             إلغاء
           </button>
-          {mode && (
+          {isOwner && mode && (
             <button
               onClick={handleExecute}
               className="px-5 py-2 text-white bg-rose-600 hover:bg-rose-700 rounded-xl text-sm font-bold transition"

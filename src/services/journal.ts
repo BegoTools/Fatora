@@ -30,18 +30,33 @@ export function postJournalEntry(
 ): { updatedState: AppState; entry: JournalEntry } {
   const date = input.date || new Date().toISOString().split('T')[0];
 
-  // حساب الإجماليات وتقريب الكسر
-  const normalizedLines = input.lines.map(line => ({
-    ...line,
-    debit: round2(line.debit || 0),
-    credit: round2(line.credit || 0),
-  }));
+  if (!Array.isArray(input.lines) || input.lines.length < 2) {
+    throw new Error('Journal Engine Error: A journal entry requires at least two lines.');
+  }
+
+  // حساب الإجماليات وتقريب الكسر مع رفض القيم غير الصالحة أو السالبة أو ذات الجانبين
+  const normalizedLines = input.lines.map(line => {
+    const rawDebit = Number(line.debit ?? 0);
+    const rawCredit = Number(line.credit ?? 0);
+    if (!Number.isFinite(rawDebit) || !Number.isFinite(rawCredit) || rawDebit < 0 || rawCredit < 0) {
+      throw new Error(`Journal Engine Error: Invalid line amount for ${input.sourceType}:${input.sourceId}`);
+    }
+    const debit = round2(rawDebit);
+    const credit = round2(rawCredit);
+    if (debit > 0 && credit > 0) {
+      throw new Error(`Journal Engine Error: A single line cannot have both debit and credit (${line.accountId}).`);
+    }
+    if (!line.accountId || !line.accountName) {
+      throw new Error('Journal Engine Error: Every journal line must reference a valid account.');
+    }
+    return { ...line, debit, credit };
+  });
 
   const totalDebit = round2(normalizedLines.reduce((s, l) => s + l.debit, 0));
   const totalCredit = round2(normalizedLines.reduce((s, l) => s + l.credit, 0));
 
-  // التحقق من توازن القيد المحاسبي
-  if (Math.abs(totalDebit - totalCredit) > 0.01) {
+  // التحقق من توازن القيد المحاسبي بدقة تامة
+  if (totalDebit <= 0 || totalDebit !== totalCredit) {
     throw new Error(
       `Journal Engine Error: Imbalanced journal entry (${totalDebit} != ${totalCredit}) for ${input.sourceType}:${input.sourceId}`
     );

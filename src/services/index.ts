@@ -253,7 +253,10 @@ export const salesService = {
       invoiceNumber: generateInvoiceNumber('INV', state.salesInvoices.map(i => i.invoiceNumber)),
       customerId: params.customerId,
       customerName: params.customerName,
-      items: params.items,
+      items: params.items.map(line => ({
+        ...line,
+        unitCost: Math.max(0, state.items.find(item => item.id === line.itemId)?.purchasePrice || 0),
+      })),
       subtotal: params.subtotal,
       discount: params.discount,
       extraCharges: params.extraCharges,

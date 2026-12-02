@@ -8,7 +8,7 @@
 // ============================================================
 
 import type { AppState } from '@/types';
-import { isTauri, getDataDir } from './fileStore';
+import { isTauri, getDataDir, getActiveTeamId } from './fileStore';
 
 const BACKUP_PREFIX = 'data.daily-';
 const BACKUP_COUNT = 7;
@@ -105,7 +105,7 @@ export async function runDailyBackupIfNeeded(state: AppState): Promise<void> {
   if (!dir) return;
 
   const today = new Date().toISOString().split('T')[0];
-  const flagKey = 'easy_store_last_daily_backup';
+  const flagKey = `easy_store_last_daily_backup:${getActiveTeamId() || 'local'}`;
 
   // نفذ نسخًا واحدًا فقط في اليوم
   if (localStorage.getItem(flagKey) === today) return;
@@ -113,11 +113,14 @@ export async function runDailyBackupIfNeeded(state: AppState): Promise<void> {
   try {
     const backupName = `${BACKUP_PREFIX}${today}.json`;
     const backupPath = `${dir}/backups/${backupName}`;
+    const tmpPath = `${backupPath}.tmp`;
     if (!await fs.exists(`${dir}/backups`)) {
       await fs.mkdir(`${dir}/backups`, { recursive: true });
     }
     const signed = await createSignedBackup(state);
+    await fs.writeTextFile(tmpPath, signed);
     await fs.writeTextFile(backupPath, signed);
+    try { await fs.remove(tmpPath); } catch { /* ignore */ }
     localStorage.setItem(flagKey, today);
 
     // تدوير النسخ: احذف الأقدم من BACKUP_COUNT

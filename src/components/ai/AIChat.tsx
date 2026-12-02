@@ -19,7 +19,7 @@ export function AIChat() {
   const { i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
   const { state, dispatch } = useApp();
-  const { user } = useAuth();
+  const { user, can } = useAuth();
 
   const [isOpen, setIsOpen] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -28,6 +28,12 @@ export function AIChat() {
   const [pendingPlan, setPendingPlan] = useState<AIActionPlan | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    aiManager.clearHistory();
+    setMessages([]);
+    setPendingPlan(null);
+  }, [user?.id, user?.teamId]);
 
   const userRole = user?.role || 'employee';
   const allowedActions = AI_PERMISSIONS[userRole] || AI_PERMISSIONS.employee;
@@ -51,7 +57,7 @@ export function AIChat() {
     setLoading(true);
 
     try {
-      const context = buildAIContext(state.data);
+      const context = buildAIContext(state.data, { can, branchId: state.data.activeBranchId });
       const response: AIResponse = await aiManager.sendMessage(msg, context, state.data);
 
       if (response.type === 'plan' && response.plan) {
@@ -102,7 +108,8 @@ export function AIChat() {
     const { results, navigate } = executeActionPlan(
       pendingPlan.actions,
       (action) => dispatch(action as never),
-      state.data
+      state.data,
+      can,
     );
     if (navigate) {
       dispatch({ type: 'SET_MODULE', payload: navigate as 'dashboard' | 'inventory' | 'sales' | 'purchases' | 'treasury' | 'reports' | 'hr' | 'settings' });

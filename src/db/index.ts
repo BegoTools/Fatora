@@ -10,7 +10,7 @@
 import type { AppState, CompanySettings, TreasuryAccount, InvoiceDesign } from '@/types';
 import { createInvoiceSpreadsheetTemplate } from '@/components/invoice/invoiceSpreadsheetTemplate';
 import { idbGet, idbSet } from './idb';
-import { loadFromFile, saveToFile, getFileCache, setFileCache, isTauri, clearFileStore } from './fileStore';
+import { loadFromFile, saveToFile, getFileCache, setFileCache, isTauri, clearFileStore, setActiveTeamId, getActiveTeamId } from './fileStore';
 import { z } from 'zod';
 import { getDefaultWarehouses } from '@/services/warehouse';
 
@@ -161,42 +161,44 @@ export function saveState(state: AppState): void {
 // ============================================================
 const MIGRATION_FLAG = 'easy_store_migrated_to_file';
 
-export async function loadStateAsync(): Promise<AppState> {
-  // 1. اقرأ من الملف (طبقة fileStore) أولًا
-  const fromFile = await loadFromFile();
+export async function loadStateAsync(expectedTeamId?: string | null): Promise<AppState> {
+  if (expectedTeamId !== undefined) {
+    setActiveTeamId(expectedTeamId);
+  }
+  const resolvedTeamId = expectedTeamId !== undefined ? expectedTeamId : getActiveTeamId();
+  const scopedKey = `state:${resolvedTeamId || 'local'}`;
+
+  // 1. اقرأ من الملف (طبقة fileStore / Supabase) أولًا — لا نبتلع أخطاء السحابة
+  const fromFile = await loadFromFile(resolvedTeamId);
   if (fromFile) {
     const migrated = migrate(fromFile);
     setFileCache(migrated);
-    void saveToFile(migrated);
     return migrated;
   }
 
-  // 2. ترحيل من IndexedDB القديم عند أول إقلاع تحت Tauri
-  if (isTauri()) {
+  // 2. ترحيل من IndexedDB القديم عند أول إقلاع تحت Tauri (للمثبّت الفردي فقط)
+  if (isTauri() && !resolvedTeamId) {
     try {
       const migratedFlag = localStorage.getItem(MIGRATION_FLAG);
-      const stored = await idbGet<AppState>('state');
+      const stored = (await idbGet<AppState>(scopedKey)) ?? (await idbGet<AppState>('state'));
       if (stored && !migratedFlag) {
-        // ترحيل البيانات القديمة إلى الملف
         const migrated = migrate(stored);
         setFileCache(migrated);
-        await saveToFile(migrated);
+        await saveToFile(migrated, resolvedTeamId);
         localStorage.setItem(MIGRATION_FLAG, new Date().toISOString());
-        // تعطيل IndexedDB كـ source أساسي (نبقيه فقط كنسخة تراثية للقراءة)
         console.info('EasyStore: تم ترحيل البيانات من IndexedDB إلى ملف القرص بنجاح.');
         return migrated;
       }
     } catch {
       /* تجاهل — نكمل بالحالة الافتراضية */
     }
-  } else {
-    // وضع المتصفح (تطوير): استخدم IndexedDB مباشرة
+  } else if (!resolvedTeamId) {
     try {
-      const stored = await idbGet<AppState>('state');
+      const stored = (await idbGet<AppState>(scopedKey)) ?? (await idbGet<AppState>('state'));
       if (stored) {
         const migrated = migrate(stored);
         setFileCache(migrated);
-        void idbSet('state', migrated).catch(() => {});
+        void idbSet(scopedKey, migrated).catch(() => {});
         return migrated;
       }
     } catch {
@@ -204,10 +206,10 @@ export async function loadStateAsync(): Promise<AppState> {
     }
   }
 
-  // 3. بداية نظيفة
+  // 3. بداية نظيفة لحساب جديد فارغ
   const fresh = getDefaultState();
   setFileCache(fresh);
-  void saveToFile(fresh);
+  void saveToFile(fresh, resolvedTeamId);
   return fresh;
 }
 
@@ -269,59 +271,107 @@ export function exportState(): string {
   return JSON.stringify(loadState(), null, 2);
 }
 
-const importSchema = z.object({
-  company: z.record(z.string(), z.any()).optional(),
-  invoiceDesign: z.record(z.string(), z.any()).optional(),
-  categories: z.array(z.any()).optional(),
-  items: z.array(z.any()).optional(),
-  suppliers: z.array(z.any()).optional(),
-  customers: z.array(z.any()).optional(),
-  sales: z.array(z.any()).optional(),
-  salesInvoices: z.array(z.any()).optional(),
-  purchases: z.array(z.any()).optional(),
-  purchaseInvoices: z.array(z.any()).optional(),
-  returns: z.array(z.any()).optional(),
-  exchanges: z.array(z.any()).optional(),
-  customerAdjustments: z.array(z.any()).optional(),
-  creditDebitNotes: z.array(z.any()).optional(),
-  auditLogs: z.array(z.any()).optional(),
-  treasuryAccounts: z.array(z.any()).optional(),
-  transactions: z.array(z.any()).optional(),
-  employees: z.array(z.any()).optional(),
-  attendanceRecords: z.array(z.any()).optional(),
-  payrollRecords: z.array(z.any()).optional(),
-  employeeAdvances: z.array(z.any()).optional(),
-  installments: z.array(z.any()).optional(),
-  fixedAssets: z.array(z.any()).optional(),
-  users: z.array(z.any()).optional(),
-  notifications: z.array(z.any()).optional(),
-  journalEntries: z.array(z.any()).optional(),
-  customerTransactions: z.array(z.any()).optional(),
-  sectorProfile: z.record(z.string(), z.any()).optional(),
-  maintenanceReceipts: z.array(z.any()).optional(),
-  warehouses: z.array(z.any()).optional(),
-  stockTransfers: z.array(z.any()).optional(),
-  bundleAssemblies: z.array(z.any()).optional()
+const MAX_IMPORT_JSON_BYTES = 25 * 1024 * 1024;
+
+const entityRecordSchema = z.object({
+  id: z.string().min(1),
 }).passthrough();
+
+const itemImportSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  stockQuantity: z.number().finite(),
+  purchasePrice: z.number().finite().nonnegative(),
+  salePrice: z.number().finite().nonnegative(),
+}).passthrough();
+
+const treasuryAccountImportSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  type: z.enum(['safe', 'bank', 'wallet']),
+  balance: z.number().finite(),
+}).passthrough();
+
+const importSchema = z.object({
+  company: z.object({
+    name: z.string().min(1),
+  }).passthrough().optional(),
+  invoiceDesign: z.record(z.string(), z.unknown()).optional(),
+  categories: z.array(entityRecordSchema).optional(),
+  items: z.array(itemImportSchema).optional(),
+  suppliers: z.array(entityRecordSchema).optional(),
+  customers: z.array(entityRecordSchema).optional(),
+  sales: z.array(entityRecordSchema).optional(),
+  salesInvoices: z.array(entityRecordSchema).optional(),
+  purchases: z.array(entityRecordSchema).optional(),
+  purchaseInvoices: z.array(entityRecordSchema).optional(),
+  returns: z.array(entityRecordSchema).optional(),
+  exchanges: z.array(entityRecordSchema).optional(),
+  customerAdjustments: z.array(entityRecordSchema).optional(),
+  creditDebitNotes: z.array(entityRecordSchema).optional(),
+  auditLogs: z.array(entityRecordSchema).optional(),
+  treasuryAccounts: z.array(treasuryAccountImportSchema).optional(),
+  transactions: z.array(entityRecordSchema).optional(),
+  employees: z.array(entityRecordSchema).optional(),
+  attendanceRecords: z.array(entityRecordSchema).optional(),
+  payrollRecords: z.array(entityRecordSchema).optional(),
+  employeeAdvances: z.array(entityRecordSchema).optional(),
+  installments: z.array(entityRecordSchema).optional(),
+  fixedAssets: z.array(entityRecordSchema).optional(),
+  users: z.array(entityRecordSchema).optional(),
+  notifications: z.array(entityRecordSchema).optional(),
+  journalEntries: z.array(entityRecordSchema).optional(),
+  customerTransactions: z.array(entityRecordSchema).optional(),
+  sectorProfile: z.record(z.string(), z.unknown()).optional(),
+  maintenanceReceipts: z.array(entityRecordSchema).optional(),
+  warehouses: z.array(entityRecordSchema).optional(),
+  stockTransfers: z.array(entityRecordSchema).optional(),
+  bundleAssemblies: z.array(entityRecordSchema).optional(),
+  branches: z.array(entityRecordSchema).optional(),
+  branchMemberships: z.array(z.record(z.string(), z.unknown())).optional(),
+  loyaltyTiers: z.array(entityRecordSchema).optional(),
+  coupons: z.array(entityRecordSchema).optional(),
+  customerSegments: z.array(entityRecordSchema).optional(),
+  segmentPriceRules: z.array(entityRecordSchema).optional(),
+  paymentAllocations: z.array(entityRecordSchema).optional(),
+  stockCounts: z.array(entityRecordSchema).optional(),
+}).passthrough().superRefine((data, ctx) => {
+  const hasKnownSection = Boolean(
+    data.company
+    || data.items
+    || data.customers
+    || data.suppliers
+    || data.salesInvoices
+    || data.sales
+    || data.purchaseInvoices
+    || data.purchases
+    || data.treasuryAccounts,
+  );
+  if (!hasKnownSection) {
+    ctx.addIssue({ code: 'custom', message: 'Backup JSON contains no recognizable ERP sections' });
+  }
+});
 
 export function importState(json: string): boolean {
   try {
+    if (!json || json.length > MAX_IMPORT_JSON_BYTES) return false;
     const parsed = JSON.parse(json);
-    if (typeof parsed !== 'object' || parsed === null) return false;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return false;
     
     const validationResult = importSchema.safeParse(parsed);
     if (!validationResult.success) {
       console.error('Import validation failed:', validationResult.error);
       return false;
     }
-    const safeData = validationResult.data;
+    const safeData = validationResult.data as Record<string, unknown>;
     
     const state: Record<string, unknown> = {};
     const arrayKeys = [
       'items', 'customers', 'suppliers', 'categories', 'returns', 'exchanges', 'customerAdjustments', 'creditDebitNotes',
       'auditLogs', 'treasuryAccounts', 'transactions', 'employees', 'attendanceRecords', 'payrollRecords', 'employeeAdvances',
       'installments', 'maintenanceReceipts', 'fixedAssets',
-      'users', 'notifications', 'journalEntries', 'customerTransactions', 'warehouses', 'stockTransfers', 'bundleAssemblies'
+      'users', 'notifications', 'journalEntries', 'customerTransactions', 'warehouses', 'stockTransfers', 'bundleAssemblies',
+      'branches', 'branchMemberships', 'loyaltyTiers', 'coupons', 'customerSegments', 'segmentPriceRules', 'paymentAllocations', 'stockCounts',
     ];
     
     for (const key of arrayKeys) {
@@ -334,6 +384,9 @@ export function importState(json: string): boolean {
     state.company = typeof safeData.company === 'object' && safeData.company !== null ? safeData.company : {};
     state.invoiceDesign = typeof safeData.invoiceDesign === 'object' && safeData.invoiceDesign !== null ? safeData.invoiceDesign : {};
     state.sectorProfile = typeof safeData.sectorProfile === 'object' && safeData.sectorProfile !== null ? safeData.sectorProfile : getDefaultState().sectorProfile;
+    if (typeof safeData.activeBranchId === 'string') state.activeBranchId = safeData.activeBranchId;
+    if (typeof safeData.marginPolicy === 'object' && safeData.marginPolicy !== null) state.marginPolicy = safeData.marginPolicy;
+    if (typeof safeData.lockedTreasuryAccounts === 'object' && safeData.lockedTreasuryAccounts !== null) state.lockedTreasuryAccounts = safeData.lockedTreasuryAccounts;
     
     saveState(migrate(state as unknown as AppState));
     return true;

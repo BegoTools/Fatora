@@ -23,6 +23,11 @@ export function Login() {
       email_exists: { en: 'This email is already registered.', ar: 'هذا البريد مسجّل بالفعل.' },
       invalid_credentials: { en: 'Incorrect email or password.', ar: 'البريد أو كلمة السر غير صحيحة.' },
       not_found: { en: 'Account not found.', ar: 'الحساب غير موجود.' },
+      membership_missing: { en: 'Your account exists, but its store membership is missing. Contact the store administrator.', ar: 'الحساب موجود، لكن ربطه بالمتجر غير مكتمل. تواصل مع مسؤول المتجر.' },
+      profile_unavailable: { en: 'Your credentials were accepted, but account details could not be loaded. Please retry or contact support.', ar: 'بيانات الدخول صحيحة، لكن تعذّر تحميل بيانات الحساب. حاول مرة أخرى أو تواصل مع الدعم.' },
+      email_not_confirmed: { en: 'Please confirm your email using the link in your inbox, then sign in.', ar: 'يرجى تأكيد بريدك الإلكتروني من الرابط المرسل إليك، ثم تسجيل الدخول.' },
+      service_unavailable: { en: 'Unable to connect to the sign-in service. Check your connection and retry.', ar: 'تعذّر الاتصال بخدمة تسجيل الدخول. تحقق من اتصال الإنترنت وحاول مرة أخرى.' },
+      rate_limited: { en: 'Too many attempts. Please wait a little before trying again.', ar: 'محاولات كثيرة. انتظر قليلًا ثم حاول مرة أخرى.' },
       inactive: { en: 'This account is disabled.', ar: 'هذا الحساب معطّل.' },
       weak_password: { en: 'Password must be at least 8 characters.', ar: 'كلمة السر يجب ألا تقل عن 8 أحرف.' },
       invalid_input: { en: 'Please fill in all fields correctly.', ar: 'يرجى تعبئة جميع الحقول بشكل صحيح.' },
@@ -36,12 +41,17 @@ export function Login() {
     e.preventDefault();
     setError('');
     setLoading(true);
-    const result = mode === 'login'
-      ? await login(email, password)
-      : await register(name, email, password);
-    setLoading(false);
-    if (!result.ok) {
-      setError(errorMessage(result.error));
+    try {
+      const result = mode === 'login'
+        ? await login(email, password)
+        : await register(name, email, password);
+      if (!result.ok) {
+        setError(errorMessage(result.error));
+      }
+    } catch {
+      setError(errorMessage('service_unavailable'));
+    } finally {
+      setLoading(false);
     }
   };
 

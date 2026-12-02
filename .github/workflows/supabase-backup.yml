@@ -72,8 +72,12 @@ jobs:
         env:
           ENCRYPTION_PASSWORD: ${{ secrets.BACKUP_ENCRYPTION_PASSWORD }}
         run: |
-          # Encrypt using OpenSSL AES-256-CBC
-          openssl enc -aes-256-cbc -salt -pbkdf2 -in backup.sql.gz -out backup.sql.gz.enc -pass pass:$ENCRYPTION_PASSWORD
+          if [ -z "$ENCRYPTION_PASSWORD" ]; then
+            echo "Error: BACKUP_ENCRYPTION_PASSWORD secret is empty! Please check GitHub Secrets."
+            exit 1
+          fi
+          # Encrypt using OpenSSL AES-256-CBC (pass password via environment variable, never CLI args)
+          openssl enc -aes-256-cbc -salt -pbkdf2 -in backup.sql.gz -out backup.sql.gz.enc -pass env:ENCRYPTION_PASSWORD
           rm backup.sql.gz
 
       - name: Upload Backup Artifact

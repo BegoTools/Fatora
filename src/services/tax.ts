@@ -27,6 +27,7 @@ export interface LineTaxInput {
   taxable: boolean;
   taxRate: number;     // نسبة السطر (override) أو العامة
   includesVat: boolean; // هل سعر الوحدة شامل الضريبة
+  discountMode?: 'unit' | 'line'; // 'line' = خصم لإجمالي السطر، 'unit' = خصم للوحدة
 }
 
 export interface LineTaxResult {
@@ -43,8 +44,10 @@ export interface LineTaxResult {
  * - includesVat=true:  totalInclTax = qty*(price-discount), tax = total - total/(1+rate)
  */
 export function computeLineTax(input: LineTaxInput): LineTaxResult {
-  const { unitPrice, quantity, discount, taxable, taxRate, includesVat } = input;
-  const grossLine = round2(quantity * (unitPrice - discount));
+  const { unitPrice, quantity, discount, taxable, taxRate, includesVat, discountMode = 'unit' } = input;
+  const grossLine = discountMode === 'line'
+    ? round2(Math.max(0, quantity * unitPrice - discount))
+    : round2(Math.max(0, quantity * (unitPrice - discount)));
 
   if (!taxable || taxRate <= 0) {
     return {
@@ -110,6 +113,7 @@ export function computeInvoiceTax<T extends { itemId: string; quantity: number; 
       taxable,
       taxRate,
       includesVat,
+      discountMode: 'line',
     });
     return { ...result, itemId: line.itemId };
   });
@@ -200,6 +204,7 @@ export function buildTaxedSaleLines(
       taxable,
       taxRate,
       includesVat,
+      discountMode: 'line',
     });
     return {
       ...line,
@@ -230,6 +235,7 @@ export function buildTaxedPurchaseLines(
       taxable,
       taxRate,
       includesVat,
+      discountMode: 'line',
     });
     return {
       ...line,

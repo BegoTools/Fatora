@@ -3,17 +3,18 @@ import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
 import { Plus, Search, Edit2, Trash2, Clock, CheckCircle, XCircle, AlertCircle, Calendar, DollarSign, Users, X, ChevronLeft, ChevronRight, Link2, Unlink, UserPlus, KeyRound } from 'lucide-react';
 
-import { useApp } from '@/context/AppContext';
+import { hasEmployeeReferences, useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { generateId } from '@/db';
 import * as authService from '@/services/auth';
+import { isTreasuryAccountLocked } from '@/services/treasuryControls';
 import type { Employee, AttendanceRecord, PayrollRecord, EmployeeAdvance, User, UserRole } from '@/types';
 
 export function HR() {
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
   const { state, dispatch } = useApp();
-  const { roles, can, user } = useAuth();
+  const { roles, can } = useAuth();
   const { employees, attendanceRecords, payrollRecords, employeeAdvances } = state.data;
 
   const [view, setView] = useState<'employees' | 'attendance' | 'payroll' | 'advances'>('employees');
@@ -92,7 +93,13 @@ export function HR() {
       newUserPassword,
       newUserRole,
     );
-    if (!res.ok) { toast.error(t('settings.errEmailExists')); return; }
+    if (!res.ok) {
+      toast.error(res.error === 'email_exists' ? t('settings.errEmailExists')
+        : res.error === 'weak_password' ? t('settings.errWeakPassword')
+          : res.error === 'forbidden' ? t('settings.errForbidden')
+            : t('settings.errInvalidFields'));
+      return;
+    }
     if (res.user) {
       setUsers(prev => [...prev, res.user!]);
       setEmployeeForm({ ...employeeForm, userId: res.user.id });
@@ -128,8 +135,20 @@ export function HR() {
     setShowAdvanceModal(true);
   };
 
+  const getActiveUnlockedSafe = () => {
+    const safe = state.data.treasuryAccounts.find(
+      account => account.type === 'safe' && account.isActive && (!state.data.activeBranchId || !account.branchId || account.branchId === state.data.activeBranchId),
+    );
+    if (!safe || isTreasuryAccountLocked(state.data, safe.id)) return null;
+    return safe;
+  };
+
   const handleSaveAdvance = () => {
     if (!advanceForm.employeeId || !advanceForm.amount) return;
+    if (!getActiveUnlockedSafe()) {
+      toast.error(isRTL ? 'الخزينة النشطة غير متاحة أو مغلقة لإغلاق الوردية.' : 'Active safe is unavailable or locked for a closed shift.');
+      return;
+    }
     const emp = employees.find(e => e.id === advanceForm.employeeId);
     const status = advanceStatusOf(advanceForm as EmployeeAdvance);
     if (editingAdvance) {
@@ -137,25 +156,6 @@ export function HR() {
     } else {
       const newAdvance = { ...advanceForm, id: generateId('adv'), employeeName: emp?.name || '', status, createdAt: new Date().toISOString() } as EmployeeAdvance;
       dispatch({ type: 'ADD_EMPLOYEE_ADVANCE', payload: newAdvance });
-      const safe = state.data.treasuryAccounts.find(a => a.type === 'safe');
-      if (safe) {
-        dispatch({
-          type: 'ADD_TRANSACTION',
-          payload: {
-            id: generateId('tr'),
-            accountId: safe.id,
-            accountName: safe.name,
-            type: 'expense',
-            amount: newAdvance.amount,
-            category: 'Advances',
-            description: `Advance to ${newAdvance.employeeName}`,
-            referenceNumber: newAdvance.id,
-            date: new Date().toISOString().split('T')[0],
-            createdAt: new Date().toISOString(),
-            createdBy: user?.name || 'System',
-          },
-        });
-      }
     }
     setShowAdvanceModal(false);
     setEditingAdvance(null);
@@ -167,27 +167,11 @@ export function HR() {
   };
 
   const handleRepayAdvance = (a: EmployeeAdvance) => {
-    const amountToRepay = a.amount - (a.repaidAmount || 0);
-    dispatch({ type: 'UPDATE_EMPLOYEE_ADVANCE', payload: { ...a, repaidAmount: a.amount, status: 'repaid' } as EmployeeAdvance });
-    const safe = state.data.treasuryAccounts.find(acc => acc.type === 'safe');
-    if (safe) {
-      dispatch({
-        type: 'ADD_TRANSACTION',
-        payload: {
-          id: generateId('tr'),
-          accountId: safe.id,
-          accountName: safe.name,
-          type: 'income',
-          amount: amountToRepay,
-          category: 'Advances',
-          description: `Advance Repayment from ${a.employeeName}`,
-          referenceNumber: a.id,
-          date: new Date().toISOString().split('T')[0],
-          createdAt: new Date().toISOString(),
-          createdBy: user?.name || 'System',
-        },
-      });
+    if (!getActiveUnlockedSafe()) {
+      toast.error(isRTL ? 'الخزينة النشطة غير متاحة أو مغلقة لإغلاق الوردية.' : 'Active safe is unavailable or locked for a closed shift.');
+      return;
     }
+    dispatch({ type: 'UPDATE_EMPLOYEE_ADVANCE', payload: { ...a, repaidAmount: a.amount, status: 'repaid' } as EmployeeAdvance });
   };
 
   const handleCheckIn = (employeeId: string) => {
@@ -217,23 +201,36 @@ export function HR() {
       case 'present': return <CheckCircle size={16} className="text-emerald-600 dark:text-emerald-400" />;
       case 'absent': return <XCircle size={16} className="text-red-600 dark:text-red-400" />;
       case 'late': return <AlertCircle size={16} className="text-amber-600 dark:text-amber-400" />;
+      case 'unrecorded':
       default: return <Clock size={16} className="text-muted-foreground" />;
     }
   };
 
   const handleGeneratePayroll = () => {
+    const monthPrefix = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
+    const insuranceRate = Math.max(0, Number(state.data.company.socialInsuranceRate ?? 8));
+    const commissionBasis = state.data.company.commissionBasis ?? 'salary';
     employees.forEach(emp => {
       const existing = payrollRecords.find(p => p.employeeId === emp.id && p.month === monthNames[selectedMonth] && p.year === selectedYear);
       if (!existing && emp.isActive) {
         const baseSalary = emp.salary || 0;
         const commissionRate = emp.commissionRate || 0;
-        const commission = Math.round(baseSalary * (commissionRate / 100));
-        const socialInsurance = Math.round(baseSalary * 0.08);
+        const commissionBase = commissionBasis === 'sales'
+          ? state.data.salesInvoices
+              .filter(inv =>
+                (inv.lifecycleStatus || 'posted') === 'posted' &&
+                (inv.postedAt || inv.createdAt).startsWith(monthPrefix) &&
+                ((emp.userId && inv.createdById === emp.userId) || inv.createdById === emp.id || inv.createdBy === emp.name || inv.createdBy === emp.nameAr),
+              )
+              .reduce((sum, inv) => sum + inv.total, 0)
+          : baseSalary;
+        const commission = Math.round(commissionBase * (commissionRate / 100));
+        const socialInsurance = Math.round(baseSalary * (insuranceRate / 100));
 
         const safeAttendance = attendanceRecords || [];
         const absentDays = safeAttendance.filter(
-          a => a.employeeId === emp.id && 
-               a.date.startsWith(`${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`) && 
+          a => a.employeeId === emp.id &&
+               a.date.startsWith(monthPrefix) &&
                a.status === 'absent'
         ).length;
         const deductions = Math.round(absentDays * (baseSalary / 30));
@@ -257,26 +254,11 @@ export function HR() {
   };
 
   const handlePayPayroll = (pay: PayrollRecord) => {
-    dispatch({ type: 'UPDATE_PAYROLL', payload: { ...pay, status: 'paid' } });
-    const safe = state.data.treasuryAccounts.find(a => a.type === 'safe');
-    if (safe) {
-      dispatch({
-        type: 'ADD_TRANSACTION',
-        payload: {
-          id: generateId('tr'),
-          accountId: safe.id,
-          accountName: safe.name,
-          type: 'expense',
-          amount: pay.netSalary,
-          category: 'Salaries',
-          description: `Payroll for ${pay.employeeName} (${pay.month} ${pay.year})`,
-          referenceNumber: pay.id,
-          date: new Date().toISOString().split('T')[0],
-          createdAt: new Date().toISOString(),
-          createdBy: user?.name || 'System',
-        },
-      });
+    if (!getActiveUnlockedSafe()) {
+      toast.error(isRTL ? 'الخزينة النشطة غير متاحة أو مغلقة لإغلاق الوردية.' : 'Active safe is unavailable or locked for a closed shift.');
+      return;
     }
+    dispatch({ type: 'UPDATE_PAYROLL', payload: { ...pay, status: 'paid' } });
   };
 
   const monthPayroll = payrollRecords.filter(p => p.month === monthNames[selectedMonth] && p.year === selectedYear);
@@ -400,6 +382,10 @@ export function HR() {
                         )}
                         {can('hr', 'delete') && (
                           <button onClick={() => {
+                            if (hasEmployeeReferences(state.data, emp.id)) {
+                              toast.warning(isRTL ? 'لا يمكن حذف موظف له حضور أو رواتب أو سلف. عطّله بدلًا من ذلك.' : 'This employee has attendance, payroll, or advances. Deactivate them instead.');
+                              return;
+                            }
                             if (!confirm(t('notifications.confirmDelete'))) return;
                             if (emp.userId) dispatch({ type: 'UPDATE_EMPLOYEE', payload: { ...emp, userId: undefined } as Employee });
                             dispatch({ type: 'DELETE_EMPLOYEE', payload: emp.id });
@@ -446,8 +432,8 @@ export function HR() {
                       <td className="px-4 py-3 font-mono">{record?.checkOut || '-'}</td>
                       <td className="px-4 py-3">
                         <div className={`flex items-center gap-1.5 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                          {getStatusIcon(record?.status || 'absent')}
-                          <span className="text-xs">{record ? t(`hr.fields.${record.status}`) : t('hr.absent')}</span>
+                          {getStatusIcon(record?.status || 'unrecorded')}
+                          <span className="text-xs">{record ? t(`hr.fields.${record.status}`) : (isRTL ? 'غير مسجل' : 'Unrecorded')}</span>
                         </div>
                       </td>
                       <td className="px-4 py-3">

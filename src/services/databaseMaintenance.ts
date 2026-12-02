@@ -9,10 +9,26 @@
 import type { AppState } from '@/types';
 import { getDefaultState, saveState } from '@/db';
 
+export interface MaintenanceActorContext {
+  isOwner: boolean;
+  readOnly?: boolean;
+  actorName?: string;
+}
+
+function assertMaintenanceAuthorized(actor?: MaintenanceActorContext): void {
+  if (actor?.readOnly) {
+    throw new Error('التطبيق في وضع القراءة فقط — لا يمكن تنفيذ عمليات الصيانة.');
+  }
+  if (actor && !actor.isOwner) {
+    throw new Error('صلاحية مالك المتجر مطلوبة لتنفيذ عمليات الصيانة المدمرة.');
+  }
+}
+
 /**
  * إعادة تصفير قاعدة البيانات بالكامل (Clean Reset)
  */
-export function resetEntireDatabase(): AppState {
+export function resetEntireDatabase(actor?: MaintenanceActorContext): AppState {
+  assertMaintenanceAuthorized(actor);
   const fresh = getDefaultState();
   saveState(fresh);
   return fresh;
@@ -22,7 +38,8 @@ export function resetEntireDatabase(): AppState {
  * مسح جميع الحركات والفواتير والعمليات المالية مع الحفاظ على البطاقات
  * (الأصناف، الفئات، العملاء، الموردين، والموظفين) لبدء دورة مالية جديدة.
  */
-export function clearTransactionsOnly(state: AppState): AppState {
+export function clearTransactionsOnly(state: AppState, actor?: MaintenanceActorContext): AppState {
+  assertMaintenanceAuthorized(actor);
   // إعادة تصفير أرصدة العملاء والموردين
   const resetCustomers = state.customers.map(c => ({ ...c, balance: 0 }));
   const resetSuppliers = state.suppliers.map(s => ({ ...s, balance: 0 }));
@@ -38,6 +55,7 @@ export function clearTransactionsOnly(state: AppState): AppState {
     returns: [],
     exchanges: [],
     customerAdjustments: [],
+    customerTransactions: [],
     creditDebitNotes: [],
     transactions: [],
     attendanceRecords: [],
@@ -47,6 +65,8 @@ export function clearTransactionsOnly(state: AppState): AppState {
     journalEntries: [],
     maintenanceReceipts: [],
     notifications: [],
+    paymentAllocations: [],
+    lockedTreasuryAccounts: {},
     auditLogs: [
       {
         id: `audit-${Date.now()}`,
@@ -55,7 +75,7 @@ export function clearTransactionsOnly(state: AppState): AppState {
         entityId: 'all',
         description: 'تم مسح الحركات المالية لبداية سنة مالية جديدة مع الحفاظ على البيانات الأساسية.',
         createdAt: new Date().toISOString(),
-        createdBy: 'النظام',
+        createdBy: actor?.actorName || 'النظام',
       },
     ],
   };

@@ -3,10 +3,11 @@ import { useTranslation } from 'react-i18next';
 import { useApp } from '@/context/AppContext';
 import { FocusTrap } from '@/components/ui/FocusTrap';
 import { createMaintenanceReceipt, getTechnicianLedger } from '@/services/maintenance';
+import { inDateRange } from '@/services/reporting';
 import type { MaintenanceStatus } from '@/types';
 import { Wrench, Plus, Search, UserCheck } from 'lucide-react';
 
-export function MaintenanceView() {
+export function MaintenanceView({ dateFrom, dateTo }: { dateFrom?: string; dateTo?: string } = {}) {
   const { t } = useTranslation();
   const { state, dispatch, showToast } = useApp();
   const [activeTab, setActiveTab] = useState<'receipts' | 'technicians'>('receipts');
@@ -26,8 +27,11 @@ export function MaintenanceView() {
     new Date(Date.now() + 86400000 * 3).toISOString().split('T')[0]
   );
 
-  const receipts = state.data.maintenanceReceipts || [];
-  const technicianLedger = getTechnicianLedger(state.data);
+  const rawReceipts = state.data.maintenanceReceipts || [];
+  const receipts = dateFrom && dateTo
+    ? rawReceipts.filter(r => inDateRange(r.receivedDate || r.createdAt, dateFrom, dateTo))
+    : rawReceipts;
+  const technicianLedger = getTechnicianLedger({ ...state.data, maintenanceReceipts: receipts });
 
   const filteredReceipts = receipts.filter(r =>
     r.customerName.toLowerCase().includes(searchQuery.toLowerCase()) ||

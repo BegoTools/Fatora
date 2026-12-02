@@ -1,42 +1,34 @@
 import { createClient } from '@supabase/supabase-js';
 
-const supabaseUrl = 'https://xlbunuzlvnbzmfuhuuna.supabase.co';
-const supabaseAnonKey = 'sb_publishable_d23J02xg8mHofZR91WxaZA_wb4PwpEc';
+const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
+const supabaseAnonKey = process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY;
+const email = process.env.TEST_USER_EMAIL;
+const password = process.env.TEST_USER_PASSWORD;
+
+if (!supabaseUrl || !supabaseAnonKey || !email || !password) {
+  console.error('Required env vars: SUPABASE_URL, SUPABASE_ANON_KEY, TEST_USER_EMAIL, TEST_USER_PASSWORD');
+  process.exit(1);
+}
 
 const supabase = createClient(supabaseUrl, supabaseAnonKey);
 
 async function debugRLS() {
-  const { data: ownerAuth, error: ownerErr } = await supabase.auth.signInWithPassword({
-    email: 'sss@gmail.com',
-    password: 'ssssssss'
-  });
-
+  const { data: ownerAuth, error: ownerErr } = await supabase.auth.signInWithPassword({ email, password });
   if (ownerErr || !ownerAuth.user) {
     console.error('Owner login failed', ownerErr);
+    process.exitCode = 1;
     return;
   }
 
   console.log('Owner auth uid:', ownerAuth.user.id);
 
-  // Test get_my_team_id RPC if exists
-  const { data: teamIdData, error: teamIdErr } = await supabase.rpc('get_my_team_id');
-  console.log('rpc get_my_team_id result:', teamIdData, teamIdErr);
-
-  // Test is_my_team_owner RPC
   const { data: ownerMember } = await supabase
     .from('team_members')
     .select('team_id')
     .eq('user_id', ownerAuth.user.id)
     .single();
+  console.log('Owner team_id:', ownerMember?.team_id ?? null);
 
-  if (ownerMember) {
-    const { data: isOwnerData, error: isOwnerErr } = await supabase.rpc('is_my_team_owner', {
-      target_team_id: ownerMember.team_id
-    });
-    console.log('rpc is_my_team_owner result:', isOwnerData, isOwnerErr);
-  }
-
-  // Select team_invitations
   const { data: invites, error: selectErr } = await supabase.from('team_invitations').select('*');
   console.log('select from team_invitations:', invites, selectErr);
 }

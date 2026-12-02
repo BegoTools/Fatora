@@ -139,10 +139,12 @@ describe('Database Maintenance', () => {
     const state = getDefaultState();
     state.customers.push({ id: 'c1', name: 'Cust', balance: 500 } as any);
     state.salesInvoices.push({ id: 's1', total: 100 } as any);
+    state.customerTransactions = [{ id: 'ct-1', customerId: 'c1', amount: 500, direction: 'debit' } as any];
 
     const cleaned = clearTransactionsOnly(state);
     expect(cleaned.customers).toHaveLength(1);
     expect(cleaned.customers[0].balance).toBe(0);
     expect(cleaned.salesInvoices).toHaveLength(0);
+    expect(cleaned.customerTransactions).toEqual([]);
   });
 });

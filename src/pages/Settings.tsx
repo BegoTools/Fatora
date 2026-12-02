@@ -1,3 +1,4 @@
+import { saveFile } from '@/services/saveFile';
 import { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
@@ -5,6 +6,7 @@ import { Save, Upload, Download, RotateCcw, Building2, Globe, Database, Users, S
 import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { resetToZero, exportState, importState } from '@/db';
+import { restoreSignedBackup } from '@/db/backup';
 import { GeminiProvider } from '@/services/ai/gemini';
 import * as authService from '@/services/auth';
 import * as rolesService from '@/services/roles';
@@ -22,13 +24,14 @@ import { CloudSyncSettings } from '@/components/settings/CloudSyncSettings';
 export function Settings() {
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
-  const { state, dispatch } = useApp();
+  const { state, dispatch, readOnly } = useApp();
   const { user: currentUser, roles, can, isOwner, reloadRoles } = useAuth();
   const { company, invoiceDesign, employees } = state.data;
 
   const canManageUsers = isOwner || can('users', 'view');
   const canEditUsers = isOwner || can('users', 'edit');
-  const canDesignInvoice = isOwner || can('settings', 'edit');
+  const canEditSettings = isOwner || can('settings', 'edit');
+  const canDesignInvoice = canEditSettings;
 
   const [tab, setTab] = useState<'company' | 'invoice' | 'users' | 'roles' | 'backup' | 'language' | 'ai' | 'sync'>('company');
   const [companyForm, setCompanyForm] = useState({ ...company });
@@ -176,6 +179,8 @@ export function Settings() {
     setDraggedSection(null);
   };
   const handleResetToZero = () => {
+    if (!isOwner) { toast.error(t('settings.errForbidden')); return; }
+    if (readOnly) { toast.warning('التطبيق في وضع القراءة فقط.'); return; }
     if (window.confirm(t('settings.resetToZeroConfirm'))) {
       const fresh = resetToZero();
       dispatch({ type: 'SET_STATE', payload: fresh });
@@ -184,23 +189,43 @@ export function Settings() {
     }
   };
 
-  const handleExport = () => {
+  const handleExport = async () => {
+    if (!canEditSettings) { toast.error(t('settings.errForbidden')); return; }
     const data = exportState();
+    const fileName = `easy_store_backup_${new Date().toISOString().split('T')[0]}.json`;
     const blob = new Blob([data], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `easy_store_backup_${new Date().toISOString().split('T')[0]}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    if (await saveFile(blob, fileName)) toast.success(t('settings.backupSuccess'));
   };
 
-  const handleImport = () => {
-    if (importState(importText)) {
+  const handleImportFile = (file: File | undefined) => {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => setImportText(String(reader.result || ''));
+    reader.onerror = () => toast.error(t('settings.importInvalid'));
+    reader.readAsText(file);
+  };
+
+  const handleImport = async () => {
+    if (!canEditSettings) { toast.error(t('settings.errForbidden')); return; }
+    if (readOnly) { toast.warning('التطبيق في وضع القراءة فقط.'); return; }
+    let payload = importText;
+    try {
+      const parsed = JSON.parse(importText);
+      // دعم ملفات .esbak الموقعة (غلاف يحتوي state) — تحقق من التوقيع ثم فك الغلاف
+      if (parsed && typeof parsed === 'object' && parsed.app === 'easy-store-erp' && parsed.signature && parsed.state) {
+        const restored = await restoreSignedBackup(importText);
+        if (!restored.ok) { toast.error(restored.error); return; }
+        payload = JSON.stringify(restored.state);
+      }
+    } catch {
+      toast.error(t('settings.importInvalid'));
+      return;
+    }
+    if (importState(payload)) {
       toast.success(t('settings.importSuccess'));
       setShowImportModal(false);
       setImportText('');
-      window.location.reload();
+      setTimeout(() => window.location.reload(), 300);
     } else {
       toast.error(t('settings.importInvalid'));
     }
@@ -238,6 +263,7 @@ export function Settings() {
       error === 'email_exists' ? t('settings.errEmailExists')
         : error === 'weak_password' ? t('settings.errWeakPassword')
           : error === 'owner_protected' ? t('settings.errOwnerProtected')
+            : error === 'forbidden' ? t('settings.errForbidden')
             : t('settings.errInvalidFields');
     if (editingUser) {
       const res = await authService.updateAccount(editingUser.id, {
@@ -263,7 +289,15 @@ export function Settings() {
     if (u.role === 'owner') { toast.warning(t('settings.cannotDeleteOwner')); return; }
     if (u.id === currentUser?.id) { toast.warning(t('settings.cannotDeleteSelf')); return; }
     if (window.confirm(t('notifications.confirmDelete'))) {
-      await authService.deleteAccount(u.id);
+      const result = await authService.deleteAccount(u.id);
+      if (!result.ok) {
+        toast.error(result.error === 'forbidden' ? t('settings.errForbidden') : t('settings.errInvalidFields'));
+        return;
+      }
+      // لا تترك رابطًا محليًا لحساب أزيل من الفريق؛ الحساب نفسه أُزيل أولًا بنجاح.
+      employees
+        .filter(employee => employee.userId === u.id)
+        .forEach(employee => dispatch({ type: 'UPDATE_EMPLOYEE', payload: { ...employee, userId: undefined } }));
       refreshUsers();
     }
   };
@@ -357,6 +391,17 @@ export function Settings() {
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div><label className="block text-xs font-medium text-muted-foreground mb-1">{t('settings.commercialRegistration')}</label><input value={companyForm.commercialRegistration} onChange={e => setCompanyForm({ ...companyForm, commercialRegistration: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary" /></div>
+              <div>
+                <label className="block text-xs font-medium text-muted-foreground mb-1">{isRTL ? 'نسبة التأمينات الاجتماعية (%)' : 'Social Insurance Rate (%)'}</label>
+                <input type="number" min={0} max={100} step={0.1} value={companyForm.socialInsuranceRate ?? 8} onChange={e => setCompanyForm({ ...companyForm, socialInsuranceRate: Math.max(0, Math.min(100, Number(e.target.value) || 0)) })} className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono focus:ring-2 focus:ring-primary" />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-muted-foreground mb-1">{isRTL ? 'أساس احتساب العمولة' : 'Commission Calculation Basis'}</label>
+                <select value={companyForm.commissionBasis ?? 'salary'} onChange={e => setCompanyForm({ ...companyForm, commissionBasis: e.target.value as 'salary' | 'sales' })} className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-card focus:ring-2 focus:ring-primary">
+                  <option value="salary">{isRTL ? 'نسبة من الراتب الأساسي' : 'Percentage of Base Salary'}</option>
+                  <option value="sales">{isRTL ? 'نسبة من مبيعات الموظف المرحّلة' : 'Percentage of Employee Posted Sales'}</option>
+                </select>
+              </div>
             </div>
             <button onClick={handleSaveCompany} className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90">
               <Save size={16} /> {t('settings.saveChanges')}
@@ -806,41 +851,49 @@ export function Settings() {
             </button>
           </div>
 
-          <div className="bg-card rounded-xl border border-border p-6">
-            <h3 className="text-lg font-semibold text-foreground mb-2 flex items-center gap-2">
-              <RefreshCw size={18} className="text-amber-600" />
-              <span>أدوات صيانة قاعدة البيانات والسنة المالية</span>
-            </h3>
-            <p className="text-xs text-muted-foreground mb-4">
-              مسح الفواتير والحركات لبداية سنة جديدة مع الحفاظ على بطاقات الأصناف والعملاء والموردين
-            </p>
-            <button onClick={() => setShowDbMaintenanceModal(true)} className="flex items-center gap-2 px-4 py-2 border border-amber-600 text-amber-700 rounded-lg text-sm font-medium hover:bg-amber-50">
-              <RefreshCw size={16} /> أدوات الصيانة والتنظيف
-            </button>
-          </div>
+          {isOwner && (
+            <div className="bg-card rounded-xl border border-border p-6">
+              <h3 className="text-lg font-semibold text-foreground mb-2 flex items-center gap-2">
+                <RefreshCw size={18} className="text-amber-600" />
+                <span>أدوات صيانة قاعدة البيانات والسنة المالية</span>
+              </h3>
+              <p className="text-xs text-muted-foreground mb-4">
+                مسح الفواتير والحركات لبداية سنة جديدة مع الحفاظ على بطاقات الأصناف والعملاء والموردين
+              </p>
+              <button onClick={() => setShowDbMaintenanceModal(true)} className="flex items-center gap-2 px-4 py-2 border border-amber-600 text-amber-700 rounded-lg text-sm font-medium hover:bg-amber-50">
+                <RefreshCw size={16} /> أدوات الصيانة والتنظيف
+              </button>
+            </div>
+          )}
 
-          <div className="bg-card rounded-xl border border-border p-6">
-            <h3 className="text-lg font-semibold text-foreground mb-4">{t('settings.backupData')}</h3>
-            <p className="text-sm text-muted-foreground mb-4">{t('settings.backupDesc')}</p>
-            <button onClick={handleExport} className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90">
-              <Download size={16} /> {t('settings.backupData')}
-            </button>
-          </div>
-          <div className="bg-card rounded-xl border border-border p-6">
-            <h3 className="text-lg font-semibold text-foreground mb-4">{t('settings.restoreData')}</h3>
-            <p className="text-sm text-muted-foreground mb-4">{t('settings.restoreDesc')}</p>
-            <button onClick={() => setShowImportModal(true)} className="flex items-center gap-2 px-4 py-2 border border-primary text-primary rounded-lg text-sm font-medium hover:bg-primary/10">
-              <Upload size={16} /> {t('settings.restoreData')}
-            </button>
-          </div>
+          {canEditSettings && (
+            <>
+              <div className="bg-card rounded-xl border border-border p-6">
+                <h3 className="text-lg font-semibold text-foreground mb-4">{t('settings.backupData')}</h3>
+                <p className="text-sm text-muted-foreground mb-4">{t('settings.backupDesc')}</p>
+                <button onClick={handleExport} className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90">
+                  <Download size={16} /> {t('settings.backupData')}
+                </button>
+              </div>
+              <div className="bg-card rounded-xl border border-border p-6">
+                <h3 className="text-lg font-semibold text-foreground mb-4">{t('settings.restoreData')}</h3>
+                <p className="text-sm text-muted-foreground mb-4">{t('settings.restoreDesc')}</p>
+                <button onClick={() => setShowImportModal(true)} className="flex items-center gap-2 px-4 py-2 border border-primary text-primary rounded-lg text-sm font-medium hover:bg-primary/10">
+                  <Upload size={16} /> {t('settings.restoreData')}
+                </button>
+              </div>
+            </>
+          )}
 
-          <div className="bg-amber-50 dark:bg-amber-950/50 rounded-xl border border-amber-200 dark:border-amber-800 p-6">
-            <h3 className="text-lg font-semibold text-amber-600 dark:text-amber-400 mb-4">{t('settings.resetToZero')}</h3>
-            <p className="text-sm text-amber-800 dark:text-amber-200 mb-4">{t('settings.resetToZeroDesc')}</p>
-            <button onClick={handleResetToZero} className="flex items-center gap-2 px-4 py-2 bg-amber-600 text-white rounded-lg text-sm font-medium hover:bg-amber-700">
-              <RotateCcw size={16} /> {t('settings.resetToZero')}
-            </button>
-          </div>
+          {isOwner && (
+            <div className="bg-amber-50 dark:bg-amber-950/50 rounded-xl border border-amber-200 dark:border-amber-800 p-6">
+              <h3 className="text-lg font-semibold text-amber-600 dark:text-amber-400 mb-4">{t('settings.resetToZero')}</h3>
+              <p className="text-sm text-amber-800 dark:text-amber-200 mb-4">{t('settings.resetToZeroDesc')}</p>
+              <button onClick={handleResetToZero} className="flex items-center gap-2 px-4 py-2 bg-amber-600 text-white rounded-lg text-sm font-medium hover:bg-amber-700">
+                <RotateCcw size={16} /> {t('settings.resetToZero')}
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -969,7 +1022,19 @@ export function Settings() {
               <button onClick={() => setShowImportModal(false)} className="p-1.5 rounded hover:bg-accent"><X size={18} /></button>
             </div>
             <div className="p-5 space-y-4">
-              <textarea value={importText} onChange={e => setImportText(e.target.value)} placeholder={t('settings.pasteBackup')} className="w-full h-40 px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary font-mono text-xs" />
+              <div>
+                <label className="block text-xs text-muted-foreground mb-1">{t('settings.chooseFile')}</label>
+                <input
+                  type="file"
+                  accept=".json,.esbak,application/json"
+                  onChange={e => handleImportFile(e.target.files?.[0])}
+                  className="w-full text-sm text-muted-foreground file:mr-3 file:px-3 file:py-1.5 file:rounded-lg file:border-0 file:text-sm file:font-medium file:bg-primary file:text-primary-foreground hover:file:bg-primary/90 cursor-pointer"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-muted-foreground mb-1">{t('settings.pasteBackup')}</label>
+                <textarea value={importText} onChange={e => setImportText(e.target.value)} className="w-full h-32 px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary font-mono text-xs" />
+              </div>
               <div className={`flex justify-end gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
                 <button onClick={() => setShowImportModal(false)} className="px-4 py-2 border border-border rounded-lg text-sm text-muted-foreground">{t('common.cancel')}</button>
                 <button onClick={handleImport} disabled={!importText.trim()} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50">{t('settings.restoreData')}</button>

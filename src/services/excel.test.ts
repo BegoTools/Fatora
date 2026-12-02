@@ -8,6 +8,8 @@ import {
   exportItemsToBuffer,
   exportCustomersToBuffer,
   readWorkbook,
+  sanitizeWorkbookRows,
+  MAX_IMPORT_ROWS,
   buildEmptyTemplateBuffer,
   type ExcelEntity,
 } from './excel';
@@ -131,5 +133,21 @@ describe('excel: empty input', () => {
     const preview = previewImport('items' as ExcelEntity, []);
     expect(preview.rows).toHaveLength(0);
     expect(preview.errors.length).toBeGreaterThan(0);
+  });
+
+  it('rejects oversized workbooks before handing them to the parser', () => {
+    expect(() => readWorkbook(new ArrayBuffer(10 * 1024 * 1024 + 1))).toThrow('10 ميجابايت');
+  });
+
+  it('strips prototype-pollution keys and rejects row floods above MAX_IMPORT_ROWS', () => {
+    const dirty = JSON.parse('[{"name":"Widget","__proto__":{"polluted":true},"constructor":"bad","prototype":"bad"}]') as Record<string, unknown>[];
+    const clean = sanitizeWorkbookRows(dirty);
+    expect(clean[0]).toEqual({ name: 'Widget' });
+    expect(Object.prototype.hasOwnProperty.call(clean[0], '__proto__')).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(clean[0], 'constructor')).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(clean[0], 'prototype')).toBe(false);
+
+    const flood = Array.from({ length: MAX_IMPORT_ROWS + 1 }, () => ({ name: 'Row' }));
+    expect(() => sanitizeWorkbookRows(flood)).toThrow(`${MAX_IMPORT_ROWS}`);
   });
 });

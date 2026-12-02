@@ -2,18 +2,22 @@ import { useState, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
 import { Plus, Search, Trash2, Edit2, X, ChevronLeft, ChevronRight, Download, DollarSign, Eye } from 'lucide-react';
-import { useApp } from '@/context/AppContext';
+import { hasSupplierReferences, useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { generateId, generateInvoiceNumber } from '@/db';
 import type { PurchaseInvoice, Supplier, ExtraCharge } from '@/types';
 import { InvoiceView } from '@/components/invoice/InvoiceView';
+import { exportTableReport } from '@/services/exportReports';
+import { getInvoiceEffectiveRemaining, isTreasuryAccountLocked } from '@/services/treasuryControls';
 
 export function Purchases() {
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
   const { state, dispatch } = useApp();
   const { user, can } = useAuth();
-  const { purchaseInvoices, suppliers, items } = state.data;
+  const { purchaseInvoices, suppliers, items, treasuryAccounts, activeBranchId } = state.data;
+  const branchPurchaseInvoices = useMemo(() => purchaseInvoices.filter(invoice => !activeBranchId || !invoice.branchId || invoice.branchId === activeBranchId), [purchaseInvoices, activeBranchId]);
+  const branchTreasuryAccounts = useMemo(() => treasuryAccounts.filter(account => !activeBranchId || !account.branchId || account.branchId === activeBranchId), [treasuryAccounts, activeBranchId]);
 
   const [view, setView] = useState<'orders' | 'suppliers'>('orders');
   const [searchQuery, setSearchQuery] = useState('');
@@ -25,7 +29,9 @@ export function Purchases() {
 
   const [payingInvoice, setPayingInvoice] = useState<PurchaseInvoice | null>(null);
   const [paymentAmount, setPaymentAmount] = useState(0);
+  const [paymentAccountId, setPaymentAccountId] = useState('');
   const [viewInvoice, setViewInvoice] = useState<PurchaseInvoice | null>(null);
+  const [editingOrder, setEditingOrder] = useState<PurchaseInvoice | null>(null);
 
   const [selectedSupplier, setSelectedSupplier] = useState('');
   const [orderItems, setOrderItems] = useState<{ itemId: string; quantity: number; unitPrice: number }[]>([]);
@@ -41,12 +47,12 @@ export function Purchases() {
   const formatCurrency = (val: number) => `${val.toLocaleString(undefined, { minimumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
 
   const filteredInvoices = useMemo(() => {
-    if (!searchQuery) return purchaseInvoices;
-    return purchaseInvoices.filter(inv =>
+    if (!searchQuery) return branchPurchaseInvoices;
+    return branchPurchaseInvoices.filter(inv =>
       inv.invoiceNumber.toLowerCase().includes(searchQuery.toLowerCase()) ||
       inv.supplierName.toLowerCase().includes(searchQuery.toLowerCase())
     );
-  }, [purchaseInvoices, searchQuery]);
+  }, [branchPurchaseInvoices, searchQuery]);
 
   const totalPages = Math.ceil(filteredInvoices.length / itemsPerPage);
   const paginatedInvoices = filteredInvoices.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
@@ -59,84 +65,146 @@ export function Purchases() {
     const subtotal = orderItems.reduce((sum, oi) => sum + (oi.unitPrice * oi.quantity), 0);
     const total = subtotal + shippingCost + extraCharges.reduce((sum, ec) => sum + ec.amount, 0);
 
-    const newInvoice: PurchaseInvoice = {
-      id: generateId('pur'),
-      invoiceNumber: generateInvoiceNumber('PO', purchaseInvoices.map(i => i.invoiceNumber)),
-      supplierId: supplier.id,
-      supplierName: supplier.name,
-      items: orderItems.map(oi => {
-        const item = items.find(i => i.id === oi.itemId);
-        return {
-          itemId: oi.itemId,
-          itemName: item?.name || '',
-          quantity: oi.quantity,
-          unitPrice: oi.unitPrice,
-          discount: 0,
-          total: (oi.unitPrice * oi.quantity),
-        };
-      }),
-      subtotal,
-      discount: 0,
-      extraCharges,
-      shippingCost,
-      total,
-      paid: 0,
-      remaining: total,
-      paymentStatus: 'unpaid',
-      notes: '',
-      createdAt: new Date().toISOString(),
-      createdBy: user?.name || 'System',
-    };
+    if (editingOrder) {
+      const updated: PurchaseInvoice = {
+        ...editingOrder,
+        supplierId: supplier.id,
+        supplierName: supplier.name,
+        items: orderItems.map(oi => {
+          const item = items.find(i => i.id === oi.itemId);
+          return {
+            itemId: oi.itemId,
+            itemName: item?.name || '',
+            quantity: oi.quantity,
+            unitPrice: oi.unitPrice,
+            discount: 0,
+            total: oi.unitPrice * oi.quantity,
+          };
+        }),
+        subtotal,
+        discount: 0,
+        extraCharges,
+        shippingCost,
+        total,
+        remaining: Math.max(0, total - editingOrder.paid),
+        createdById: editingOrder.createdById || user?.id,
+      };
+      dispatch({ type: 'UPDATE_PURCHASE', payload: updated });
+      toast.success(isRTL ? 'تم تحديث مسودة الشراء.' : 'Purchase draft updated.');
+    } else {
+      const newInvoice: PurchaseInvoice = {
+        id: generateId('pur'),
+        invoiceNumber: generateInvoiceNumber('PO', purchaseInvoices.map(i => i.invoiceNumber)),
+        supplierId: supplier.id,
+        supplierName: supplier.name,
+        items: orderItems.map(oi => {
+          const item = items.find(i => i.id === oi.itemId);
+          return {
+            itemId: oi.itemId,
+            itemName: item?.name || '',
+            quantity: oi.quantity,
+            unitPrice: oi.unitPrice,
+            discount: 0,
+            total: (oi.unitPrice * oi.quantity),
+          };
+        }),
+        subtotal,
+        discount: 0,
+        extraCharges,
+        shippingCost,
+        total,
+        paid: 0,
+        remaining: total,
+        paymentStatus: 'unpaid',
+        tenders: [],
+        branchId: activeBranchId,
+        lifecycleStatus: 'draft',
+        notes: '',
+        createdAt: new Date().toISOString(),
+        createdBy: user?.name || 'System',
+        createdById: user?.id,
+      };
+      dispatch({ type: 'ADD_PURCHASE', payload: newInvoice });
+      toast.success(t('notifications.itemAdded'));
+    }
 
-    dispatch({ type: 'ADD_PURCHASE', payload: newInvoice });
-    dispatch({ type: 'UPDATE_SUPPLIER', payload: { ...supplier, balance: supplier.balance + total } });
     setShowAddModal(false);
+    setEditingOrder(null);
     setSelectedSupplier('');
     setOrderItems([]);
     setShippingCost(0);
     setExtraCharges([]);
     setNewExtraDesc('');
     setNewExtraAmount(0);
-    toast.success(t('notifications.itemAdded'));
+  };
+
+  const startEditOrder = (invoice: PurchaseInvoice) => {
+    setEditingOrder(invoice);
+    setSelectedSupplier(invoice.supplierId);
+    setOrderItems(invoice.items.map(it => ({ itemId: it.itemId, quantity: it.quantity, unitPrice: it.unitPrice })));
+    setShippingCost(invoice.shippingCost || 0);
+    setExtraCharges(invoice.extraCharges || []);
+    setShowAddModal(true);
+  };
+
+  const handleDeleteDraftOrder = (invoice: PurchaseInvoice) => {
+    if ((invoice.lifecycleStatus || 'posted') !== 'draft') return;
+    if (!confirm(t('notifications.confirmDelete'))) return;
+    dispatch({ type: 'DELETE_PURCHASE', payload: invoice.id });
+    toast.success(isRTL ? 'تم حذف مسودة الشراء.' : 'Purchase draft deleted.');
+  };
+
+  const handleExportPurchases = () => {
+    if (view === 'orders') {
+      exportTableReport(
+        {
+          title: t('purchases.orders'),
+          columns: [t('purchases.orderNumber'), t('common.supplier'), t('common.items'), t('common.total'), t('common.remaining'), t('common.status')],
+          rows: filteredInvoices.map(inv => [inv.invoiceNumber, inv.supplierName, inv.items.length, inv.total, getInvoiceEffectiveRemaining(state.data, inv), inv.lifecycleStatus || 'posted']),
+        },
+        `purchases_orders_${new Date().toISOString().slice(0, 10)}.xlsx`,
+      );
+    } else {
+      exportTableReport(
+        {
+          title: t('purchases.suppliers'),
+          columns: [t('common.name'), t('common.phone'), t('common.email'), t('treasury.balance')],
+          rows: suppliers.map(s => [isRTL ? s.nameAr : s.name, s.phone, s.email, s.balance]),
+        },
+        `suppliers_${new Date().toISOString().slice(0, 10)}.xlsx`,
+      );
+    }
   };
 
   const handlePayInvoice = () => {
     if (!payingInvoice || paymentAmount <= 0) return;
-    const newPaid = Math.min(payingInvoice.paid + paymentAmount, payingInvoice.total);
-    const newRemaining = payingInvoice.total - newPaid;
-    const newStatus = newRemaining <= 0 ? 'paid' : newPaid > 0 ? 'partial' : 'unpaid';
-    const supplier = suppliers.find(s => s.id === payingInvoice.supplierId);
+    try {
+      const effectiveRemaining = getInvoiceEffectiveRemaining(state.data, payingInvoice);
+      if (effectiveRemaining <= 0) throw new Error(isRTL ? 'تم سداد هذه الفاتورة بالكامل.' : 'This purchase invoice is already fully settled.');
+      const amount = Math.min(paymentAmount, effectiveRemaining);
+      const account = branchTreasuryAccounts.find(candidate => candidate.id === paymentAccountId && candidate.isActive && (!payingInvoice.branchId || !candidate.branchId || candidate.branchId === payingInvoice.branchId));
+      if (!account) throw new Error('Choose an active treasury account in the purchase branch.');
+      if (isTreasuryAccountLocked(state.data, account.id)) throw new Error('The selected treasury account is locked for this closed shift.');
+      const newPaid = payingInvoice.paid + amount;
+      const newRemaining = payingInvoice.total - newPaid;
+      const method = account.type === 'safe' ? 'cash' : account.type === 'bank' ? 'card' : 'wallet';
+      dispatch({ type: 'UPDATE_PURCHASE', payload: { ...payingInvoice, paid: newPaid, remaining: newRemaining, paymentStatus: (newRemaining <= 0 ? 'paid' : 'partial') as PurchaseInvoice['paymentStatus'], createdById: payingInvoice.createdById || user?.id, tenders: [...(payingInvoice.tenders || []), { id: generateId('tnd'), accountId: account.id, accountName: account.name, method, amount, createdAt: new Date().toISOString(), createdBy: user?.name || 'System', createdById: user?.id }] } });
+      setPayingInvoice(null); setPaymentAmount(0); setPaymentAccountId(''); toast.success('Payment voucher posted.');
+    } catch (error) { toast.error(error instanceof Error ? error.message : 'Payment voucher could not be posted.'); }
+  };
+
+  const advanceLifecycle = (invoice: PurchaseInvoice) => {
+    const next = invoice.lifecycleStatus === 'draft' ? 'approved' : invoice.lifecycleStatus === 'approved' ? 'posted' : null;
+    if (!next) return;
     dispatch({
       type: 'UPDATE_PURCHASE',
-      payload: { ...payingInvoice, paid: newPaid, remaining: newRemaining, paymentStatus: newStatus },
+      payload: {
+        ...invoice,
+        createdById: invoice.createdById || user?.id,
+        lifecycleStatus: next,
+        ...(next === 'approved' ? { approvedAt: new Date().toISOString(), approvedBy: user?.name || 'System' } : { postedAt: new Date().toISOString(), postedBy: user?.name || 'System' }),
+      },
     });
-    if (supplier) {
-      dispatch({
-        type: 'UPDATE_SUPPLIER',
-        payload: { ...supplier, balance: Math.max(0, supplier.balance - paymentAmount) },
-      });
-      const safe = state.data.treasuryAccounts.find(a => a.type === 'safe');
-      if (safe) {
-        dispatch({
-          type: 'ADD_TRANSACTION',
-          payload: {
-            id: generateId('tr'),
-            accountId: safe.id,
-            accountName: safe.name,
-            type: 'expense',
-            amount: paymentAmount,
-            category: 'Purchases',
-            description: `Payment to ${supplier.name} — PO ${payingInvoice.invoiceNumber}`,
-            referenceNumber: payingInvoice.invoiceNumber,
-            date: new Date().toISOString().split('T')[0],
-            createdAt: new Date().toISOString(),
-            createdBy: user?.name || 'System',
-          },
-        });
-      }
-    }
-    setPayingInvoice(null);
-    setPaymentAmount(0);
   };
 
   const handleAddSupplier = () => {
@@ -173,13 +241,13 @@ export function Purchases() {
 
   const supplierUnpaidCounts = useMemo(() => {
     const counts: Record<string, number> = {};
-    purchaseInvoices.forEach(inv => {
-      if (inv.remaining > 0) {
+    branchPurchaseInvoices.forEach(inv => {
+      if ((inv.lifecycleStatus || 'posted') === 'posted' && getInvoiceEffectiveRemaining(state.data, inv) > 0) {
         counts[inv.supplierId] = (counts[inv.supplierId] || 0) + 1;
       }
     });
     return counts;
-  }, [purchaseInvoices]);
+  }, [branchPurchaseInvoices, state.data]);
 
   return (
     <div className="space-y-4">
@@ -197,13 +265,17 @@ export function Purchases() {
           <Search className={`absolute top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground/60 ${isRTL ? 'right-3' : 'left-3'}`} />
           <input type="text" value={searchQuery} onChange={e => setSearchQuery(e.target.value)} placeholder={t('common.search')} className={`w-full ${isRTL ? 'pr-9 pl-3' : 'pl-9 pr-3'} py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary`} />
         </div>
-        <button className="flex items-center gap-1.5 px-3 py-2 border border-border rounded-lg text-sm text-muted-foreground hover:bg-muted/50">
+        <button onClick={handleExportPurchases} className="flex items-center gap-1.5 px-3 py-2 border border-border rounded-lg text-sm text-muted-foreground hover:bg-muted/50">
           <Download size={14} /> <span className="hidden sm:inline">{t('common.export')}</span>
         </button>
         {can('purchases', 'create') && (
           <button onClick={() => {
-            if (view === 'orders') { setShowAddModal(true); }
-            else { setEditingSupplier(null); setSupplierForm({ name: '', nameAr: '', phone: '', email: '', address: '', balance: 0, isActive: true }); setShowSupplierModal(true); }
+            if (view === 'orders') {
+              setEditingOrder(null); setSelectedSupplier(''); setOrderItems([]); setShippingCost(0); setExtraCharges([]);
+              setShowAddModal(true);
+            } else {
+              setEditingSupplier(null); setSupplierForm({ name: '', nameAr: '', phone: '', email: '', address: '', balance: 0, isActive: true }); setShowSupplierModal(true);
+            }
           }} className="flex items-center gap-1.5 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90">
             <Plus size={16} /> {view === 'orders' ? t('purchases.newOrder') : t('purchases.newSupplier')}
           </button>
@@ -223,26 +295,40 @@ export function Purchases() {
                 <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}></th>
               </tr></thead>
               <tbody className="divide-y divide-border">
-                {paginatedInvoices.map(inv => (
+                {paginatedInvoices.map(inv => {
+                  const effectiveRemaining = getInvoiceEffectiveRemaining(state.data, inv);
+                  return (
                   <tr key={inv.id} className="hover:bg-muted/50 transition-colors">
                     <td className="px-4 py-3 font-mono text-primary font-medium">{inv.invoiceNumber}</td>
                     <td className="px-4 py-3">{inv.supplierName}</td>
                     <td className="px-4 py-3 text-muted-foreground">{inv.items.length}</td>
                     <td className="px-4 py-3 font-mono font-medium">{formatCurrency(inv.total)}</td>
-                    <td className="px-4 py-3 font-mono font-medium">{inv.remaining > 0 ? <span className="text-amber-600 dark:text-amber-400">{formatCurrency(inv.remaining)}</span> : <span className="text-emerald-600 dark:text-emerald-400">{formatCurrency(0)}</span>}</td>
-                    <td className="px-4 py-3"><span className={`text-xs px-2 py-0.5 rounded-full ${inv.paymentStatus === 'paid' ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400' : inv.paymentStatus === 'partial' ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400' : 'bg-red-50 dark:bg-red-950/50 text-red-600 dark:text-red-400'}`}>{t(`common.${inv.paymentStatus}`)}</span></td>
+                    <td className="px-4 py-3 font-mono font-medium">{effectiveRemaining > 0 ? <span className="text-amber-600 dark:text-amber-400">{formatCurrency(effectiveRemaining)}</span> : <span className="text-emerald-600 dark:text-emerald-400">{formatCurrency(0)}</span>}</td>
+                    <td className="px-4 py-3"><div className="flex flex-col gap-1"><span className={`text-xs px-2 py-0.5 rounded-full w-fit ${inv.paymentStatus === 'paid' ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400' : inv.paymentStatus === 'partial' ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400' : 'bg-red-50 dark:bg-red-950/50 text-red-600 dark:text-red-400'}`}>{t(`common.${inv.paymentStatus}`)}</span><span className="text-[11px] text-muted-foreground">{inv.lifecycleStatus || 'posted'}</span></div></td>
                     <td className="px-4 py-3">
                       <div className={`flex items-center gap-1 ${isRTL ? 'flex-row-reverse' : ''}`}>
                         <button onClick={() => setViewInvoice(inv)} className="p-1.5 rounded hover:bg-primary/10 text-primary"><Eye size={14} /></button>
-                        {inv.remaining > 0 && can('purchases', 'edit') && (
-                          <button onClick={() => { setPayingInvoice(inv); setPaymentAmount(inv.remaining); }} className="flex items-center gap-1 px-2 py-1 text-xs font-medium text-primary hover:bg-primary/10 rounded transition-colors">
+                        {(inv.lifecycleStatus || 'posted') === 'posted' && effectiveRemaining > 0 && can('purchases', 'edit') && (
+                          <button onClick={() => { setPayingInvoice(inv); setPaymentAmount(effectiveRemaining); setPaymentAccountId(branchTreasuryAccounts.find(account => account.isActive && !isTreasuryAccountLocked(state.data, account.id))?.id || ''); }} className="flex items-center gap-1 px-2 py-1 text-xs font-medium text-primary hover:bg-primary/10 rounded transition-colors">
                             <DollarSign size={14} /> {t('common.pay')}
+                          </button>
+                        )}
+                        {inv.lifecycleStatus === 'draft' && can('purchases', 'edit') && (
+                          <button onClick={() => startEditOrder(inv)} title={t('common.edit')} className="p-1.5 rounded hover:bg-primary/10 text-primary"><Edit2 size={14} /></button>
+                        )}
+                        {inv.lifecycleStatus === 'draft' && can('purchases', 'delete') && (
+                          <button onClick={() => handleDeleteDraftOrder(inv)} title={t('common.delete')} className="p-1.5 rounded hover:bg-destructive/10 text-red-600 dark:text-red-400"><Trash2 size={14} /></button>
+                        )}
+                        {((inv.lifecycleStatus === 'draft') || (inv.lifecycleStatus === 'approved')) && can('purchases', 'edit') && (
+                          <button onClick={() => advanceLifecycle(inv)} className="px-2 py-1 text-xs font-medium text-primary hover:bg-primary/10 rounded">
+                            {inv.lifecycleStatus === 'draft' ? (isRTL ? 'اعتماد' : 'Approve') : (isRTL ? 'ترحيل' : 'Post')}
                           </button>
                         )}
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -255,7 +341,9 @@ export function Purchases() {
           )}
         </div>
       )}
-      {payingInvoice && (
+      {payingInvoice && (() => {
+        const payingEffectiveRemaining = getInvoiceEffectiveRemaining(state.data, payingInvoice);
+        return (
         <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
           <div className="bg-card rounded-xl shadow-xl w-full max-w-sm">
             <div className={`p-5 border-b border-border flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
@@ -278,21 +366,26 @@ export function Purchases() {
                 </div>
                 <div className={`flex justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
                   <span className="text-muted-foreground">{t('common.remaining')}</span>
-                  <span className="font-mono font-medium text-amber-600 dark:text-amber-400">{formatCurrency(payingInvoice.remaining)}</span>
+                  <span className="font-mono font-medium text-amber-600 dark:text-amber-400">{formatCurrency(payingEffectiveRemaining)}</span>
                 </div>
               </div>
               <div>
                 <label className="block text-xs font-medium text-muted-foreground mb-1">{t('common.paymentAmount')}</label>
-                <input type="number" value={paymentAmount} onChange={e => setPaymentAmount(Math.min(Number(e.target.value), payingInvoice.remaining))} min={0} max={payingInvoice.remaining} step={0.01} className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary" />
+                <input type="number" value={paymentAmount} onChange={e => setPaymentAmount(Math.min(Number(e.target.value), payingEffectiveRemaining))} min={0} max={payingEffectiveRemaining} step={0.01} className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary" />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-muted-foreground mb-1">Treasury account</label>
+                <select value={paymentAccountId} onChange={e => setPaymentAccountId(e.target.value)} className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-card"><option value="">{t('common.select')}...</option>{branchTreasuryAccounts.filter(account => account.isActive && !isTreasuryAccountLocked(state.data, account.id)).map(account => <option key={account.id} value={account.id}>{isRTL ? account.nameAr : account.name} ({formatCurrency(account.balance)})</option>)}</select>
               </div>
               <div className={`flex justify-end gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
                 <button onClick={() => setPayingInvoice(null)} className="px-4 py-2 border border-border rounded-lg text-sm text-muted-foreground">{t('common.cancel')}</button>
-                <button onClick={handlePayInvoice} disabled={paymentAmount <= 0} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50">{t('common.confirm')}</button>
+                <button onClick={handlePayInvoice} disabled={paymentAmount <= 0 || !paymentAccountId} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50">{t('common.confirm')}</button>
               </div>
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
       {view === 'suppliers' && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {suppliers.map(sup => {
@@ -309,7 +402,13 @@ export function Purchases() {
                       <button onClick={() => { setEditingSupplier(sup); setSupplierForm({ ...sup }); setShowSupplierModal(true); }} className="p-1.5 rounded hover:bg-primary/10 text-primary"><Edit2 size={14} /></button>
                     )}
                     {can('purchases', 'delete') && (
-                      <button onClick={() => { if (confirm(t('notifications.confirmDelete'))) dispatch({ type: 'DELETE_SUPPLIER', payload: sup.id }); }} className="p-1.5 rounded hover:bg-destructive/10 text-red-600 dark:text-red-400"><Trash2 size={14} /></button>
+                      <button onClick={() => {
+                        if (hasSupplierReferences(state.data, sup.id)) {
+                          toast.warning(t('notifications.cannotDeleteLinkedRecord'));
+                          return;
+                        }
+                        if (confirm(t('notifications.confirmDelete'))) dispatch({ type: 'DELETE_SUPPLIER', payload: sup.id });
+                      }} className="p-1.5 rounded hover:bg-destructive/10 text-red-600 dark:text-red-400"><Trash2 size={14} /></button>
                     )}
                   </div>
                 </div>

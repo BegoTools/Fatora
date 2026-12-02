@@ -1,13 +1,17 @@
 import { useState, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
+import { toast } from 'sonner';
 import { Plus, Search, Pencil, Trash2, X, Wallet, FileText, ArrowLeft, ArrowRight, Eye, Download, Printer } from 'lucide-react';
-import { useApp } from '@/context/AppContext';
+import { hasCustomerReferences, useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { generateId } from '@/db';
 import type { Customer, AuditLogEntry, CustomerAdjustment, SaleInvoice } from '@/types';
 import { InvoiceView } from '@/components/invoice/InvoiceView';
 import { exportCustomerStatement } from '@/services/exportReports';
 import { printReport } from '@/services/reportPrint';
+import { buildCustomerStatement } from '@/services/customerStatement';
+import { inDateRange, isPosted } from '@/services/reporting';
+import { postPartyVoucher } from '@/services/treasuryControls';
 
 const emptyForm = { name: '', nameAr: '', phone: '', email: '', address: '', creditLimit: 0, notes: '' };
 const inp = 'w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary bg-card text-foreground';
@@ -18,7 +22,7 @@ export function Customers() {
   const { state, dispatch } = useApp();
   const { user, can } = useAuth();
   const canAdjustCustomerBalance = can('customers', 'edit');
-  const { customers, salesInvoices, returns, exchanges, customerAdjustments } = state.data;
+  const { customers, salesInvoices, customerTransactions = [], treasuryAccounts } = state.data;
 
   const [search, setSearch] = useState('');
   const [showModal, setShowModal] = useState(false);
@@ -31,13 +35,15 @@ export function Customers() {
   const [viewInvoice, setViewInvoice] = useState<SaleInvoice | null>(null);
   const [statementFrom, setStatementFrom] = useState('');
   const [statementTo, setStatementTo] = useState('');
+  const [receiptTarget, setReceiptTarget] = useState<Customer | null>(null);
+  const [receiptForm, setReceiptForm] = useState({ accountId: '', amount: 0, referenceNumber: '', description: '' });
 
   const formatCurrency = (val: number) => `${(val || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
 
   const stats = (id: string) => {
-    const invs = salesInvoices.filter(inv => inv.customerId === id);
+    const invs = salesInvoices.filter(inv => inv.customerId === id && isPosted(inv));
     const totalPurchases = invs.reduce((s, i) => s + (i.total || 0), 0);
-    const totalPayments = invs.reduce((s, i) => s + (i.paid || 0), 0);
+    const totalPayments = invs.reduce((s, i) => s + (i.paid || 0), 0) + customerTransactions.filter(transaction => transaction.customerId === id && transaction.type === 'payment' && transaction.direction === 'credit').reduce((sum, transaction) => sum + transaction.amount, 0);
     const lastPurchase = invs.reduce<string | null>((last, i) => (!last || i.createdAt > last ? i.createdAt : last), null);
     return { count: invs.length, totalPurchases, totalPayments, lastPurchase };
   };
@@ -103,6 +109,10 @@ export function Customers() {
   };
 
   const deleteCustomer = (c: Customer) => {
+    if (hasCustomerReferences(state.data, c.id)) {
+      toast.warning(t('notifications.cannotDeleteLinkedRecord'));
+      return;
+    }
     if (!window.confirm(t('customers.confirmDelete'))) return;
     dispatch({ type: 'DELETE_CUSTOMER', payload: c.id });
     const audit: AuditLogEntry = {
@@ -132,28 +142,27 @@ export function Customers() {
     setAdjustTarget(null); setAdjustAmount(''); setAdjustReason('');
   };
 
+  const saveReceipt = () => {
+    if (!receiptTarget) return;
+    try {
+      const result = postPartyVoucher(state.data, {
+        kind: 'receipt', accountId: receiptForm.accountId, customerId: receiptTarget.id, amount: receiptForm.amount,
+        referenceNumber: receiptForm.referenceNumber || `RV-${Date.now()}`, description: receiptForm.description || 'Customer settlement', createdBy: user?.name || 'System',
+      });
+      dispatch({ type: 'SET_STATE', payload: result.updatedState });
+      setReceiptTarget(null); setReceiptForm({ accountId: '', amount: 0, referenceNumber: '', description: '' });
+      toast.success('Receipt voucher posted.');
+    } catch (error) { toast.error(error instanceof Error ? error.message : 'Receipt voucher could not be posted.'); }
+  };
+
   // ─── Account statement view ───
   const accountCustomer = accountId ? customers.find(c => c.id === accountId) : null;
   if (accountCustomer) {
-    const invs = salesInvoices.filter(i => i.customerId === accountCustomer.id);
-    const custReturns = returns.filter(r => r.customerId === accountCustomer.id);
-    const custExchanges = exchanges.filter(e => e.customerId === accountCustomer.id);
-    const custAdj = customerAdjustments.filter(a => a.customerId === accountCustomer.id);
     const st = stats(accountCustomer.id);
-
-    type Row = { date: string; type: string; ref: string; debit: number; credit: number; note: string; inv?: SaleInvoice };
-    const rows: Row[] = [];
-    invs.forEach(i => rows.push({ date: i.createdAt, type: t('customers.stmtInvoice'), ref: i.invoiceNumber, debit: i.total || 0, credit: i.paid || 0, note: '', inv: i }));
-    custReturns.forEach(r => rows.push({ date: r.createdAt, type: t('customers.stmtReturn'), ref: r.returnNumber, debit: 0, credit: r.total || 0, note: r.notes }));
-    custExchanges.forEach(e => rows.push({ date: e.createdAt, type: t('customers.stmtExchange'), ref: e.exchangeNumber, debit: Math.max(0, e.priceDifference || 0), credit: e.paid || 0, note: e.notes }));
-    custAdj.forEach(a => rows.push({ date: a.createdAt, type: t('customers.stmtAdjust'), ref: '-', debit: a.amount > 0 ? a.amount : 0, credit: a.amount < 0 ? -a.amount : 0, note: a.reason }));
-    rows.sort((a, b) => a.date.localeCompare(b.date));
-    let running = 0;
-    const statementRows = rows.map(row => ({ ...row, balance: (running += row.debit - row.credit) }));
-    const filteredStatementRows = statementRows.filter(row =>
-      (!statementFrom || row.date >= statementFrom) &&
-      (!statementTo || row.date <= `${statementTo}T23:59:59`),
-    );
+    const labels = { invoice: t('customers.stmtInvoice'), return: t('customers.stmtReturn'), exchange: t('customers.stmtExchange'), adjustment: t('customers.stmtAdjust'), payment: isRTL ? 'سند قبض' : 'Receipt voucher', credit: isRTL ? 'إشعار دائن' : 'Credit note', debit: isRTL ? 'إشعار مدين' : 'Debit note' };
+    const statementRows = buildCustomerStatement(state.data, accountCustomer.id).map(row => ({ ...row, type: labels[row.kind] }));
+    const filteredStatementRows = statementRows.filter(row => inDateRange(row.date, statementFrom, statementTo));
+    const unpostedCount = salesInvoices.filter(inv => inv.customerId === accountCustomer.id && !isPosted(inv) && inv.lifecycleStatus !== 'reversed').length;
     const exportStatementPdf = () => printReport({
       title: `${t('customers.accountStatement')} — ${isRTL ? accountCustomer.nameAr : accountCustomer.name}`,
       subtitle: statementFrom || statementTo ? `${statementFrom || '…'} — ${statementTo || '…'}` : undefined,
@@ -167,7 +176,7 @@ export function Customers() {
         <button onClick={() => setAccountId(null)} className={`flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground ${isRTL ? 'flex-row-reverse' : ''}`}>
           {isRTL ? <ArrowRight size={16} /> : <ArrowLeft size={16} />} {t('common.back')}
         </button>
-
+        {unpostedCount > 0 && <p className="rounded-lg bg-amber-50 text-amber-900 p-3 text-sm">{isRTL ? `يوجد ${unpostedCount} فاتورة غير مُرحّلة. لا تؤثر في الرصيد أو كشف الحساب حتى اعتمادها وترحيلها من المبيعات.` : `${unpostedCount} unposted invoice(s). Approve and post them in Sales before they affect the balance or statement.`}</p>}
         <div className="bg-card rounded-xl border border-border p-6">
           <div className={`flex items-start justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
             <div>
@@ -186,6 +195,9 @@ export function Customers() {
             <StatCard label={t('customers.totalPayments')} value={formatCurrency(st.totalPayments)} />
             <StatCard label={t('customers.invoiceCount')} value={String(st.count)} />
           </div>
+          {can('treasury', 'create') && accountCustomer.balance > 0 && (
+            <button onClick={() => { setReceiptTarget(accountCustomer); setReceiptForm({ accountId: treasuryAccounts.find(account => account.isActive)?.id || '', amount: accountCustomer.balance, referenceNumber: '', description: '' }); }} className="mt-4 px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium">{isRTL ? 'استلام دفعة' : 'Receive payment'}</button>
+          )}
         </div>
 
         <div className="bg-card rounded-xl border border-border overflow-hidden">
@@ -239,6 +251,18 @@ export function Customers() {
 
         {viewInvoice && (
           <InvoiceView invoice={viewInvoice} type="sale" party={accountCustomer} onClose={() => setViewInvoice(null)} />
+        )}
+        {receiptTarget && (
+          <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
+            <div className="bg-card rounded-xl shadow-xl w-full max-w-sm p-6 space-y-3">
+              <h3 className="text-lg font-bold text-foreground">Receipt voucher — {isRTL ? receiptTarget.nameAr : receiptTarget.name}</h3>
+              <select value={receiptForm.accountId} onChange={e => setReceiptForm({ ...receiptForm, accountId: e.target.value })} className={inp}><option value="">{t('common.select')}...</option>{treasuryAccounts.filter(account => account.isActive).map(account => <option key={account.id} value={account.id}>{isRTL ? account.nameAr : account.name}</option>)}</select>
+              <input type="number" min={0} max={receiptTarget.balance} step={0.01} value={receiptForm.amount} onChange={e => setReceiptForm({ ...receiptForm, amount: Number(e.target.value) })} className={`${inp} font-mono`} />
+              <input value={receiptForm.referenceNumber} onChange={e => setReceiptForm({ ...receiptForm, referenceNumber: e.target.value })} placeholder="Reference (auto if blank)" className={inp} />
+              <input value={receiptForm.description} onChange={e => setReceiptForm({ ...receiptForm, description: e.target.value })} placeholder="Description" className={inp} />
+              <div className="flex gap-2"><button onClick={saveReceipt} disabled={!receiptForm.accountId || receiptForm.amount <= 0} className="flex-1 py-2 bg-primary text-primary-foreground rounded-lg text-sm disabled:opacity-50">Post receipt</button><button onClick={() => setReceiptTarget(null)} className="flex-1 py-2 border border-border rounded-lg text-sm">{t('common.cancel')}</button></div>
+            </div>
+          </div>
         )}
       </div>
     );

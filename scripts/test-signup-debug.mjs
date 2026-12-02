@@ -1,29 +1,30 @@
 import { createClient } from '@supabase/supabase-js';
 
-const supabaseUrl = 'https://xlbunuzlvnbzmfuhuuna.supabase.co';
-const supabaseAnonKey = 'sb_publishable_d23J02xg8mHofZR91WxaZA_wb4PwpEc';
+const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
+const supabaseAnonKey = process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY;
+const email = process.env.TEST_SIGNUP_EMAIL;
+const password = process.env.TEST_SIGNUP_PASSWORD;
+
+if (!supabaseUrl || !supabaseAnonKey || !email || !password) {
+  console.error('Required env vars: SUPABASE_URL, SUPABASE_ANON_KEY, TEST_SIGNUP_EMAIL, TEST_SIGNUP_PASSWORD');
+  process.exit(1);
+}
 
 const supabase = createClient(supabaseUrl, supabaseAnonKey);
 
 async function testSignUp() {
-  console.log('Testing SignUp directly with Supabase URL & Key...');
+  console.log('Testing SignUp with configured Supabase URL...');
   const { data, error } = await supabase.auth.signUp({
-    email: 'test_debug_owner@example.com',
-    password: 'Password123!',
-    options: {
-      data: { name: 'Test Owner' }
-    }
+    email,
+    password,
+    options: { data: { name: 'Test Owner' } },
   });
 
   if (error) {
-    console.error('❌ RAW SUPABASE ERROR:', JSON.stringify(error, null, 2));
-    console.error('Error Message:', error.message);
-    console.error('Error Status:', error.status);
-    console.error('Error Name:', error.name);
+    console.error('RAW SUPABASE ERROR:', JSON.stringify(error, null, 2));
+    process.exitCode = 1;
   } else {
-    console.log('✅ SIGNUP SUCCESSFUL!');
-    console.log('User ID:', data.user?.id);
-    console.log('Session exists:', !!data.session);
+    console.log('SIGNUP SUCCESSFUL! User ID:', data.user?.id, 'Session exists:', !!data.session);
   }
 }
 

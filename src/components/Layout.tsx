@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { lazy, Suspense, useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   LayoutDashboard, Package, ShoppingCart, Receipt, Landmark,
@@ -9,8 +9,14 @@ import {
 import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import type { ModuleId } from '@/types';
-import { AIChat } from './ai/AIChat';
 import { Toaster } from './ui/sonner';
+import { toast } from 'sonner';
+import { FocusTrap } from './ui/FocusTrap';
+
+// The assistant is useful, but it is not needed to draw the shell or the
+// first business page.  Keep its AI/action dependencies out of the initial
+// route and show its floating button as soon as that small chunk is ready.
+const AIChat = lazy(() => import('./ai/AIChat').then(module => ({ default: module.AIChat })));
 
 function getInitials(name: string): string {
   const parts = name.trim().split(/\s+/);
@@ -40,24 +46,34 @@ const moduleOrder: ModuleId[] = [
 ];
 
 export function Layout({ children }: { children: React.ReactNode }) {
-  const { state, setModule } = useApp();
+  const { state, setModule, dispatch } = useApp();
   const { user, logout, currentRole, can } = useAuth();
   const { t, i18n } = useTranslation();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [allNotifications, setAllNotifications] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [darkMode, setDarkMode] = useState(false);
-  const [syncStatus, setSyncStatus] = useState<'success' | 'syncing' | 'error' | 'offline'>('success');
+  const [syncStatus, setSyncStatus] = useState<'success' | 'syncing' | 'error' | 'offline' | 'conflict'>('success');
   const notificationsRef = useRef<HTMLDivElement>(null);
   const profileRef = useRef<HTMLDivElement>(null);
 
   const isRTL = i18n.language === 'ar';
 
   useEffect(() => {
-    const handleSync = (e: any) => setSyncStatus(e.detail);
+    const handleSync = (event: Event) => {
+      const status = (event as CustomEvent<typeof syncStatus>).detail;
+      if (status === 'success' || status === 'syncing' || status === 'error' || status === 'offline' || status === 'conflict') {
+        setSyncStatus(status);
+        if (status === 'conflict') {
+          toast.error(isRTL ? 'تعارض في المزامنة: تم تحديث البيانات على جهاز آخر. أعد تحميل الصفحة قبل الحفظ.' : 'Sync conflict: newer data exists on another device. Reload before saving.');
+        }
+      }
+    };
     const handleOnline = () => {
       setSyncStatus('syncing');
       import('@/db/fileStore').then(({ forceSync }) => forceSync());
@@ -169,7 +185,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
           ${!isRTL && !mobileMenuOpen ? '-translate-x-full md:translate-x-0' : ''}
         `}
       >
-        <div className={`h-16 flex items-center border-b border-tertiary-foreground/10 ${sidebarCollapsed ? 'justify-center px-2' : 'px-5'} ${isRTL ? 'flex-row-reverse' : ''}`}>
+        <div className={`h-16 shrink-0 flex items-center border-b border-tertiary-foreground/10 ${sidebarCollapsed ? 'justify-center px-2' : 'px-5'} ${isRTL ? 'flex-row-reverse' : ''}`}>
           {sidebarCollapsed ? (
             <div className="w-9 h-9 bg-white rounded-lg flex items-center justify-center overflow-hidden">
               {company.logo ? (
@@ -223,7 +239,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
           </div>
         )}
 
-        <nav className="flex-1 py-4 px-3 space-y-1 overflow-y-auto custom-scrollbar">
+        <nav className="flex-1 min-h-0 py-4 px-3 space-y-1 overflow-y-auto custom-scrollbar">
           {!sidebarCollapsed && (
             <p className="px-3 mb-2 text-[10px] font-semibold text-tertiary-foreground/50 uppercase tracking-wider">
               {t('nav.modules')}
@@ -262,7 +278,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
           })}
         </nav>
 
-        <div className="p-3 border-t border-tertiary-foreground/10 space-y-1">
+        <div className="shrink-0 p-3 border-t border-tertiary-foreground/10 space-y-1">
           {!sidebarCollapsed && (
             <p className="px-3 mb-2 text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">
               {t('nav.system')}
@@ -323,10 +339,12 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 {syncStatus === 'syncing' && <span className="flex h-2 w-2 rounded-full bg-blue-500 animate-pulse"></span>}
                 {syncStatus === 'success' && <span className="flex h-2 w-2 rounded-full bg-emerald-500"></span>}
                 {syncStatus === 'error' && <button onClick={() => import('@/db/fileStore').then(({ forceSync }) => forceSync())} className="flex h-2 w-2 rounded-full bg-red-500 hover:bg-red-600 cursor-pointer"></button>}
+                {syncStatus === 'conflict' && <span className="flex h-2 w-2 rounded-full bg-amber-500 animate-pulse"></span>}
                 {syncStatus === 'offline' && <span className="flex h-2 w-2 rounded-full bg-gray-400"></span>}
                 <span className="text-[10px] text-muted-foreground hidden sm:block font-medium">
                   {syncStatus === 'syncing' ? (isRTL ? 'جاري المزامنة...' : 'Syncing...') :
                    syncStatus === 'success' ? (isRTL ? 'متزامن' : 'Synced') :
+                   syncStatus === 'conflict' ? (isRTL ? 'تعارض مزامنة' : 'Sync Conflict') :
                    syncStatus === 'error' ? (isRTL ? 'خطأ في المزامنة' : 'Sync Error') :
                    (isRTL ? 'غير متصل' : 'Offline')}
                 </span>
@@ -348,11 +366,15 @@ export function Layout({ children }: { children: React.ReactNode }) {
                       className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent"
                       autoFocus
                     />
+                    <div className="mt-2 max-h-60 overflow-y-auto">
+                      {visibleModules.filter(mod => t(`nav.${mod}`).toLowerCase().includes(searchQuery.trim().toLowerCase())).map(mod => <button key={mod} className="block w-full text-start rounded p-2 text-sm hover:bg-accent" onClick={() => { handleModuleClick(mod); setSearchOpen(false); setSearchQuery(''); }}>{t(`nav.${mod}`)}</button>)}
+                      {visibleModules.every(mod => !t(`nav.${mod}`).toLowerCase().includes(searchQuery.trim().toLowerCase())) && <p className="text-sm p-2">{isRTL ? 'لا توجد أقسام مطابقة' : 'No matching sections'}</p>}
+                    </div>
                   </div>
                 )}
               </div>
 
-              <button className="hidden sm:flex p-2 rounded-lg hover:bg-accent text-muted-foreground transition-colors">
+              <button onClick={() => setHelpOpen(true)} aria-label={isRTL ? 'المساعدة' : 'Help'} className="hidden sm:flex p-2 rounded-lg hover:bg-accent text-muted-foreground transition-colors">
                 <HelpCircle size={20} />
               </button>
 
@@ -379,9 +401,12 @@ export function Layout({ children }: { children: React.ReactNode }) {
                       {state.data.notifications.length === 0 ? (
                         <p className="p-4 text-sm text-muted-foreground text-center">{t('notifications.empty')}</p>
                       ) : (
-                        state.data.notifications.slice(0, 5).map(notif => (
+                        state.data.notifications.slice(0, allNotifications ? undefined : 5).map(notif => (
                           <div
                             key={notif.id}
+                            onClick={() => dispatch({ type: 'MARK_NOTIFICATION_READ', payload: notif.id })}
+                            role="button" tabIndex={0}
+                            onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') dispatch({ type: 'MARK_NOTIFICATION_READ', payload: notif.id }); }}
                             className={`px-4 py-3 border-b border-border hover:bg-accent cursor-pointer transition-colors ${!notif.isRead ? 'bg-primary/5' : ''}`}
                           >
                             <div className="flex items-start gap-2">
@@ -404,8 +429,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
                       )}
                     </div>
                     <div className="px-4 py-2 border-t border-border text-center">
-                      <button className="text-xs text-primary font-medium hover:underline">
-                        {t('dashboard.alerts.viewAll')}
+                      <button onClick={() => setAllNotifications(!allNotifications)} className="text-xs text-primary font-medium hover:underline">
+                        {allNotifications ? (isRTL ? 'عرض أقل' : 'Show less') : t('dashboard.alerts.viewAll')}
                       </button>
                     </div>
                   </div>
@@ -458,7 +483,13 @@ export function Layout({ children }: { children: React.ReactNode }) {
         </main>
       </div>
 
-      <AIChat />
+      <Suspense fallback={null}><AIChat /></Suspense>
+      {helpOpen && <FocusTrap><div role="dialog" aria-modal="true" aria-label={isRTL ? 'المساعدة' : 'Help'} className="fixed inset-0 z-[60] flex items-center justify-center bg-black/40 p-4" onKeyDown={e => { if (e.key === 'Escape') setHelpOpen(false); }}><div className="max-w-lg rounded-xl bg-card p-6 space-y-4 shadow-xl">
+        <h2 className="text-lg font-bold">{isRTL ? 'دليل الاستخدام السريع' : 'Quick help'}</h2>
+        <p>{isRTL ? 'الفاتورة الجديدة تُحفظ كمسودة. من قائمة فواتير المبيعات اختر اعتماد ثم ترحيل لتسجيل أثرها في المخزون والخزينة وكشف العميل والتقارير.' : 'New invoices are drafts. In Sales invoices, choose Approve then Post to record their effect on inventory, treasury, customer balances and reports.'}</p>
+        <p>{isRTL ? 'زر Excel يحفظ التقرير الحالي. زر PDF أو الطباعة يفتح المعاينة؛ اضغط طباعة / حفظ PDF ثم اختر الطابعة أو Microsoft Print to PDF.' : 'Excel saves the current report. PDF or Print opens a preview; select Print / Save PDF and choose a printer or Microsoft Print to PDF.'}</p>
+        <button onClick={() => setHelpOpen(false)} className="px-4 py-2 bg-primary text-primary-foreground rounded">{t('common.close')}</button>
+      </div></div></FocusTrap>}
       <Toaster position={isRTL ? 'bottom-left' : 'bottom-right'} richColors closeButton />
     </>
   );

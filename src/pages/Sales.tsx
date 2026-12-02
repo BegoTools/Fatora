@@ -1,16 +1,21 @@
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Plus, Search, Trash2, Printer, CreditCard, Banknote, Wallet, Receipt, ShoppingCart, Minus, ChevronRight, ChevronLeft, Eye, Package, ArrowLeftRight, DollarSign, X, Pencil } from 'lucide-react';
 import { toast } from 'sonner';
+import { printDocument } from '@/services/printDocument';
 
 import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { generateId, generateInvoiceNumber } from '@/db';
 import { round2 } from '@/services/tax';
-import type { Item, SaleInvoice, ExtraCharge, Customer, AuditLogEntry } from '@/types';
+import { getInvoiceEffectiveRemaining, isTreasuryAccountLocked } from '@/services/treasuryControls';
+import type { Item, SaleInvoice, ExtraCharge, Customer, AuditLogEntry, TenderAllocation } from '@/types';
 import { InvoiceView } from '@/components/invoice/InvoiceView';
 import { buildInvoicePrintHtml } from '@/components/invoice/invoicePrint';
 import { normalizeInvoice } from '@/components/invoice/invoiceModel';
+import { POSShortcutGuide } from '@/components/pos/POSShortcutGuide';
+import { SplitTenderPanel } from '@/components/pos/SplitTenderPanel';
+import { beginCheckout, endCheckout, readSuspendedSales, removeSuspendedSale, validateSplitTender, writeSuspendedSales, type PosSplitTender, type SuspendedSale } from '@/components/pos/posSession';
 
 type POSView = 'terminal' | 'invoices' | 'customers';
 type PaymentMethod = 'cash' | 'card' | 'wallet' | 'credit';
@@ -27,7 +32,8 @@ export function Sales() {
   const isRTL = i18n.language === 'ar';
   const { state, dispatch } = useApp();
   const { user, can } = useAuth();
-  const { items, salesInvoices, customers } = state.data;
+  const { items, salesInvoices, customers, treasuryAccounts, activeBranchId } = state.data;
+  const branchSalesInvoices = useMemo(() => salesInvoices.filter(invoice => !activeBranchId || !invoice.branchId || invoice.branchId === activeBranchId), [salesInvoices, activeBranchId]);
 
   const [view, setView] = useState<POSView>('terminal');
   const [searchQuery, setSearchQuery] = useState('');
@@ -48,6 +54,11 @@ export function Sales() {
   const [extraChargeAmount, setExtraChargeAmount] = useState('');
   const [editingInvoiceId, setEditingInvoiceId] = useState<string | null>(null);
   const [lastInvoiceScope, setLastInvoiceScope] = useState<'global' | 'customer'>('global');
+  const [splitTenders, setSplitTenders] = useState<PosSplitTender[]>([
+    { method: 'cash', amount: 0 }, { method: 'card', amount: 0 }, { method: 'wallet', amount: 0 }, { method: 'credit', amount: 0 },
+  ]);
+  const [suspendedSales, setSuspendedSales] = useState<SuspendedSale[]>(() => readSuspendedSales(typeof window === 'undefined' ? undefined : window.localStorage));
+  const checkoutGuard = useRef({ busy: false });
 
   const itemsPerPage = 8;
 
@@ -83,12 +94,21 @@ export function Sales() {
     return Math.round(bal * 100) / 100;
   }, [customers, selectedCustomer, editingInvoiceId, salesInvoices]);
 
+  const isFractionalItem = (item: Item) =>
+    Boolean(state.data.sectorProfile?.showWeightScaleBarcode) ||
+    ['kg', 'g', 'gram', 'kilogram', 'l', 'liter', 'ml', 'm', 'meter', 'كيلو', 'جرام', 'لتر', 'متر'].includes(
+      (item.unit || '').trim().toLowerCase(),
+    );
+
   // إجمالي المطلوب = الحساب السابق + إجمالي الفاتورة الحالية
   const grandTotalDue = Math.round((previousBalance + cartTotal) * 100) / 100;
 
   const paidAmount = Number(amountPaid) || 0;
-  const checkoutPayment = paymentMethod === 'card' || paymentMethod === 'wallet' ? cartTotal : paidAmount;
-  const change = paidAmount - grandTotalDue;
+  const checkoutPayment = paidAmount;
+  const currentSplitSummary = validateSplitTender(splitTenders, grandTotalDue);
+  const change = currentSplitSummary.change > 0
+    ? currentSplitSummary.change
+    : Math.max(0, round2(paidAmount - grandTotalDue));
 
   const addToCart = (item: Item) => {
     const existing = cart.find(ci => ci.item.id === item.id);
@@ -104,7 +124,8 @@ export function Sales() {
   const updateQuantity = (itemId: string, delta: number) => {
     setCart(cart.map(ci => {
       if (ci.item.id === itemId) {
-        const newQty = Math.max(1, ci.quantity + delta);
+        const minQty = isFractionalItem(ci.item) ? 0.01 : 1;
+        const newQty = Math.max(minQty, round2(ci.quantity + delta));
         return { ...ci, quantity: newQty };
       }
       return ci;
@@ -112,8 +133,13 @@ export function Sales() {
   };
 
   const setQuantity = (itemId: string, value: number) => {
-    const qty = Math.max(1, Math.floor(value) || 1);
-    setCart(cart.map(ci => (ci.item.id === itemId ? { ...ci, quantity: qty } : ci)));
+    setCart(cart.map(ci => {
+      if (ci.item.id !== itemId) return ci;
+      const qty = isFractionalItem(ci.item)
+        ? Math.max(0.01, round2(Number(value) || 0.01))
+        : Math.max(1, Math.floor(value) || 1);
+      return { ...ci, quantity: qty };
+    }));
   };
 
   // تعديل سعر البيع داخل الفاتورة فقط (لا يؤثر على سعر المنتج بالمخزون)
@@ -124,7 +150,9 @@ export function Sales() {
 
   const setDiscount = (itemId: string, value: number) => {
     const discount = Math.max(0, value || 0);
-    setCart(cart.map(ci => (ci.item.id === itemId ? { ...ci, discount: Math.min(discount, ci.unitPrice) } : ci)));
+    // The stored discount is for the complete line, not for one unit.
+    // Capping it at unitPrice made legitimate discounts impossible whenever qty > 1.
+    setCart(cart.map(ci => (ci.item.id === itemId ? { ...ci, discount: Math.min(discount, ci.unitPrice * ci.quantity) } : ci)));
   };
 
   const removeFromCart = (itemId: string) => {
@@ -132,8 +160,13 @@ export function Sales() {
   };
 
   const clearCart = () => {
+    // Clearing/suspending is an operation too. Keep the previous cart from
+    // being posted by a rapid F9/click before React commits this reset.
+    beginCheckout(checkoutGuard.current);
     setCart([]);
     setAmountPaid('');
+    setExtraCharges([]);
+    setSplitTenders([{ method: 'cash', amount: 0 }, { method: 'card', amount: 0 }, { method: 'wallet', amount: 0 }, { method: 'credit', amount: 0 }]);
   };
 
   const cancelEdit = () => {
@@ -146,50 +179,102 @@ export function Sales() {
 
   const handleCheckout = () => {
     if (cart.length === 0) return;
+    if (!beginCheckout(checkoutGuard.current)) return;
+
+    const splitValidation = validateSplitTender(splitTenders, grandTotalDue);
+    if (splitValidation.error === 'over-total') {
+      toast.error(isRTL ? 'إجمالي الدفعات غير النقدية لا يجوز أن يتجاوز المستحق.' : 'Non-cash tenders cannot exceed the amount due.');
+      endCheckout(checkoutGuard.current);
+      return;
+    }
 
     const cust = customers.find(c => c.id === selectedCustomer);
     const customerName = cust?.name || t('sales.walkInCustomer');
     const oldInv = editingInvoiceId ? salesInvoices.find(s => s.id === editingInvoiceId) : undefined;
     const previousInvoice = selectedCustomer
       ? [...salesInvoices]
-        .filter(invoice => invoice.customerId === selectedCustomer && invoice.id !== editingInvoiceId && invoice.remaining > 0)
+        .filter(invoice => invoice.customerId === selectedCustomer && invoice.id !== editingInvoiceId && ((invoice.lifecycleStatus || 'posted') === 'posted') && getInvoiceEffectiveRemaining(state.data, invoice) > 0)
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]
       : undefined;
 
-    // المدفوع يُطبَّق على إجمالي المطلوب (الحساب السابق + الفاتورة الحالية)
-    // البطاقة/المحفظة = سداد الفاتورة الحالية فقط، وتبقى المديونية السابقة كما هي
-    let paid: number;
-    if (paymentMethod === 'card' || paymentMethod === 'wallet') {
-      paid = cartTotal;
-    } else {
-      paid = Math.max(0, Math.min(paidAmount, grandTotalDue));
+    if (state.data.sectorProfile?.allowNegativeStock !== true) {
+      const stockNeeded = new Map<string, number>();
+      cart.forEach(ci => stockNeeded.set(ci.item.id, round2((stockNeeded.get(ci.item.id) || 0) + ci.quantity)));
+      const releasedQty = new Map<string, number>();
+      if (oldInv && (oldInv.lifecycleStatus || 'posted') === 'posted') {
+        oldInv.items.forEach(line => releasedQty.set(line.itemId, round2((releasedQty.get(line.itemId) || 0) + line.quantity)));
+      }
+      for (const [itemId, needed] of stockNeeded) {
+        const dbItem = items.find(candidate => candidate.id === itemId);
+        const available = round2((dbItem?.stockQuantity || 0) + (releasedQty.get(itemId) || 0));
+        if (!dbItem || needed > available) {
+          toast.error(isRTL ? `الكمية المتوفرة من ${dbItem?.nameAr || dbItem?.name || itemId} غير كافية.` : `Insufficient stock for ${dbItem?.name || itemId}.`);
+          endCheckout(checkoutGuard.current);
+          return;
+        }
+      }
     }
-    // المتبقي الجديد = إجمالي المطلوب − المدفوع (يُحفظ كمديونية العميل)
+
+    // المدفوع يُطبَّق على إجمالي المطلوب (الحساب السابق + الفاتورة الحالية)
+    const fallbackPaid = round2(Math.max(0, Math.min(paidAmount, grandTotalDue)));
+    const paid = splitValidation.tendered > 0 ? splitValidation.paid : fallbackPaid;
     const remaining = Math.round((grandTotalDue - paid) * 100) / 100;
     const paymentStatus: 'paid' | 'partial' | 'unpaid' | 'credit' =
       remaining <= 0 ? 'paid' : paid > 0 ? 'partial' : 'credit';
 
     if (remaining > 0 && cust && cust.creditLimit > 0 && remaining > cust.creditLimit) {
       toast.error(t('sales.creditLimitExceeded') || 'الرصيد المتبقي يتجاوز الحد الائتماني للعميل!');
+      endCheckout(checkoutGuard.current);
       return;
     }
 
-
-    const items = cart.map(ci => ({
+    const lineItems = cart.map(ci => ({
       itemId: ci.item.id,
       itemName: isRTL ? ci.item.nameAr : ci.item.name,
       quantity: ci.quantity,
       unitPrice: ci.unitPrice,
       discount: ci.discount,
-      total: (ci.unitPrice * ci.quantity) - ci.discount,
+      total: round2((ci.unitPrice * ci.quantity) - ci.discount),
     }));
+    const now = new Date().toISOString();
+    let cashChangeToTrim = splitValidation.change;
+    const tenders: TenderAllocation[] = [];
+    for (const tender of splitTenders) {
+      if (tender.method === 'credit' || tender.amount <= 0) continue;
+      let netAmount = round2(tender.amount);
+      if (tender.method === 'cash' && cashChangeToTrim > 0) {
+        const trimmed = round2(Math.min(netAmount, cashChangeToTrim));
+        netAmount = round2(netAmount - trimmed);
+        cashChangeToTrim = round2(cashChangeToTrim - trimmed);
+      }
+      if (netAmount <= 0) continue;
+      const accountType = tender.method === 'cash' ? 'safe' : tender.method === 'card' ? 'bank' : 'wallet';
+      const account = treasuryAccounts.find(candidate => candidate.type === accountType && candidate.isActive && (!activeBranchId || !candidate.branchId || candidate.branchId === activeBranchId));
+      if (!account || isTreasuryAccountLocked(state.data, account.id)) {
+        toast.error(isRTL ? 'حساب الخزينة أو الوردية لهذا الدفع مغلق أو غير متاح.' : 'Treasury account or shift for this tender is locked or unavailable.');
+        endCheckout(checkoutGuard.current);
+        return;
+      }
+      tenders.push({ id: generateId('tnd'), accountId: account.id, accountName: account.name, method: tender.method, amount: netAmount, createdAt: now, createdBy: user?.name || 'System', createdById: user?.id });
+    }
+    if (paid > 0 && tenders.length === 0) {
+      const accountType = paymentMethod === 'card' ? 'bank' : paymentMethod === 'wallet' ? 'wallet' : 'safe';
+      const account = treasuryAccounts.find(candidate => candidate.type === accountType && candidate.isActive && (!activeBranchId || !candidate.branchId || candidate.branchId === activeBranchId));
+      if (!account || isTreasuryAccountLocked(state.data, account.id)) {
+        toast.error(isRTL ? 'لا يوجد حساب خزينة نشط ومفتوح لطريقة الدفع المختارة.' : 'No active unlocked treasury account exists for this payment method.');
+        endCheckout(checkoutGuard.current);
+        return;
+      }
+      const fallbackMethod = paymentMethod === 'credit' ? 'cash' : paymentMethod;
+      tenders.push({ id: generateId('tnd'), accountId: account.id, accountName: account.name, method: fallbackMethod, amount: paid, createdAt: now, createdBy: user?.name || 'System', createdById: user?.id });
+    }
 
     if (editingInvoiceId && oldInv) {
       const updated: SaleInvoice = {
         ...oldInv,
         customerId: selectedCustomer || null,
         customerName,
-        items,
+        items: lineItems,
         subtotal: cartSubtotal,
         discount: cartDiscount,
         total: cartTotal,
@@ -201,6 +286,9 @@ export function Sales() {
         downPayment: paid,
         netAmount: remaining,
         paymentMethod,
+        tenders,
+        branchId: oldInv.branchId || activeBranchId,
+        createdById: oldInv.createdById || user?.id,
         paymentStatus,
         updatedAt: new Date().toISOString(),
       };
@@ -227,7 +315,7 @@ export function Sales() {
       invoiceNumber: generateInvoiceNumber('INV', salesInvoices.map(i => i.invoiceNumber)),
       customerId: selectedCustomer || null,
       customerName,
-      items,
+      items: lineItems,
       subtotal: cartSubtotal,
       discount: cartDiscount,
       total: cartTotal,
@@ -239,17 +327,86 @@ export function Sales() {
       downPayment: paid,
       netAmount: remaining,
       paymentMethod,
+      tenders,
+      branchId: activeBranchId,
       paymentStatus,
+      lifecycleStatus: 'draft',
       notes: '',
       createdAt: new Date().toISOString(),
       createdBy: user?.name || 'System',
+      createdById: user?.id,
     };
 
     dispatch({ type: 'ADD_SALE', payload: newInvoice });
+    toast.info(isRTL ? 'حُفظت الفاتورة كمسودة. اعتمدها ثم رحّلها من قائمة الفواتير لتحديث الأرصدة والمخزون.' : 'Invoice saved as a draft. Approve and post it from the invoice list to update balances and stock.');
     setLastInvoice(newInvoice);
     setShowReceipt(true);
     clearCart();
   };
+
+  const setSplitTenderAmounts = (next: PosSplitTender[]) => {
+    setSplitTenders(next);
+    const collected = next.filter(tender => tender.method !== 'credit' && tender.amount > 0);
+    const firstMethod = collected[0]?.method;
+    if (firstMethod) setPaymentMethod(firstMethod);
+    const paid = collected.reduce((sum, tender) => sum + tender.amount, 0);
+    setAmountPaid(paid ? String(paid) : '');
+  };
+
+  const suspendCurrentSale = () => {
+    if (cart.length === 0) return;
+    if (!beginCheckout(checkoutGuard.current)) return;
+    const suspended: SuspendedSale = {
+      id: generateId('suspended-sale'), savedAt: new Date().toISOString(), customerId: selectedCustomer,
+      lines: cart.map(line => ({ itemId: line.item.id, quantity: line.quantity, unitPrice: line.unitPrice, discount: line.discount })),
+      extraCharges, paymentMethod, amountPaid, splitTenders,
+    };
+    const next = [...suspendedSales, suspended];
+    writeSuspendedSales(typeof window === 'undefined' ? undefined : window.localStorage, next);
+    setSuspendedSales(next);
+    clearCart();
+    setSelectedCustomer('');
+    toast.success(isRTL ? 'تم تعليق الفاتورة محليًا.' : 'Sale suspended locally.');
+  };
+
+  const resumeSuspendedSale = (suspended: SuspendedSale) => {
+    if (cart.length > 0) {
+      toast.error(isRTL ? 'علّق أو أفرغ الفاتورة الحالية أولًا.' : 'Suspend or clear the current sale before resuming another one.');
+      return;
+    }
+    const restored = suspended.lines.flatMap(line => {
+      const item = items.find(candidate => candidate.id === line.itemId);
+      return item ? [{ item, quantity: line.quantity, unitPrice: line.unitPrice, discount: line.discount }] : [];
+    });
+    if (restored.length !== suspended.lines.length) {
+      toast.error(isRTL ? 'تعذر استئناف الفاتورة لأن صنفًا لم يعد موجودًا.' : 'Cannot resume: one or more products are no longer available.');
+      return;
+    }
+    setCart(restored);
+    setSelectedCustomer(suspended.customerId);
+    setExtraCharges(suspended.extraCharges);
+    setPaymentMethod(suspended.paymentMethod);
+    setAmountPaid(suspended.amountPaid);
+    setSplitTenders(
+      suspended.splitTenders?.length
+        ? suspended.splitTenders
+        : [
+            { method: 'cash', amount: suspended.paymentMethod === 'cash' ? Number(suspended.amountPaid) || 0 : 0 },
+            { method: 'card', amount: suspended.paymentMethod === 'card' ? Number(suspended.amountPaid) || 0 : 0 },
+            { method: 'wallet', amount: suspended.paymentMethod === 'wallet' ? Number(suspended.amountPaid) || 0 : 0 },
+            { method: 'credit', amount: 0 },
+          ],
+    );
+    setSuspendedSales(removeSuspendedSale(typeof window === 'undefined' ? undefined : window.localStorage, suspended.id));
+    toast.success(isRTL ? 'تم استئناف الفاتورة.' : 'Sale resumed.');
+  };
+
+  useEffect(() => {
+    // Keep the checkout lock through React's next render. Releasing it in the
+    // click handler left a small window where a second F9/click still saw the
+    // previous cart and could submit it a second time.
+    if (cart.length === 0) endCheckout(checkoutGuard.current);
+  }, [cart.length]);
 
   useEffect(() => {
     if (view !== 'terminal') return;
@@ -263,12 +420,15 @@ export function Sales() {
       } else if (e.key === 'F9') {
         e.preventDefault();
         handleCheckout();
+      } else if (e.key === 'F8') {
+        e.preventDefault();
+        suspendCurrentSale();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view, cart, selectedCustomer, amountPaid, paymentMethod, extraCharges, editingInvoiceId]);
+  }, [view, cart, selectedCustomer, amountPaid, paymentMethod, extraCharges, editingInvoiceId, splitTenders]);
 
   const startEditInvoice = (inv: SaleInvoice) => {
     const cartItems: CartItem[] = inv.items.map(li => {
@@ -288,6 +448,16 @@ export function Sales() {
       ? (inv.paymentMethod as PaymentMethod) : 'credit';
     setPaymentMethod(pm);
     setAmountPaid(String(inv.paid || ''));
+    const restoredSplit: PosSplitTender[] = ['cash', 'card', 'wallet', 'credit'].map(method => {
+      const tenderSum = (inv.tenders || [])
+        .filter(t => t.method === method)
+        .reduce((sum, t) => sum + t.amount, 0);
+      return {
+        method: method as PosSplitTender['method'],
+        amount: inv.tenders?.length ? round2(tenderSum) : (pm === method && method !== 'credit' ? round2(inv.paid || 0) : 0),
+      };
+    });
+    setSplitTenders(restoredSplit);
     setEditingInvoiceId(inv.id);
     setView('terminal');
   };
@@ -296,13 +466,26 @@ export function Sales() {
 
   const handleCollectPayment = () => {
     if (!collectTargetInvoice || !collectAmount) return;
-    const collectValue = Number(collectAmount);
+    const collectValue = round2(Number(collectAmount));
     if (collectValue <= 0) return;
 
+    const effectiveRemaining = getInvoiceEffectiveRemaining(state.data, collectTargetInvoice);
+    if (effectiveRemaining <= 0) {
+      toast.info(isRTL ? 'تم سداد هذه الفاتورة بالكامل عبر الفاتورة أو سندات القبض.' : 'This invoice is already fully settled across invoices and vouchers.');
+      return;
+    }
+    const cappedCollect = round2(Math.min(collectValue, effectiveRemaining));
     const dueTotal = (collectTargetInvoice.previousBalance || 0) + collectTargetInvoice.total;
-    const newPaid = Math.min(collectTargetInvoice.paid + collectValue, dueTotal);
-    const newRemaining = Math.round((dueTotal - newPaid) * 100) / 100;
+    const newPaid = round2(Math.min(collectTargetInvoice.paid + cappedCollect, dueTotal));
+    const newRemaining = round2(Math.max(0, dueTotal - newPaid));
     const newPaymentStatus = newRemaining <= 0 ? 'paid' : 'partial';
+    const method = collectTargetInvoice.paymentMethod === 'credit' ? 'cash' : collectTargetInvoice.paymentMethod;
+    const accountType = method === 'cash' ? 'safe' : method === 'card' ? 'bank' : 'wallet';
+    const account = treasuryAccounts.find(candidate => candidate.type === accountType && candidate.isActive && (!collectTargetInvoice.branchId || !candidate.branchId || candidate.branchId === collectTargetInvoice.branchId));
+    if (!account || isTreasuryAccountLocked(state.data, account.id)) {
+      toast.error(isRTL ? 'لا يوجد حساب خزينة نشط ومفتوح للتحصيل.' : 'No active unlocked treasury account exists for this collection.');
+      return;
+    }
 
     dispatch({
       type: 'UPDATE_SALE',
@@ -311,31 +494,27 @@ export function Sales() {
         paid: newPaid,
         remaining: newRemaining,
         paymentStatus: newPaymentStatus as 'paid' | 'partial' | 'unpaid' | 'credit',
+        createdById: collectTargetInvoice.createdById || user?.id,
+        tenders: [...(collectTargetInvoice.tenders || []), { id: generateId('tnd'), accountId: account.id, accountName: account.name, method, amount: round2(newPaid - collectTargetInvoice.paid), createdAt: new Date().toISOString(), createdBy: user?.name || 'System', createdById: user?.id }],
       },
     });
 
-    const safe = state.data.treasuryAccounts.find(a => a.type === 'safe');
-    if (safe) {
-      dispatch({
-        type: 'ADD_TRANSACTION',
-        payload: {
-          id: generateId('tr'),
-          accountId: safe.id,
-          accountName: safe.name,
-          type: 'income',
-          amount: collectValue,
-          category: 'Sales',
-          description: `Payment Collection — Invoice ${collectTargetInvoice.invoiceNumber}`,
-          referenceNumber: collectTargetInvoice.invoiceNumber,
-          date: new Date().toISOString().split('T')[0],
-          createdAt: new Date().toISOString(),
-          createdBy: user?.name || 'System',
-        },
-      });
-    }
-
     setCollectTargetInvoice(null);
     setCollectAmount('');
+  };
+
+  const advanceLifecycle = (invoice: SaleInvoice) => {
+    const next = invoice.lifecycleStatus === 'draft' ? 'approved' : invoice.lifecycleStatus === 'approved' ? 'posted' : null;
+    if (!next) return;
+    dispatch({
+      type: 'UPDATE_SALE',
+      payload: {
+        ...invoice,
+        createdById: invoice.createdById || user?.id,
+        lifecycleStatus: next,
+        ...(next === 'approved' ? { approvedAt: new Date().toISOString(), approvedBy: user?.name || 'System' } : { postedAt: new Date().toISOString(), postedBy: user?.name || 'System' }),
+      },
+    });
   };
 
   const openAddCustomer = () => {
@@ -363,13 +542,13 @@ export function Sales() {
 
   const invoicesPerPage = 10;
   const filteredInvoices = useMemo(() => {
-    if (!searchQuery) return salesInvoices;
+    if (!searchQuery) return branchSalesInvoices;
     const q = searchQuery.toLowerCase();
-    return salesInvoices.filter(i =>
+    return branchSalesInvoices.filter(i =>
       i.invoiceNumber.toLowerCase().includes(q) ||
       i.customerName?.toLowerCase().includes(q)
     );
-  }, [salesInvoices, searchQuery]);
+  }, [branchSalesInvoices, searchQuery]);
 
   const totalPages = Math.ceil(filteredInvoices.length / invoicesPerPage);
   const paginatedInvoices = filteredInvoices.slice().reverse().slice((currentPage - 1) * invoicesPerPage, currentPage * invoicesPerPage);
@@ -377,11 +556,11 @@ export function Sales() {
   // ─── آخر فاتورة بيع في النظام (لزر طباعة آخر فاتورة) ───
   const lastSaleInvoice = useMemo(() => {
     const scoped = lastInvoiceScope === 'customer' && selectedCustomer
-      ? salesInvoices.filter(invoice => invoice.customerId === selectedCustomer)
-      : salesInvoices;
+      ? branchSalesInvoices.filter(invoice => invoice.customerId === selectedCustomer)
+      : branchSalesInvoices;
     if (scoped.length === 0) return null;
     return [...scoped].sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
-  }, [salesInvoices, lastInvoiceScope, selectedCustomer]);
+  }, [branchSalesInvoices, lastInvoiceScope, selectedCustomer]);
 
   const printLastInvoice = () => {
     if (!lastSaleInvoice) return;
@@ -393,12 +572,7 @@ export function Sales() {
       { ownerName1: state.data.company.ownerName1, ownerName2: state.data.company.ownerName2 },
     );
     const html = buildInvoicePrintHtml(norm, state.data.company, state.data.invoiceDesign, 'sale', isRTL);
-    const w = window.open('', '_blank', 'width=800,height=700');
-    if (!w) return;
-    w.document.write(html);
-    w.document.close();
-    w.focus();
-    setTimeout(() => { w.print(); }, 300);
+    printDocument(html);
   };
 
   const formatCurrency = (val: number) => `${val.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
@@ -442,6 +616,7 @@ export function Sales() {
       {view === 'terminal' && (
         <div className="grid grid-cols-1 lg:grid-cols-5 gap-4">
           <div className="lg:col-span-3 space-y-4">
+            <POSShortcutGuide isRTL={isRTL} />
             <div className="bg-card rounded-xl border border-border p-4">
               <div className="relative">
                 <Search className={`absolute top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground/60 ${isRTL ? 'right-3' : 'left-3'}`} />
@@ -556,7 +731,8 @@ export function Sales() {
                       </button>
                       <input
                         type="number"
-                        min={1}
+                        min={isFractionalItem(ci.item) ? 0.01 : 1}
+                        step={isFractionalItem(ci.item) ? '0.01' : '1'}
                         value={ci.quantity}
                         onChange={e => setQuantity(ci.item.id, Number(e.target.value))}
                         onFocus={e => e.target.select()}
@@ -670,7 +846,11 @@ export function Sales() {
                 {(['cash', 'card', 'wallet', 'credit'] as PaymentMethod[]).map(pm => (
                   <button
                     key={pm}
-                    onClick={() => { setPaymentMethod(pm); setAmountPaid(''); }}
+                    onClick={() => {
+                      setPaymentMethod(pm);
+                      const next = splitTenders.map(tender => ({ ...tender, amount: tender.method === pm && pm !== 'credit' ? cartTotal : 0 }));
+                      setSplitTenderAmounts(next);
+                    }}
                     className={`flex flex-col items-center gap-1 p-2 rounded-lg border text-xs font-medium transition-colors ${paymentMethod === pm
                         ? 'border-primary bg-primary/10 text-primary'
                         : 'border-border text-muted-foreground hover:bg-muted/50'
@@ -686,28 +866,32 @@ export function Sales() {
               </div>
             </div>
 
-            {(paymentMethod === 'cash' || paymentMethod === 'credit') && (
-              <div className="px-4 py-2 border-t border-border">
+            <div className="px-4 py-2 border-t border-border">
                 <div className={`flex justify-between text-sm mb-1 ${isRTL ? 'flex-row-reverse' : ''}`}>
                   <span className="text-muted-foreground">{paymentMethod === 'credit' ? t('sales.creditAmount', 'Credit Amount') : t('sales.amountPaid')}</span>
                   {paymentMethod === 'cash' && (
                     <span className="font-mono text-emerald-600 dark:text-emerald-400">{change >= 0 ? `${t('sales.change')}: ${formatCurrency(change)}` : ''}</span>
                   )}
                 </div>
-                <input
+                {paymentMethod !== 'credit' && <input
                   id="pos-amount-paid-input"
                   type="number"
                   value={amountPaid}
-                  onChange={e => setAmountPaid(e.target.value)}
-                  placeholder={paymentMethod === 'credit' ? '0' : formatCurrency(grandTotalDue)}
+                  onChange={e => {
+                    const nextValue = e.target.value;
+                    setSplitTenderAmounts(splitTenders.map(tender => ({ ...tender, amount: tender.method === paymentMethod ? Math.max(0, Number(nextValue) || 0) : 0 })));
+                  }}
+                  placeholder={formatCurrency(grandTotalDue)}
                   className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary bg-card text-foreground"
-                />
+                />}
                 <div className={`mt-2 space-y-1 text-xs ${isRTL ? 'text-right' : 'text-left'}`}>
                   <div className="flex justify-between"><span className="text-muted-foreground">{isRTL ? 'تحت الحساب' : 'Under account'}</span><span className="font-mono text-emerald-600">{formatCurrency(Math.min(checkoutPayment, grandTotalDue))}</span></div>
                   <div className="flex justify-between font-semibold"><span>{isRTL ? 'الصافي المستحق' : 'Net due'}</span><span className="font-mono text-primary">{formatCurrency(Math.max(0, grandTotalDue - checkoutPayment))}</span></div>
                 </div>
+                <div className="mt-3 border-t border-border pt-3">
+                  <SplitTenderPanel isRTL={isRTL} totalDue={grandTotalDue} tenders={splitTenders} onChange={setSplitTenderAmounts} formatCurrency={formatCurrency} />
+                </div>
               </div>
-            )}
 
             <div className="p-4 border-t border-border">
               {editingInvoiceId && (
@@ -725,9 +909,26 @@ export function Sales() {
                   {t('sales.cancelEdit')}
                 </button>
               ) : cart.length > 0 && (
-                <button onClick={clearCart} className="w-full mt-2 py-2 text-sm text-destructive hover:bg-destructive/10 rounded-lg transition-colors">
-                  {t('sales.clearCart')}
-                </button>
+                <div className="mt-2 grid grid-cols-2 gap-2">
+                  <button onClick={suspendCurrentSale} className="py-2 text-sm text-primary hover:bg-primary/10 rounded-lg transition-colors">
+                    {isRTL ? 'تعليق (F8)' : 'Suspend (F8)'}
+                  </button>
+                  <button onClick={clearCart} className="py-2 text-sm text-destructive hover:bg-destructive/10 rounded-lg transition-colors">
+                    {t('sales.clearCart')}
+                  </button>
+                </div>
+              )}
+              {suspendedSales.length > 0 && (
+                <div className="mt-3 border-t border-border pt-3">
+                  <p className="mb-2 text-xs font-medium text-muted-foreground">{isRTL ? 'فواتير معلقة محليًا' : 'Locally suspended sales'}</p>
+                  <div className="space-y-1">
+                    {suspendedSales.map(suspended => (
+                      <button key={suspended.id} onClick={() => resumeSuspendedSale(suspended)} className="flex w-full items-center justify-between rounded border border-border px-2 py-1.5 text-xs hover:bg-accent">
+                        <span>{new Date(suspended.savedAt).toLocaleTimeString()}</span><span>{suspended.lines.length} {isRTL ? 'أصناف — استئناف' : 'items — Resume'}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
               )}
             </div>
           </div>
@@ -767,16 +968,17 @@ export function Sales() {
                           }`}>
                           {t(`common.${inv.paymentStatus}`)}
                         </span>
-                        {inv.remaining > 0 && (
+                        <span className="text-[11px] text-muted-foreground">{inv.lifecycleStatus || 'posted'}</span>
+                        {getInvoiceEffectiveRemaining(state.data, inv) > 0 && (
                           <span className="text-xs font-mono text-destructive">
-                            {t('common.remaining', 'Remaining')}: {formatCurrency(inv.remaining)}
+                            {t('common.remaining', 'Remaining')}: {formatCurrency(getInvoiceEffectiveRemaining(state.data, inv))}
                           </span>
                         )}
                       </div>
                     </td>
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-2">
-                        {inv.remaining > 0 && can('sales', 'edit') && (
+                        {(inv.lifecycleStatus || 'posted') === 'posted' && getInvoiceEffectiveRemaining(state.data, inv) > 0 && can('sales', 'edit') && (
                           <button
                             onClick={() => { setCollectTargetInvoice(inv); setCollectAmount(''); }}
                             title={t('sales.collectPayment')}
@@ -785,9 +987,14 @@ export function Sales() {
                             <DollarSign size={14} />
                           </button>
                         )}
-                        {can('sales', 'edit') && (
+                        {(inv.lifecycleStatus || 'posted') === 'draft' && can('sales', 'edit') && (
                           <button onClick={() => startEditInvoice(inv)} title={t('sales.editInvoice')} className="p-1.5 rounded hover:bg-primary/10 text-primary">
                             <Pencil size={14} />
+                          </button>
+                        )}
+                        {((inv.lifecycleStatus === 'draft') || (inv.lifecycleStatus === 'approved')) && can('sales', 'edit') && (
+                          <button onClick={() => advanceLifecycle(inv)} className="px-2 py-1 text-xs font-medium text-primary hover:bg-primary/10 rounded">
+                            {inv.lifecycleStatus === 'draft' ? (isRTL ? 'اعتماد' : 'Approve') : (isRTL ? 'ترحيل' : 'Post')}
                           </button>
                         )}
                         <button onClick={() => setViewInvoice(inv)} title={t('invoice.view')} className="p-1.5 rounded hover:bg-primary/10 text-primary">
@@ -960,13 +1167,13 @@ export function Sales() {
             </div>
             <div className="flex justify-between text-sm mb-4">
               <span className="text-muted-foreground">{t('common.remaining', 'Remaining')}</span>
-              <span className="font-mono font-medium text-destructive">{formatCurrency(collectTargetInvoice.remaining)}</span>
+              <span className="font-mono font-medium text-destructive">{formatCurrency(getInvoiceEffectiveRemaining(state.data, collectTargetInvoice))}</span>
             </div>
             <input
               type="number"
               value={collectAmount}
               onChange={e => setCollectAmount(e.target.value)}
-              placeholder={formatCurrency(collectTargetInvoice.remaining)}
+              placeholder={formatCurrency(getInvoiceEffectiveRemaining(state.data, collectTargetInvoice))}
               className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary bg-card text-foreground mb-4"
             />
             <div className="flex gap-2">

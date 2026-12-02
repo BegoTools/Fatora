@@ -1,5 +1,21 @@
 import type { AIAction, AIActionType } from '@/types/ai';
+import type { PermissionAction, PermissionModule } from '@/types/permissions';
 import type { Item, Supplier, Customer, Transaction, Employee, PurchaseInvoice, PurchaseItem, SaleInvoice, SaleItem, PaymentMethod } from '@/types';
+
+const AI_ACTION_PERMISSION_MAP: Record<AIActionType, { module: PermissionModule; action: PermissionAction } | null> = {
+  ADD_ITEM: { module: 'inventory', action: 'create' },
+  UPDATE_ITEM: { module: 'inventory', action: 'edit' },
+  ADD_SUPPLIER: { module: 'purchases', action: 'create' },
+  ADD_CUSTOMER: { module: 'customers', action: 'create' },
+  CREATE_SALE: { module: 'sales', action: 'create' },
+  CREATE_PURCHASE: { module: 'purchases', action: 'create' },
+  ADD_TRANSACTION: { module: 'treasury', action: 'create' },
+  ADD_EMPLOYEE: { module: 'hr', action: 'create' },
+  GENERATE_REPORT: { module: 'reports', action: 'view' },
+  NAVIGATE: null,
+};
+
+export type PermissionCheck = (module: PermissionModule, action?: PermissionAction) => boolean;
 
 export interface ActionExecutionResult {
   success: boolean;
@@ -296,8 +312,13 @@ const actionHandlers: Record<
 export function executeAction(
   action: AIAction,
   dispatch: ActionDispatcher,
-  context: unknown
+  context: unknown,
+  can?: PermissionCheck,
 ): ActionExecutionResult {
+  const required = AI_ACTION_PERMISSION_MAP[action.type];
+  if (required && can && !can(required.module, required.action)) {
+    return { success: false, message: `Forbidden: missing ${required.module}.${required.action} permission` };
+  }
   const handler = actionHandlers[action.type];
   if (!handler) {
     return { success: false, message: `Unknown action type: ${action.type}` };
@@ -322,7 +343,8 @@ export interface PlanStepResult extends ActionExecutionResult {
 export function executeActionPlan(
   actions: AIAction[],
   dispatch: ActionDispatcher,
-  context: unknown
+  context: unknown,
+  can?: PermissionCheck,
 ): { results: PlanStepResult[]; navigate?: string } {
   const ctx = context as PlanWorkingContext;
   const working: PlanWorkingContext = {
@@ -338,7 +360,7 @@ export function executeActionPlan(
   let navigate: string | undefined;
 
   for (const action of actions) {
-    const result = executeAction(action, dispatch, working);
+    const result = executeAction(action, dispatch, working, can);
     results.push({ ...result, action });
 
     if (result.success && result.payload) {

@@ -17,7 +17,7 @@ export function PageAIInput({ contextType }: PageAIInputProps) {
   const { i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
   const { state, dispatch } = useApp();
-  const { user } = useAuth();
+  const { user, can } = useAuth();
 
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
@@ -37,7 +37,7 @@ export function PageAIInput({ contextType }: PageAIInputProps) {
     setPendingPlan(null);
 
     try {
-      const context = buildAIContext(state.data);
+      const context = buildAIContext(state.data, { can, branchId: state.data.activeBranchId });
       const aiResponse = await aiManager.sendMessage(msg, context, state.data);
 
       if (aiResponse.type === 'plan' && aiResponse.plan) {
@@ -81,7 +81,8 @@ export function PageAIInput({ contextType }: PageAIInputProps) {
     const { results, navigate } = executeActionPlan(
       pendingPlan.actions,
       (action) => dispatch(action as never),
-      state.data
+      state.data,
+      can,
     );
     if (navigate) {
       dispatch({ type: 'SET_MODULE', payload: navigate as 'dashboard' | 'inventory' | 'sales' | 'purchases' | 'treasury' | 'reports' | 'hr' | 'settings' });

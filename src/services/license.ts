@@ -242,27 +242,39 @@ export function deactivateLicense(): void {
 export async function getLicenseInfo(): Promise<LicenseInfo> {
   const device = await getDeviceFingerprint();
 
-  // 1. تحقق من الترخيص المفعّل
+  // 1. تحقق من الترخيص المفعّل وإعادة التحقق من التوقيع وبصمة الجهاز
   const stored = safeGetItem(LICENSE_STORAGE_KEY);
   if (stored) {
     try {
       const info = JSON.parse(stored) as LicenseInfo;
-      if (info.status === 'active' && info.expiryAt) {
-        const now = Date.now();
-        const expiry = new Date(info.expiryAt).getTime();
-        if (now > expiry) {
-          // انتهت الصلاحية → قراءة فقط (bypassed for debugging)
+      if (info.status === 'active' && info.licenseKey) {
+        const verified = await validateLicenseKey(info.licenseKey, device);
+        if (verified.ok) {
+          const now = Date.now();
+          const expiry = new Date(verified.payload.expiryAt).getTime();
+          if (now > expiry) {
+            return {
+              ...info,
+              status: 'expired',
+              expiryAt: verified.payload.expiryAt,
+              customerName: verified.payload.customerName,
+              deviceFingerprint: device,
+              isReadOnly: true,
+            };
+          }
           return {
             ...info,
-            status: 'expired',
+            status: 'active',
+            activatedAt: verified.payload.issuedAt,
+            expiryAt: verified.payload.expiryAt,
+            customerName: verified.payload.customerName,
             deviceFingerprint: device,
             isReadOnly: false,
           };
         }
-        return { ...info, deviceFingerprint: device, isReadOnly: false };
       }
     } catch {
-      /* بيانات تالفة — نكمل للتجربة */
+      /* بيانات تالفة أو مزورة — نكمل لفترة التجربة */
     }
   }
 
@@ -276,7 +288,7 @@ export async function getLicenseInfo(): Promise<LicenseInfo> {
       deviceFingerprint: device,
       trialStartedAt: trialStart,
       trialEndsAt: trialEnd,
-      isReadOnly: false, // bypassed
+      isReadOnly: true,
     };
   }
   return {

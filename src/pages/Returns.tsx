@@ -25,15 +25,32 @@ export function Returns() {
   const formatCurrency = (v: number) => `${(v || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
 
   const selectedInvoice = salesInvoices.find(i => i.id === invoiceId);
+  const returnedQuantityByItem = new Map<string, number>();
+  if (selectedInvoice) {
+    // Both a return and an exchange consume the quantity available on the original sale.
+    [...returns, ...state.data.exchanges]
+      .filter(document => document.originalInvoiceId === selectedInvoice.id)
+      .forEach(document => {
+        const rows = 'items' in document ? document.items : document.returnedItems;
+        rows.forEach(item => returnedQuantityByItem.set(item.itemId, (returnedQuantityByItem.get(item.itemId) || 0) + item.quantity));
+      });
+  }
+  const selectedQuantityByItem = new Map<string, number>(returnedQuantityByItem);
   const returnItems: SaleItem[] = selectedInvoice
     ? selectedInvoice.items
-        .map(li => {
-          const q = qtys[li.itemId] || 0;
-          return { ...li, quantity: q, total: q * li.unitPrice - 0 };
+        .map((li, index) => {
+          const lineKey = `${index}:${li.itemId}`;
+          const available = Math.max(0, li.quantity - (selectedQuantityByItem.get(li.itemId) || 0));
+          const q = Math.max(0, Math.min(available, qtys[lineKey] || 0));
+          selectedQuantityByItem.set(li.itemId, (selectedQuantityByItem.get(li.itemId) || 0) + q);
+          // A sale line discount is stored once for the whole line. Return its
+          // proportional net amount so a partial return cannot over-credit it.
+          const total = li.quantity > 0 ? Math.round((li.total / li.quantity) * q * 100) / 100 : 0;
+          return { ...li, quantity: q, total };
         })
         .filter(li => li.quantity > 0)
     : [];
-  const returnTotal = returnItems.reduce((s, li) => s + li.unitPrice * li.quantity, 0);
+  const returnTotal = returnItems.reduce((s, li) => s + li.total, 0);
 
   const openNew = () => {
     setInvoiceId(''); setQtys({}); setRefund(''); setNotes(''); setShowModal(true);
@@ -42,6 +59,7 @@ export function Returns() {
   const save = () => {
     if (returnItems.length === 0) return;
     const cust = selectedInvoice?.customerId ? customers.find(c => c.id === selectedInvoice.customerId) : undefined;
+    const refundAmount = Math.max(0, Math.min(returnTotal, Number(refund) || 0));
     const ret: ReturnInvoice = {
       id: generateId('ret'),
       returnNumber: generateInvoiceNumber('RET', returns.map(i => i.returnNumber)),
@@ -51,7 +69,7 @@ export function Returns() {
       customerName: cust ? cust.name : (selectedInvoice?.customerName || t('sales.walkInCustomer')),
       items: returnItems,
       total: returnTotal,
-      refund: Number(refund) || 0,
+      refund: refundAmount,
       notes: notes.trim(),
       createdAt: new Date().toISOString(),
       createdBy: user?.name || 'System',
@@ -123,7 +141,11 @@ export function Returns() {
                 <label className="block text-xs text-muted-foreground mb-1">{t('returns.originalInvoice')}</label>
                 <select value={invoiceId} onChange={e => { setInvoiceId(e.target.value); setQtys({}); }} className={inp}>
                   <option value="">{t('returns.selectInvoice')}</option>
-                  {salesInvoices.slice().reverse().map(i => (
+                  {salesInvoices
+                    .filter(i => (i.lifecycleStatus || 'posted') === 'posted' && (!state.data.activeBranchId || !i.branchId || i.branchId === state.data.activeBranchId))
+                    .slice()
+                    .reverse()
+                    .map(i => (
                     <option key={i.id} value={i.id}>#{i.invoiceNumber} — {i.customerName} — {formatCurrency(i.total)}</option>
                   ))}
                 </select>
@@ -131,20 +153,27 @@ export function Returns() {
 
               {selectedInvoice && (
                 <div className="border border-border rounded-lg divide-y divide-border">
-                  {selectedInvoice.items.map(li => (
-                    <div key={li.itemId} className={`flex items-center gap-3 p-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                  {selectedInvoice.items.map((li, index) => {
+                    const lineKey = `${index}:${li.itemId}`;
+                    const returnedBeforeThisLine = selectedInvoice.items.slice(0, index)
+                      .reduce((sum, previous, previousIndex) => previous.itemId === li.itemId
+                        ? sum + Math.max(0, qtys[`${previousIndex}:${previous.itemId}`] || 0)
+                        : sum, 0);
+                    const available = Math.max(0, li.quantity - (returnedQuantityByItem.get(li.itemId) || 0) - returnedBeforeThisLine);
+                    return (
+                    <div key={lineKey} className={`flex items-center gap-3 p-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
                       <div className="flex-1 min-w-0">
                         <p className="text-sm text-foreground truncate">{li.itemName}</p>
-                        <p className="text-xs text-muted-foreground font-mono">{formatCurrency(li.unitPrice)} × {li.quantity}</p>
+                        <p className="text-xs text-muted-foreground font-mono">{formatCurrency(li.unitPrice)} × {li.quantity} — المتاح للإرجاع: {available}</p>
                       </div>
                       <input
-                        type="number" min={0} max={li.quantity}
-                        value={qtys[li.itemId] || 0}
-                        onChange={e => setQtys({ ...qtys, [li.itemId]: Math.max(0, Math.min(li.quantity, Number(e.target.value))) })}
+                        type="number" min={0} max={available}
+                        value={qtys[lineKey] || 0}
+                        onChange={e => setQtys({ ...qtys, [lineKey]: Math.max(0, Math.min(available, Number(e.target.value))) })}
                         className="w-16 text-center text-sm font-mono border border-border rounded-md py-1 bg-card focus:ring-2 focus:ring-primary focus:outline-none"
                       />
                     </div>
-                  ))}
+                  );})}
                 </div>
               )}
 
@@ -155,7 +184,7 @@ export function Returns() {
 
               <div>
                 <label className="block text-xs text-muted-foreground mb-1">{t('returns.refund')}</label>
-                <input type="number" value={refund} onChange={e => setRefund(e.target.value)} placeholder={String(returnTotal)} className={`${inp} font-mono`} />
+                <input type="number" min={0} max={returnTotal} value={refund} onChange={e => setRefund(e.target.value)} placeholder={String(returnTotal)} className={`${inp} font-mono`} />
                 <p className="text-[11px] text-muted-foreground mt-1">{t('returns.refundHint')}</p>
               </div>
 

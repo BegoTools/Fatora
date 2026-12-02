@@ -4,6 +4,8 @@ import type { RoleDefinition, PermissionModule, PermissionAction } from '@/types
 import * as authService from '@/services/auth';
 import type { AuthResult } from '@/services/auth';
 import { getRoles } from '@/services/roles';
+import { resetFileStoreSession } from '@/db/fileStore';
+import { aiManager } from '@/services/ai';
 
 interface AuthContextValue {
   user: User | null;
@@ -60,12 +62,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => { mounted = false; };
   }, [refresh, reloadRoles]);
 
+  const teamId = user?.teamId;
+  const teamMemberId = user?.teamMemberId;
+
   // Real-time synchronization for team_members (e.g., role changes)
   useEffect(() => {
-    if (!user || !user.teamId) return;
-    
+    if (!teamId) return;
+
+    let disposed = false;
+    let disposeChannels: (() => void) | null = null;
+
     // Dynamically import supabase to avoid circular dependencies if any
     import('@/services/supabase').then(({ supabase }) => {
+      if (disposed) return;
+
       const memberChannel = supabase
         .channel('team_members_changes')
         .on(
@@ -74,7 +84,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             event: '*',
             schema: 'public',
             table: 'team_members',
-            filter: `team_id=eq.${user.teamId}`
+            filter: `team_id=eq.${teamId}`
           },
           () => {
             // Whenever any team member changes (e.g. role updated by owner), refresh our user state
@@ -84,13 +94,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         .subscribe();
 
       const permissionsChannel = supabase
-        .channel(`team_${user.teamId}`)
+        .channel(`team_${teamId}`)
         .on(
           'broadcast',
           { event: 'permissions_updated' },
           (payload) => {
              // If the broadcast is for this specific user, or a general update (no ID), refresh!
-             if (!payload.payload?.team_member_id || payload.payload.team_member_id === user.teamMemberId) {
+             if (!payload.payload?.team_member_id || payload.payload.team_member_id === teamMemberId) {
                refresh();
              }
           }
@@ -105,7 +115,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             event: 'UPDATE',
             schema: 'public',
             table: 'team_data',
-            filter: `team_id=eq.${user.teamId}`
+            filter: `team_id=eq.${teamId}`
           },
           () => {
             // Reload roles in case customRoles were modified in team_data
@@ -114,13 +124,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         )
         .subscribe();
 
-      return () => {
+      disposeChannels = () => {
         supabase.removeChannel(memberChannel);
         supabase.removeChannel(permissionsChannel);
         supabase.removeChannel(dataChannel);
       };
+
+      // The component may have unmounted while the dynamic module was loading.
+      if (disposed) disposeChannels();
     });
-  }, [user?.teamId, refresh, reloadRoles]);
+
+    return () => {
+      disposed = true;
+      disposeChannels?.();
+    };
+  }, [teamId, teamMemberId, refresh, reloadRoles]);
 
   const login = useCallback(async (email: string, password: string) => {
     const result = await authService.login(email, password);
@@ -144,6 +162,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const logout = useCallback(async () => {
     await authService.logout();
+    resetFileStoreSession();
+    aiManager.clearHistory();
     setUser(null);
   }, []);
 

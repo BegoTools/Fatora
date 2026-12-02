@@ -3,6 +3,9 @@
 // Read-only: لا يعدّل أي بيانات في قاعدة البيانات
 // ============================================================
 import * as XLSX from 'xlsx';
+import { saveFile } from './saveFile';
+import { inDateRange, isPosted } from './reporting';
+import type { PrintableReport } from './reportPrint';
 import type { SaleInvoice, Customer, Item, PurchaseInvoice } from '@/types';
 
 interface DateRange {
@@ -12,7 +15,7 @@ interface DateRange {
 
 function filterByDate<T extends { createdAt: string }>(records: T[], range: DateRange): T[] {
   return records.filter(
-    (r) => r.createdAt >= range.from && r.createdAt <= range.to + 'T23:59:59',
+    (r) => inDateRange(r.createdAt, range.from, range.to),
   );
 }
 
@@ -25,7 +28,8 @@ function writeExcel(
     const ws = XLSX.utils.json_to_sheet(sheet.rows.length > 0 ? sheet.rows : [{ '': 'لا توجد بيانات' }]);
     XLSX.utils.book_append_sheet(wb, ws, sheet.name);
   }
-  XLSX.writeFile(wb, fileName);
+  const out = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+  return saveFile(new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), fileName);
 }
 
 // ─── تقرير المبيعات ───────────────────────────────────────────
@@ -33,8 +37,8 @@ export function exportSalesReport(
   invoices: SaleInvoice[],
   range: DateRange,
   currencySymbol = '',
-): void {
-  const filtered = filterByDate(invoices, range);
+): Promise<boolean> {
+  const filtered = filterByDate(invoices.filter(isPosted), range);
 
   const rows = filtered.map((inv, i) => ({
     '#': i + 1,
@@ -59,7 +63,7 @@ export function exportSalesReport(
     { 'البيان': `إجمالي المتبقي (${currencySymbol})`, 'القيمة': +totalRemaining.toFixed(2) },
   ];
 
-  writeExcel(
+  return writeExcel(
     [
       { name: 'فواتير المبيعات', rows },
       { name: 'ملخص', rows: summary },
@@ -73,13 +77,13 @@ export function exportCustomerDebtsReport(
   customers: Customer[],
   invoices: SaleInvoice[],
   currencySymbol = '',
-): void {
+): Promise<boolean> {
   const debtors = customers
     .filter((c) => c.balance > 0)
     .sort((a, b) => b.balance - a.balance);
 
   const rows = debtors.map((c, i) => {
-    const custInvoices = invoices.filter((inv) => inv.customerId === c.id);
+    const custInvoices = invoices.filter((inv) => inv.customerId === c.id && isPosted(inv));
     const unpaidInvoices = custInvoices.filter((inv) => inv.remaining > 0);
     return {
       '#': i + 1,
@@ -98,25 +102,25 @@ export function exportCustomerDebtsReport(
     };
   });
 
-  writeExcel(
+  return writeExcel(
     [{ name: 'ديون العملاء', rows }],
     `customer_debts_${new Date().toISOString().slice(0, 10)}.xlsx`,
   );
 }
 
 // ─── تقرير المخزون ───────────────────────────────────────────
-export function exportInventoryReport(items: Item[], currencySymbol = ''): void {
+export function exportInventoryReport(items: Item[], currencySymbol = ''): Promise<boolean> {
   const rows = items.map((it, i) => ({
     '#': i + 1,
     'اسم الصنف': it.nameAr || it.name,
     'الكمية': it.stockQuantity,
     [`سعر الشراء (${currencySymbol})`]: it.purchasePrice,
     [`سعر البيع (${currencySymbol})`]: it.salePrice,
-    [`قيمة المخزون (${currencySymbol})`]: +(it.purchasePrice * it.stockQuantity).toFixed(2),
+    [`قيمة المخزون (${currencySymbol})`]: +((it.averageCost ?? it.purchasePrice) * it.stockQuantity).toFixed(2),
     'الحالة': it.stockQuantity === 0 ? 'نفد' : it.stockQuantity <= it.minStockLevel ? 'منخفض' : 'جيد',
   }));
 
-  writeExcel(
+  return writeExcel(
     [{ name: 'تقرير المخزون', rows }],
     `inventory_report_${new Date().toISOString().slice(0, 10)}.xlsx`,
   );
@@ -127,8 +131,8 @@ export function exportPurchasesReport(
   invoices: PurchaseInvoice[],
   range: DateRange,
   currencySymbol = '',
-): void {
-  const filtered = filterByDate(invoices, range);
+): Promise<boolean> {
+  const filtered = filterByDate(invoices.filter(isPosted), range);
 
   const rows = filtered.map((inv, i) => ({
     '#': i + 1,
@@ -141,7 +145,7 @@ export function exportPurchasesReport(
     'الحالة': inv.paymentStatus,
   }));
 
-  writeExcel(
+  return writeExcel(
     [{ name: 'فواتير المشتريات', rows }],
     `purchases_report_${range.from}_${range.to}.xlsx`,
   );
@@ -161,8 +165,8 @@ export function exportCustomerStatement(
   customerName: string,
   rows: CustomerStatementExportRow[],
   currencySymbol = '',
-): void {
-  writeExcel([{
+): Promise<boolean> {
+  return writeExcel([{
     name: 'كشف الحساب',
     rows: rows.map((row, index) => ({
       '#': index + 1,
@@ -175,4 +179,13 @@ export function exportCustomerStatement(
       'السبب / الملاحظة': row.reason || '',
     })),
   }], `customer_statement_${customerName.replace(/[^\w-]+/g, '_')}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+}
+
+/** Export precisely the selected on-screen report, preserving numeric cells. */
+export function exportTableReport(report: PrintableReport, fileName: string): Promise<boolean> {
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.aoa_to_sheet([[report.title], [report.subtitle || ''], report.columns, ...report.rows]);
+  ws['!cols'] = report.columns.map(() => ({ wch: 24 }));
+  XLSX.utils.book_append_sheet(wb, ws, 'Report');
+  return saveFile(new Blob([XLSX.write(wb, { bookType: 'xlsx', type: 'array' })], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), fileName);
 }
