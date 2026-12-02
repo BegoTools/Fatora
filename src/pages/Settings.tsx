@@ -33,7 +33,11 @@ export function Settings() {
   const canEditSettings = isOwner || can('settings', 'edit');
   const canDesignInvoice = canEditSettings;
 
-  const [tab, setTab] = useState<'company' | 'invoice' | 'users' | 'roles' | 'backup' | 'language' | 'ai' | 'sync'>('company');
+  const [tab, setTab] = useState<'company' | 'invoice' | 'users' | 'roles' | 'backup' | 'language' | 'ai' | 'sync' | 'account'>('company');
+  const [oldPassword, setOldPassword] = useState('');
+  const [newAccountPassword, setNewAccountPassword] = useState('');
+  const [confirmAccountPassword, setConfirmAccountPassword] = useState('');
+  const [changingPassword, setChangingPassword] = useState(false);
   const [companyForm, setCompanyForm] = useState({ ...company });
   const [designForm, setDesignForm] = useState<InvoiceDesign>(invoiceDesign);
   const [draggedSection, setDraggedSection] = useState<InvoiceSectionId | null>(null);
@@ -353,8 +357,40 @@ export function Settings() {
     }
   };
 
+  const handleChangeAccountPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentUser) return;
+    if (newAccountPassword.length < 8) {
+      toast.error(isRTL ? 'كلمة السر الجديدة يجب ألا تقل عن 8 أحرف.' : 'New password must be at least 8 characters.');
+      return;
+    }
+    if (newAccountPassword !== confirmAccountPassword) {
+      toast.error(isRTL ? 'كلمتا السر غير متطابقتين.' : 'Passwords do not match.');
+      return;
+    }
+    setChangingPassword(true);
+    try {
+      const res = await authService.changePassword(currentUser.id, oldPassword, newAccountPassword);
+      if (!res.ok) {
+        toast.error(
+          res.error === 'invalid_credentials'
+            ? (isRTL ? 'كلمة السر الحالية غير صحيحة.' : 'Current password is incorrect.')
+            : (res.error || (isRTL ? 'تعذّر تحديث كلمة السر.' : 'Could not update password.')),
+        );
+        return;
+      }
+      setOldPassword('');
+      setNewAccountPassword('');
+      setConfirmAccountPassword('');
+      toast.success(isRTL ? 'تم تحديث كلمة السر بنجاح.' : 'Password updated successfully.');
+    } finally {
+      setChangingPassword(false);
+    }
+  };
+
   const tabs = [
     { id: 'company', label: t('settings.company'), icon: <Building2 size={16} /> },
+    { id: 'account', label: isRTL ? 'أمان الحساب' : 'Account Security', icon: <Lock size={16} /> },
     ...(canDesignInvoice ? [{ id: 'invoice', label: t('settings.invoiceDesigner'), icon: <ReceiptText size={16} /> }] : []),
     ...(canManageUsers ? [{ id: 'users', label: t('settings.users'), icon: <Users size={16} /> }] : []),
     ...(canEditUsers ? [{ id: 'roles', label: t('settings.roles'), icon: <Shield size={16} /> }] : []),
@@ -681,6 +717,72 @@ export function Settings() {
               </p>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Account Security */}
+      {tab === 'account' && (
+        <div className="max-w-xl">
+          <form onSubmit={handleChangeAccountPassword} className="bg-card rounded-xl border border-border p-6 space-y-4">
+            <h3 className="text-lg font-semibold text-foreground flex items-center gap-2">
+              <Lock size={18} className="text-primary" />
+              {isRTL ? 'تغيير كلمة المرور' : 'Change Password'}
+            </h3>
+            <p className="text-xs text-muted-foreground">
+              {isRTL
+                ? 'أدخل كلمة السر الحالية ثم كلمة السر الجديدة (8 أحرف على الأقل).'
+                : 'Enter your current password followed by your new password (minimum 8 characters).'}
+            </p>
+            <div>
+              <label className="block text-xs font-medium text-muted-foreground mb-1">
+                {isRTL ? 'كلمة السر الحالية' : 'Current Password'}
+              </label>
+              <input
+                type="password"
+                value={oldPassword}
+                onChange={e => setOldPassword(e.target.value)}
+                required
+                dir="ltr"
+                className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-muted-foreground mb-1">
+                {isRTL ? 'كلمة السر الجديدة' : 'New Password'}
+              </label>
+              <input
+                type="password"
+                value={newAccountPassword}
+                onChange={e => setNewAccountPassword(e.target.value)}
+                minLength={8}
+                required
+                dir="ltr"
+                className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-muted-foreground mb-1">
+                {isRTL ? 'تأكيد كلمة السر الجديدة' : 'Confirm New Password'}
+              </label>
+              <input
+                type="password"
+                value={confirmAccountPassword}
+                onChange={e => setConfirmAccountPassword(e.target.value)}
+                minLength={8}
+                required
+                dir="ltr"
+                className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={changingPassword}
+              className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50"
+            >
+              <Save size={16} />
+              {isRTL ? 'تحديث كلمة السر' : 'Update Password'}
+            </button>
+          </form>
         </div>
       )}
 

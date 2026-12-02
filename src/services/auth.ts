@@ -1,6 +1,7 @@
 import type { User, UserRole } from '@/types';
 import { supabase, authSupabase } from './supabase';
 import type { User as SupabaseUser } from '@supabase/supabase-js';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import { getRoles } from './roles';
 
 export interface AuthResult {
@@ -47,8 +48,9 @@ async function getUserWithTeam(supabaseUser: SupabaseUser | undefined | null): P
 
   return {
     id: supabaseUser.id,
-    name: teamMember.name || supabaseUser.user_metadata?.name || supabaseUser.email || '',
+    name: teamMember.name || supabaseUser.user_metadata?.name || supabaseUser.user_metadata?.full_name || supabaseUser.email || '',
     email: teamMember.email || supabaseUser.email || '',
+    avatar: supabaseUser.user_metadata?.avatar_url || supabaseUser.user_metadata?.picture || undefined,
     role: teamMember.role as UserRole,
     isActive: teamMember.status == null || teamMember.status === 'active',
     teamId: teamMember.team_id,
@@ -166,6 +168,10 @@ export async function getCurrentUser(): Promise<User | null> {
     const { data: { session } } = await Promise.race([sessionPromise, timeoutPromise]);
     if (!session) return null;
     const user = await getUserWithTeam(session.user);
+    if (user && !user.isActive) {
+      await logout();
+      return null;
+    }
     return user?.isActive ? user : null;
   } catch (err) {
     console.error('getCurrentUser error or timeout:', err);
@@ -424,4 +430,232 @@ export async function syncUserPermissions(teamMemberId: string, roleId: string):
     }
   }
   return { ok: true };
+}
+
+export type RecoveryMethod = 'email_link' | 'email_otp';
+
+function recoveryErrorCode(
+  error: { code?: string; status?: number; message?: string },
+  fallback: string = 'invalid_otp',
+): string {
+  const code = error.code || '';
+  const msg = (error.message || '').toLowerCase();
+  if (
+    error.status === 429 ||
+    code === 'over_request_rate_limit' ||
+    code === 'over_email_send_rate_limit'
+  ) {
+    return 'rate_limited';
+  }
+  if (
+    msg.includes('provider is not enabled') ||
+    msg.includes('unsupported provider') ||
+    code === 'validation_failed'
+  ) {
+    return 'oauth_provider_disabled';
+  }
+  if (code === 'otp_disabled' || msg.includes('otp_disabled') || msg.includes('signups not allowed for otp')) {
+    return 'otp_disabled';
+  }
+  if (code === 'otp_expired' || msg.includes('expired')) {
+    return 'otp_expired';
+  }
+  if (code === 'same_password' || msg.includes('different from the old password')) {
+    return 'same_password';
+  }
+  if (code === 'weak_password') {
+    return 'weak_password';
+  }
+  if (!error.status || error.status >= 500) {
+    return 'service_unavailable';
+  }
+  return fallback;
+}
+
+function resolveRecoveryRedirect(): string | undefined {
+  if (typeof window === 'undefined' || isTauri()) return undefined;
+  if (window.location.origin.includes('tauri.localhost')) return undefined;
+  return /^https?:$/i.test(window.location.protocol) ? window.location.origin : undefined;
+}
+
+export async function loginWithGoogle(): Promise<AuthResult> {
+  if (isTauri()) {
+    try {
+      const redirectTo = await invoke<string>('start_oauth_loopback');
+      const { data, error } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo,
+          skipBrowserRedirect: true,
+          queryParams: { prompt: 'select_account' },
+        },
+      });
+
+      if (error || !data?.url) {
+        await invoke('cancel_oauth_loopback').catch(() => {});
+        return {
+          ok: false,
+          error: error ? recoveryErrorCode(error, 'service_unavailable') : 'service_unavailable',
+        };
+      }
+
+      await invoke('open_external_url', { url: data.url });
+      const callbackUrl = await invoke<string>('await_oauth_loopback');
+
+      const parsed = new URL(callbackUrl);
+      if (parsed.searchParams.get('error')) {
+        return { ok: false, error: 'oauth_cancelled' };
+      }
+
+      const code = parsed.searchParams.get('code');
+      if (!code) {
+        return { ok: false, error: 'service_unavailable' };
+      }
+
+      const { data: sessionData, error: exchangeError } = await supabase.auth.exchangeCodeForSession(code);
+      if (exchangeError) {
+        return { ok: false, error: recoveryErrorCode(exchangeError, 'service_unavailable') };
+      }
+
+      let user = await getUserWithTeam(sessionData.user);
+      if (!user) {
+        await new Promise(r => setTimeout(r, 600));
+        user = await getUserWithTeam(sessionData.user);
+      }
+
+      if (!user) return { ok: false, error: 'membership_missing' };
+      if (!user.isActive) {
+        await logout();
+        return { ok: false, error: 'inactive' };
+      }
+
+      return { ok: true, user };
+    } catch (err) {
+      await invoke('cancel_oauth_loopback').catch(() => {});
+      if (err === 'oauth_cancelled' || err === 'oauth_timeout') {
+        return { ok: false, error: err };
+      }
+      if (err instanceof Error && err.message === 'profile_unavailable') {
+        return { ok: false, error: 'profile_unavailable' };
+      }
+      return { ok: false, error: 'service_unavailable' };
+    }
+  }
+
+  try {
+    const redirectTo = resolveRecoveryRedirect();
+    const { error } = await supabase.auth.signInWithOAuth({
+      provider: 'google',
+      options: {
+        ...(redirectTo ? { redirectTo } : {}),
+        queryParams: { prompt: 'select_account' },
+      },
+    });
+    if (error) return { ok: false, error: recoveryErrorCode(error, 'service_unavailable') };
+    return { ok: true };
+  } catch {
+    return { ok: false, error: 'service_unavailable' };
+  }
+}
+
+export async function requestPasswordResetByEmail(email: string): Promise<AuthResult> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail || !cleanEmail.includes('@')) return { ok: false, error: 'invalid_input' };
+  try {
+    const redirectTo = resolveRecoveryRedirect();
+    const { error } = await supabase.auth.resetPasswordForEmail(
+      cleanEmail,
+      redirectTo ? { redirectTo } : undefined,
+    );
+    if (error) return { ok: false, error: recoveryErrorCode(error, 'service_unavailable') };
+    return { ok: true };
+  } catch {
+    return { ok: false, error: 'service_unavailable' };
+  }
+}
+
+export async function requestPasswordResetByEmailOtp(email: string): Promise<AuthResult> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail || !cleanEmail.includes('@')) return { ok: false, error: 'invalid_input' };
+  try {
+    const { error } = await supabase.auth.signInWithOtp({
+      email: cleanEmail,
+      options: { shouldCreateUser: false },
+    });
+    if (error) return { ok: false, error: recoveryErrorCode(error, 'otp_disabled') };
+    return { ok: true };
+  } catch {
+    return { ok: false, error: 'service_unavailable' };
+  }
+}
+
+export async function verifyPasswordResetOtp(params: {
+  method: RecoveryMethod;
+  target: string;
+  token: string;
+}): Promise<AuthResult> {
+  const cleanToken = params.token.trim().replace(/\s+/g, '');
+  if (cleanToken.length < 6) return { ok: false, error: 'invalid_otp' };
+
+  const cleanEmail = params.target.trim().toLowerCase();
+  if (!cleanEmail || !cleanEmail.includes('@')) return { ok: false, error: 'invalid_input' };
+
+  try {
+    const verifyRes = await supabase.auth.verifyOtp({
+      email: cleanEmail,
+      token: cleanToken,
+      type: params.method === 'email_link' ? 'recovery' : 'email',
+    });
+
+    if (verifyRes.error) {
+      return { ok: false, error: recoveryErrorCode(verifyRes.error, 'invalid_otp') };
+    }
+
+    const user = await getUserWithTeam(verifyRes.data?.user);
+    if (!user) {
+      await logout();
+      return { ok: false, error: 'membership_missing' };
+    }
+    if (!user.isActive) {
+      await logout();
+      return { ok: false, error: 'inactive' };
+    }
+    return { ok: true, user };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error && err.message === 'profile_unavailable'
+        ? 'profile_unavailable'
+        : 'service_unavailable',
+    };
+  }
+}
+
+export async function completePasswordReset(newPassword: string): Promise<AuthResult> {
+  if (newPassword.length < 8) return { ok: false, error: 'weak_password' };
+  try {
+    const { data: { session } } = await supabase.auth.getSession();
+    if (!session) return { ok: false, error: 'session_expired' };
+
+    const user = await getUserWithTeam(session.user);
+    if (!user) {
+      await logout();
+      return { ok: false, error: 'membership_missing' };
+    }
+    if (!user.isActive) {
+      await logout();
+      return { ok: false, error: 'inactive' };
+    }
+
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
+    if (error) return { ok: false, error: recoveryErrorCode(error, 'service_unavailable') };
+    return { ok: true, user };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error && err.message === 'profile_unavailable'
+        ? 'profile_unavailable'
+        : 'service_unavailable',
+    };
+  }
 }

@@ -1,15 +1,55 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
-  signIn: vi.fn(), signUp: vi.fn(), signOut: vi.fn(), getSession: vi.fn(), from: vi.fn(),
+  signIn: vi.fn(),
+  signUp: vi.fn(),
+  signOut: vi.fn(),
+  getSession: vi.fn(),
+  resetPasswordForEmail: vi.fn(),
+  signInWithOtp: vi.fn(),
+  signInWithOAuth: vi.fn(),
+  exchangeCodeForSession: vi.fn(),
+  verifyOtp: vi.fn(),
+  updateUser: vi.fn(),
+  from: vi.fn(),
+  isTauri: vi.fn(() => false),
+  invoke: vi.fn(),
+}));
+vi.mock('@tauri-apps/api/core', () => ({
+  isTauri: mocks.isTauri,
+  invoke: mocks.invoke,
 }));
 vi.mock('./supabase', () => ({
-  supabase: { auth: { signInWithPassword: mocks.signIn, signUp: mocks.signUp, signOut: mocks.signOut, getSession: mocks.getSession }, from: mocks.from },
+  supabase: {
+    auth: {
+      signInWithPassword: mocks.signIn,
+      signUp: mocks.signUp,
+      signOut: mocks.signOut,
+      getSession: mocks.getSession,
+      resetPasswordForEmail: mocks.resetPasswordForEmail,
+      signInWithOtp: mocks.signInWithOtp,
+      signInWithOAuth: mocks.signInWithOAuth,
+      exchangeCodeForSession: mocks.exchangeCodeForSession,
+      verifyOtp: mocks.verifyOtp,
+      updateUser: mocks.updateUser,
+    },
+    from: mocks.from,
+  },
   authSupabase: { auth: { signUp: vi.fn() } },
 }));
 vi.mock('./roles', () => ({ getRoles: vi.fn().mockResolvedValue([]) }));
 
-import { getCurrentUser, listAccounts, login, register } from './auth';
+import {
+  completePasswordReset,
+  getCurrentUser,
+  listAccounts,
+  login,
+  loginWithGoogle,
+  register,
+  requestPasswordResetByEmail,
+  requestPasswordResetByEmailOtp,
+  verifyPasswordResetOtp,
+} from './auth';
 
 const authUser = { id: 'synthetic-user', email: 'demo@example.invalid', user_metadata: { name: 'Demo', role: 'owner' } };
 const legacyMember = { id: 'synthetic-member', team_id: 'synthetic-team', user_id: authUser.id, role: 'owner', name: 'Demo', email: authUser.email };
@@ -18,6 +58,7 @@ let lookupError: { code: string } | null;
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.isTauri.mockReturnValue(false);
   member = { ...legacyMember };
   lookupError = null;
   mocks.signIn.mockResolvedValue({ data: { user: authUser, session: { user: authUser } }, error: null });
@@ -112,5 +153,151 @@ describe('account login and registration', () => {
     mocks.signUp.mockRejectedValue(new Error('network failed'));
     expect(await login(authUser.email, 'synthetic-password')).toEqual({ ok: false, error: 'service_unavailable' });
     expect(await register('Demo', authUser.email, 'synthetic-password')).toEqual({ ok: false, error: 'service_unavailable' });
+  });
+});
+
+describe('multi-method password recovery and Google OAuth', () => {
+  beforeEach(() => {
+    mocks.resetPasswordForEmail.mockResolvedValue({ data: {}, error: null });
+    mocks.signInWithOtp.mockResolvedValue({ data: { user: null, session: null }, error: null });
+    mocks.signInWithOAuth.mockResolvedValue({ data: { provider: 'google', url: 'https://accounts.google.com/o/oauth2' }, error: null });
+    mocks.verifyOtp.mockResolvedValue({ data: { user: authUser, session: { user: authUser } }, error: null });
+    mocks.updateUser.mockResolvedValue({ data: { user: authUser }, error: null });
+  });
+
+  it('starts Google OAuth sign-in/sign-up flow and maps provider errors cleanly', async () => {
+    expect(await loginWithGoogle()).toEqual({ ok: true });
+    expect(mocks.signInWithOAuth).toHaveBeenCalledWith({
+      provider: 'google',
+      options: {
+        queryParams: { prompt: 'select_account' },
+      },
+    });
+
+    mocks.signInWithOAuth.mockResolvedValueOnce({
+      data: { provider: 'google', url: null },
+      error: { code: 'validation_failed', status: 400, message: 'Unsupported provider: provider is not enabled' },
+    });
+    expect(await loginWithGoogle()).toEqual({ ok: false, error: 'oauth_provider_disabled' });
+
+    mocks.signInWithOAuth.mockRejectedValueOnce(new Error('network error'));
+    expect(await loginWithGoogle()).toEqual({ ok: false, error: 'service_unavailable' });
+  });
+
+  it('completes Tauri desktop Google OAuth via system browser + loopback PKCE exchange', async () => {
+    mocks.isTauri.mockReturnValue(true);
+    mocks.invoke.mockImplementation(async (command: string) => {
+      if (command === 'start_oauth_loopback') return 'http://127.0.0.1:51234/auth/callback';
+      if (command === 'open_external_url') return undefined;
+      if (command === 'await_oauth_loopback') return 'http://127.0.0.1:51234/auth/callback?code=pkce-code-123';
+      return undefined;
+    });
+    mocks.exchangeCodeForSession.mockResolvedValue({
+      data: { user: authUser, session: { user: authUser } },
+      error: null,
+    });
+
+    const result = await loginWithGoogle();
+    expect(result).toMatchObject({ ok: true, user: { id: authUser.id } });
+    expect(mocks.signInWithOAuth).toHaveBeenCalledWith({
+      provider: 'google',
+      options: {
+        redirectTo: 'http://127.0.0.1:51234/auth/callback',
+        skipBrowserRedirect: true,
+        queryParams: { prompt: 'select_account' },
+      },
+    });
+    expect(mocks.invoke).toHaveBeenCalledWith('open_external_url', {
+      url: 'https://accounts.google.com/o/oauth2',
+    });
+    expect(mocks.exchangeCodeForSession).toHaveBeenCalledWith('pkce-code-123');
+  });
+
+  it('handles Tauri OAuth cancellation, timeout, and inactive user blocking', async () => {
+    mocks.isTauri.mockReturnValue(true);
+
+    mocks.invoke.mockImplementation(async (command: string) => {
+      if (command === 'start_oauth_loopback') return 'http://127.0.0.1:51235/auth/callback';
+      if (command === 'open_external_url') return undefined;
+      if (command === 'await_oauth_loopback') return 'http://127.0.0.1:51235/auth/callback?error=access_denied';
+      return undefined;
+    });
+    expect(await loginWithGoogle()).toEqual({ ok: false, error: 'oauth_cancelled' });
+    expect(mocks.exchangeCodeForSession).not.toHaveBeenCalled();
+
+    mocks.invoke.mockImplementation(async (command: string) => {
+      if (command === 'start_oauth_loopback') return 'http://127.0.0.1:51236/auth/callback';
+      if (command === 'open_external_url') return undefined;
+      if (command === 'await_oauth_loopback') throw 'oauth_timeout';
+      return undefined;
+    });
+    expect(await loginWithGoogle()).toEqual({ ok: false, error: 'oauth_timeout' });
+
+    member = { ...legacyMember, status: 'inactive' };
+    mocks.invoke.mockImplementation(async (command: string) => {
+      if (command === 'start_oauth_loopback') return 'http://127.0.0.1:51237/auth/callback';
+      if (command === 'open_external_url') return undefined;
+      if (command === 'await_oauth_loopback') return 'http://127.0.0.1:51237/auth/callback?code=pkce-inactive';
+      return undefined;
+    });
+    mocks.exchangeCodeForSession.mockResolvedValueOnce({
+      data: { user: authUser, session: { user: authUser } },
+      error: null,
+    });
+    expect(await loginWithGoogle()).toEqual({ ok: false, error: 'inactive' });
+    expect(mocks.signOut).toHaveBeenCalledOnce();
+  });
+
+  it('maps Google OAuth full_name and avatar metadata when restoring session', async () => {
+    const googleUser = {
+      id: 'google-user-1',
+      email: 'ahmed@gmail.com',
+      user_metadata: { full_name: 'Ahmed Google', avatar_url: 'https://lh3.googleusercontent.com/avatar.png' },
+    };
+    mocks.getSession.mockResolvedValueOnce({ data: { session: { user: googleUser } }, error: null });
+    member = { id: 'm-g1', team_id: 't-g1', user_id: googleUser.id, role: 'owner', name: '', email: googleUser.email, status: 'active' };
+
+    const restored = await getCurrentUser();
+    expect(restored).toMatchObject({
+      id: 'google-user-1',
+      name: 'Ahmed Google',
+      avatar: 'https://lh3.googleusercontent.com/avatar.png',
+    });
+  });
+
+  it('requests reset via email link and email OTP without creating users', async () => {
+    expect(await requestPasswordResetByEmail(' USER@Example.com ')).toEqual({ ok: true });
+    expect(mocks.resetPasswordForEmail).toHaveBeenCalledWith('user@example.com', undefined);
+
+    expect(await requestPasswordResetByEmailOtp('user@example.com')).toEqual({ ok: true });
+    expect(mocks.signInWithOtp).toHaveBeenCalledWith({
+      email: 'user@example.com',
+      options: { shouldCreateUser: false },
+    });
+  });
+
+  it('verifies OTP across email_link (recovery) and email_otp (email) and blocks inactive members', async () => {
+    const recoveryRes = await verifyPasswordResetOtp({ method: 'email_link', target: 'demo@example.invalid', token: ' 654321 ' });
+    expect(recoveryRes.ok).toBe(true);
+    expect(mocks.verifyOtp).toHaveBeenCalledWith({ email: 'demo@example.invalid', token: '654321', type: 'recovery' });
+
+    await verifyPasswordResetOtp({ method: 'email_otp', target: 'demo@example.invalid', token: '111222' });
+    expect(mocks.verifyOtp).toHaveBeenCalledWith({ email: 'demo@example.invalid', token: '111222', type: 'email' });
+
+    member = { ...legacyMember, status: 'inactive' };
+    const blocked = await verifyPasswordResetOtp({ method: 'email_otp', target: 'demo@example.invalid', token: '111222' });
+    expect(blocked).toEqual({ ok: false, error: 'inactive' });
+    expect(mocks.signOut).toHaveBeenCalled();
+  });
+
+  it('completes password reset only with an active session and valid password', async () => {
+    expect(await completePasswordReset('short')).toEqual({ ok: false, error: 'weak_password' });
+
+    mocks.getSession.mockResolvedValueOnce({ data: { session: null }, error: null });
+    expect(await completePasswordReset('NewStrongPass123!')).toEqual({ ok: false, error: 'session_expired' });
+
+    const ok = await completePasswordReset('NewStrongPass123!');
+    expect(ok.ok).toBe(true);
+    expect(mocks.updateUser).toHaveBeenCalledWith({ password: 'NewStrongPass123!' });
   });
 });

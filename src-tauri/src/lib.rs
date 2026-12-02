@@ -1,12 +1,211 @@
+use std::io::{Read, Write};
+use std::net::TcpListener;
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+struct OAuthLoopbackState {
+    listener: Mutex<Option<TcpListener>>,
+    active_session: Arc<AtomicU64>,
+}
+
+impl Default for OAuthLoopbackState {
+    fn default() -> Self {
+        Self {
+            listener: Mutex::new(None),
+            active_session: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
 #[tauri::command]
 fn print_document(window: tauri::WebviewWindow) -> Result<(), String> {
     window.print().map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+fn start_oauth_loopback(state: tauri::State<'_, OAuthLoopbackState>) -> Result<String, String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    state.active_session.fetch_add(1, Ordering::SeqCst);
+    let mut guard = state
+        .listener
+        .lock()
+        .map_err(|_| "oauth_listener_failed".to_string())?;
+    *guard = Some(listener);
+    Ok(format!("http://127.0.0.1:{port}/auth/callback"))
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    if !url.starts_with("https://") || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("invalid_oauth_url".into());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        Command::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
+            .env("FATORA_OAUTH_URL", &url)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Start-Process -FilePath $env:FATORA_OAUTH_URL",
+            ])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+async fn await_oauth_loopback(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, OAuthLoopbackState>,
+) -> Result<String, String> {
+    let session_id = state.active_session.load(Ordering::SeqCst);
+    let active_session = Arc::clone(&state.active_session);
+    let listener = state
+        .listener
+        .lock()
+        .map_err(|_| "oauth_listener_failed".to_string())?
+        .take()
+        .ok_or_else(|| "oauth_not_started".to_string())?;
+
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+
+    let callback_url = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        listener
+            .set_nonblocking(true)
+            .map_err(|_| "oauth_listener_failed".to_string())?;
+        let deadline = Instant::now() + Duration::from_secs(180);
+
+        loop {
+            if active_session.load(Ordering::SeqCst) != session_id {
+                return Err("oauth_cancelled".into());
+            }
+            if Instant::now() >= deadline {
+                return Err("oauth_timeout".into());
+            }
+
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = [0u8; 8192];
+                    let bytes_read = match stream.read(&mut buf) {
+                        Ok(n) => n,
+                        Err(_) => continue,
+                    };
+                    let request = String::from_utf8_lossy(&buf[..bytes_read]);
+                    let first_line = request.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let target = parts.next().unwrap_or("");
+
+                    if method != "GET"
+                        || (target != "/auth/callback" && !target.starts_with("/auth/callback?"))
+                    {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        let _ = stream.flush();
+                        continue;
+                    }
+
+                    let is_error = target.contains("error=");
+                    let (title_ar, title_en, desc_ar, desc_en, accent) = if is_error {
+                        (
+                            "لم يكتمل تسجيل الدخول",
+                            "Sign-in was not completed",
+                            "يمكنك إغلاق هذه النافذة والعودة إلى تطبيق Fatora.",
+                            "You can close this tab and return to Fatora.",
+                            "#dc2626",
+                        )
+                    } else {
+                        (
+                            "تم تسجيل الدخول بنجاح",
+                            "Sign-in successful",
+                            "يمكنك إغلاق هذه الصفحة والعودة إلى تطبيق Fatora الآن.",
+                            "You can close this tab and return to Fatora now.",
+                            "#16a34a",
+                        )
+                    };
+
+                    let html = format!(
+                        "<!DOCTYPE html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\"/><title>Fatora</title><style>body{{font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}}.card{{background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:32px;max-width:420px;text-align:center;box-shadow:0 10px 25px rgba(15,23,42,.06)}}h1{{margin:0 0 12px;font-size:22px;color:{accent}}}p{{margin:6px 0;color:#475569;font-size:15px;line-height:1.6}}.en{{direction:ltr;font-size:13px;color:#64748b;margin-top:12px}}</style></head><body><div class=\"card\"><h1>{title_ar}</h1><p>{desc_ar}</p><p class=\"en\">{title_en} — {desc_en}</p></div></body></html>"
+                    );
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+
+                    return Ok(format!("http://127.0.0.1:{port}{target}"));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                Err(_) => return Err("oauth_listener_failed".into()),
+            }
+        }
+    })
+    .await
+    .map_err(|_| "oauth_listener_failed".to_string())??;
+
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+
+    Ok(callback_url)
+}
+
+#[tauri::command]
+fn cancel_oauth_loopback(state: tauri::State<'_, OAuthLoopbackState>) -> Result<(), String> {
+    state.active_session.fetch_add(1, Ordering::SeqCst);
+    let mut guard = state
+        .listener
+        .lock()
+        .map_err(|_| "oauth_listener_failed".to_string())?;
+    *guard = None;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![print_document])
+        .manage(OAuthLoopbackState::default())
+        .invoke_handler(tauri::generate_handler![
+            print_document,
+            start_oauth_loopback,
+            open_external_url,
+            await_oauth_loopback,
+            cancel_oauth_loopback
+        ])
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_os::init())
         .plugin(tauri_plugin_fs::init())

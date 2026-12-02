@@ -8,7 +8,11 @@ if (!import.meta.env.VITE_SUPABASE_URL || !import.meta.env.VITE_SUPABASE_ANON_KE
 }
 
 // Main client for normal operations (persists session)
-export const supabase = createClient(supabaseUrl, supabaseAnonKey);
+export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
+  auth: {
+    flowType: 'pkce',
+  },
+});
 
 // Secondary client for admin operations like creating employee accounts without logging out the owner
 export const authSupabase = createClient(supabaseUrl, supabaseAnonKey, {

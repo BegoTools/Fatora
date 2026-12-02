@@ -70,7 +70,7 @@ function AppContent() {
 }
 
 function AuthGate() {
-  const { user, loading } = useAuth();
+  const { user, loading, isPasswordRecovery } = useAuth();
 
   if (loading) {
     return (
@@ -80,7 +80,7 @@ function AuthGate() {
     );
   }
 
-  if (!user) {
+  if (!user || isPasswordRecovery) {
     return <Login />;
   }
 

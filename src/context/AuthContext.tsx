@@ -6,6 +6,7 @@ import type { AuthResult } from '@/services/auth';
 import { getRoles } from '@/services/roles';
 import { resetFileStoreSession } from '@/db/fileStore';
 import { aiManager } from '@/services/ai';
+import { supabase } from '@/services/supabase';
 
 interface AuthContextValue {
   user: User | null;
@@ -14,12 +15,31 @@ interface AuthContextValue {
   roles: RoleDefinition[];
   currentRole: RoleDefinition | undefined;
   isOwner: boolean;
+  isPasswordRecovery: boolean;
   can: (module: PermissionModule, action?: PermissionAction) => boolean;
   login: (email: string, password: string) => Promise<AuthResult>;
+  loginWithGoogle: () => Promise<AuthResult>;
   register: (name: string, email: string, password: string) => Promise<AuthResult>;
   logout: () => Promise<void>;
   refresh: () => Promise<void>;
   reloadRoles: () => Promise<void>;
+  beginPasswordRecovery: () => void;
+  completePasswordReset: (newPassword: string) => Promise<AuthResult>;
+  cancelPasswordRecovery: () => Promise<void>;
+}
+
+function hasRecoveryUrlHint(): boolean {
+  if (typeof window === 'undefined') return false;
+  const hash = window.location.hash || '';
+  const search = window.location.search || '';
+  return hash.includes('type=recovery') || search.includes('type=recovery');
+}
+
+function clearRecoveryUrlParams(): void {
+  if (typeof window === 'undefined' || typeof window.history?.replaceState !== 'function') return;
+  if (hasRecoveryUrlHint()) {
+    window.history.replaceState({}, document.title, window.location.pathname);
+  }
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -29,6 +49,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [hasAccounts, setHasAccounts] = useState(false);
   const [roles, setRoles] = useState<RoleDefinition[]>([]);
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState<boolean>(() => hasRecoveryUrlHint());
 
   const reloadRoles = useCallback(async () => {
     setRoles(await getRoles());
@@ -42,6 +63,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(current);
     setHasAccounts(any);
   }, []);
+
+  useEffect(() => {
+    if (typeof supabase?.auth?.onAuthStateChange !== 'function') return;
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        setIsPasswordRecovery(true);
+        setLoading(false);
+      } else if (event === 'SIGNED_IN') {
+        if (!hasRecoveryUrlHint()) {
+          void Promise.all([refresh(), reloadRoles()]).finally(() => {
+            setLoading(false);
+          });
+        }
+      } else if (event === 'SIGNED_OUT') {
+        setIsPasswordRecovery(false);
+        setUser(null);
+      }
+    });
+    return () => {
+      subscription?.unsubscribe();
+    };
+  }, [refresh, reloadRoles]);
 
   useEffect(() => {
     let mounted = true;
@@ -150,6 +193,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return result;
   }, [reloadRoles]);
 
+  const loginWithGoogle = useCallback(async () => {
+    const result = await authService.loginWithGoogle();
+    if (result.ok && result.user) {
+      setUser(result.user);
+      setHasAccounts(true);
+      await reloadRoles();
+    }
+    return result;
+  }, [reloadRoles]);
+
   const register = useCallback(async (name: string, email: string, password: string) => {
     const result = await authService.register(name, email, password);
     if (result.ok && result.user) {
@@ -161,6 +214,32 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [reloadRoles]);
 
   const logout = useCallback(async () => {
+    await authService.logout();
+    resetFileStoreSession();
+    aiManager.clearHistory();
+    clearRecoveryUrlParams();
+    setIsPasswordRecovery(false);
+    setUser(null);
+  }, []);
+
+  const beginPasswordRecovery = useCallback(() => {
+    setIsPasswordRecovery(true);
+  }, []);
+
+  const completePasswordReset = useCallback(async (newPassword: string) => {
+    const result = await authService.completePasswordReset(newPassword);
+    if (result.ok) {
+      clearRecoveryUrlParams();
+      setIsPasswordRecovery(false);
+      await refresh();
+      await reloadRoles();
+    }
+    return result;
+  }, [refresh, reloadRoles]);
+
+  const cancelPasswordRecovery = useCallback(async () => {
+    clearRecoveryUrlParams();
+    setIsPasswordRecovery(false);
     await authService.logout();
     resetFileStoreSession();
     aiManager.clearHistory();
@@ -193,12 +272,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     roles,
     currentRole,
     isOwner,
+    isPasswordRecovery,
     can,
     login,
+    loginWithGoogle,
     register,
     logout,
     refresh,
     reloadRoles,
+    beginPasswordRecovery,
+    completePasswordReset,
+    cancelPasswordRecovery,
   };
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
