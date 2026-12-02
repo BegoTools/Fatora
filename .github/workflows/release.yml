@@ -74,7 +74,7 @@ on:
       support_url:
         description: Public support URL shown if update fails
         required: false
-        default: 'https://github.com/BegoTools/Fatora-Releases/issues'
+        default: 'https://github.com/BegoTools/BegoTools-Fatora-Releases/issues'
         type: string
       support_contact:
         description: Temporary support contact string shown in app
@@ -89,7 +89,7 @@ jobs:
   release-windows:
     runs-on: windows-latest
     env:
-      RELEASES_REPO: ${{ vars.RELEASES_REPO || 'BegoTools/Fatora-Releases' }}
+      RELEASES_REPO: ${{ vars.RELEASES_REPO || 'BegoTools/BegoTools-Fatora-Releases' }}
     steps:
       - name: Checkout exact approved commit
         uses: actions/checkout@v4
@@ -253,9 +253,10 @@ jobs:
             node scripts/release-tools.mjs --yank --version $version --channel $channel --catalog "releases-repo/channels/$channel/catalog.json" --latest-out "releases-repo/channels/$channel/latest.json"
           }
           Push-Location releases-repo
+          git checkout -B main
           git config user.name "fatora-release-bot"
           git config user.email "release-bot@users.noreply.github.com"
           git add "channels/$channel/"
           git commit -m "release($channel): ${{ inputs.action }} Fatora $version"
-          git push origin main
+          git push -u origin main
           Pop-Location

@@ -51,11 +51,11 @@ export interface ProductReleaseCatalog {
 export const DEFAULT_UPDATE_CONFIG = {
   catalogUrl:
     import.meta.env.VITE_UPDATE_MANIFEST_URL ||
-    'https://raw.githubusercontent.com/BegoTools/Fatora-Releases/main/channels/stable/catalog.json',
+    'https://raw.githubusercontent.com/BegoTools/BegoTools-Fatora-Releases/main/channels/stable/catalog.json',
   channel: (import.meta.env.VITE_UPDATE_CHANNEL === 'beta' ? 'beta' : 'stable') as ReleaseChannel,
   supportUrl:
     import.meta.env.VITE_SUPPORT_URL ||
-    'https://github.com/BegoTools/Fatora-Releases/issues',
+    'https://github.com/BegoTools/BegoTools-Fatora-Releases/issues',
   supportContact: import.meta.env.VITE_SUPPORT_CONTACT || '',
   checkCooldownMs: 15 * 60 * 1000,
 } as const;
