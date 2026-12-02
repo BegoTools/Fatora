@@ -11,32 +11,46 @@
     h2 { margin: 20px 0 8px; font-size: 16px; color: #0f172a; }
     p, li { font-size: 14px; line-height: 1.7; color: #334155; }
     .en { direction: ltr; text-align: left; border-top: 1px solid #e2e8f0; margin-top: 24px; padding-top: 20px; }
-    .btn { display: inline-block; margin-top: 12px; padding: 10px 16px; border-radius: 8px; background: #00355f; color: #fff; text-decoration: none; font-size: 13px; font-weight: 600; }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+    .btn { display: inline-block; padding: 10px 16px; border-radius: 8px; background: #00355f; color: #fff; text-decoration: none; font-size: 13px; font-weight: 600; }
+    .btn-telegram { background: #229ED9; }
+    .btn-whatsapp { background: #16a34a; }
+    .btn-gmail { background: #dc2626; }
     code { background: #f1f5f9; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
   </style>
 </head>
 <body>
   <div class="container">
     <h1>الدعم والاستعادة — برنامج فاتورة (Fatora)</h1>
-    <p>تُستخدم هذه الصفحة في حال تعذّر فتح التطبيق بعد التحديث أو احتجت للوصول إلى قناة الدعم دون تشغيل البرنامج.</p>
+    <p>تُستخدم هذه الصفحة في حال تعذّر فتح التطبيق بعد التحديث أو احتجت للوصول إلى صاحب التطبيق مباشرةً دون تشغيل البرنامج.</p>
     <h2>خطوات الاستعادة السريعة على ويندوز</h2>
     <ol>
       <li>بياناتك المحلية محفوظة داخل مجلد بيانات التطبيق الآمن (<code>%LOCALAPPDATA%\com.fatora.app</code>) ولا تُحذف عند إعادة التثبيت.</li>
       <li>لا تقم بإلغاء التثبيت عبر مسح البيانات. نزّل أحدث مثبّت معتمد لنظام ويندوز من صفحة الإصدارات العامة وشغّله فوق النسخة الحالية.</li>
       <li>إذا استمر تعذّر التشغيل، شارك معرّف التثبيت أو رقم بلاغ التحديث (<code>FAT-UPD-...</code>) مع الدعم الفني.</li>
     </ol>
-    <a class="btn" href="https://github.com/BegoTools/BegoTools-Fatora-Releases/issues" target="_blank" rel="noopener noreferrer">فتح قناة الدعم الخارجية</a>
+    <div class="actions">
+      <a class="btn btn-telegram" href="https://t.me/ahmed_mabrouk10" target="_blank" rel="noopener noreferrer">تيليجرام (@ahmed_mabrouk10)</a>
+      <a class="btn btn-whatsapp" href="https://wa.me/ahmed.mabrouk.1" target="_blank" rel="noopener noreferrer">واتساب (ahmed.mabrouk.1)</a>
+      <a class="btn btn-gmail" href="https://mail.google.com/mail/?view=cm&amp;fs=1&amp;to=ahmed.mabrouk.dev%40gmail.com&amp;su=Fatora%20Support" target="_blank" rel="noopener noreferrer">جيميل (ahmed.mabrouk.dev@gmail.com)</a>
+      <a class="btn" href="https://github.com/BegoTools/BegoTools-Fatora-Releases/issues" target="_blank" rel="noopener noreferrer">فتح قناة الدعم الخارجية</a>
+    </div>
 
     <div class="en">
       <h1>Fatora — Offline Support &amp; Recovery</h1>
-      <p>Use this standalone guide if the application fails to launch after an update or if you need external support access.</p>
+      <p>Use this standalone guide if the application fails to launch after an update or if you need direct owner support access.</p>
       <h2>Windows Recovery Steps</h2>
       <ol>
         <li>Your local business data remains stored inside <code>%LOCALAPPDATA%\com.fatora.app</code> and is preserved across installer repairs.</li>
         <li>Download the latest approved Windows installer from the public releases page and run it directly over the existing installation.</li>
         <li>If startup still fails, include your Update Incident Reference (<code>FAT-UPD-...</code>) when contacting Support.</li>
       </ol>
-      <a class="btn" href="https://github.com/BegoTools/BegoTools-Fatora-Releases/issues" target="_blank" rel="noopener noreferrer">Open Public Support Channel</a>
+      <div class="actions">
+        <a class="btn btn-telegram" href="https://t.me/ahmed_mabrouk10" target="_blank" rel="noopener noreferrer">Telegram (@ahmed_mabrouk10)</a>
+        <a class="btn btn-whatsapp" href="https://wa.me/ahmed.mabrouk.1" target="_blank" rel="noopener noreferrer">WhatsApp (ahmed.mabrouk.1)</a>
+        <a class="btn btn-gmail" href="https://mail.google.com/mail/?view=cm&amp;fs=1&amp;to=ahmed.mabrouk.dev%40gmail.com&amp;su=Fatora%20Support" target="_blank" rel="noopener noreferrer">Gmail (ahmed.mabrouk.dev@gmail.com)</a>
+        <a class="btn" href="https://github.com/BegoTools/BegoTools-Fatora-Releases/issues" target="_blank" rel="noopener noreferrer">Open Public Support Channel</a>
+      </div>
     </div>
   </div>
 </body>

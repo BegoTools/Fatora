@@ -19,6 +19,7 @@ import {
   submitSupportTicket,
   type SupportTicketItem,
 } from './supportTickets';
+import { OWNER_SUPPORT_CHANNELS } from './supportChannels';
 import { localErrorMonitor } from './reliability';
 
 class MemoryStorage {
@@ -230,5 +231,14 @@ describe('Phase 1 W5 failure incidents, first-run recovery, and Support tickets'
     expect(mine).toHaveLength(1);
     expect(mine[0].status).toBe('open');
     expect(mine[0].incidentRef).toBe('FAT-UPD-TEST01');
+  });
+
+  it('exposes HTTPS direct owner support channels for Telegram, WhatsApp, and Gmail', () => {
+    expect(OWNER_SUPPORT_CHANNELS.telegramHandle).toBe('@ahmed_mabrouk10');
+    expect(OWNER_SUPPORT_CHANNELS.telegramUrl).toBe('https://t.me/ahmed_mabrouk10');
+    expect(OWNER_SUPPORT_CHANNELS.whatsappHandle).toBe('ahmed.mabrouk.1');
+    expect(OWNER_SUPPORT_CHANNELS.whatsappUrl).toBe('https://wa.me/ahmed.mabrouk.1');
+    expect(OWNER_SUPPORT_CHANNELS.gmailAddress).toBe('ahmed.mabrouk.dev@gmail.com');
+    expect(OWNER_SUPPORT_CHANNELS.gmailComposeUrl.startsWith('https://')).toBe(true);
   });
 });

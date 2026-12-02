@@ -121,6 +121,7 @@ function releaseCrossTabLock(): void {
 
 function classifyErrorCode(err: unknown): string {
   const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  if (msg.includes('http 404') || msg.includes('release_not_published')) return 'release_not_published';
   if (msg.includes('signature') || msg.includes('minisign')) return 'signature_verification_failed';
   if (msg.includes('network') || msg.includes('fetch') || msg.includes('timeout')) return 'network_unavailable';
   if (msg.includes('space') || msg.includes('disk') || msg.includes('enospc')) return 'insufficient_disk_space';

@@ -140,6 +140,15 @@ const supabaseSupportTransport: SupportTicketTransport = {
         if (error.code === '23505') return { ok: true };
         return { ok: false, error: error.message };
       }
+
+      try {
+        await supabase.functions.invoke('notify-support-ticket', {
+          body: { ticketRef: ticket.ticketRef },
+        });
+      } catch {
+        /* non-blocking: ticket is already safely persisted in Supabase */
+      }
+
       return { ok: true };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'network_error' };

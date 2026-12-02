@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.0.0';
+export const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.0.1';
 
 export type ReleasePlatform = 'windows' | 'android' | 'ios';
 export type ReleaseArch = 'x86_64' | 'aarch64' | 'universal';

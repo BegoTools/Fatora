@@ -5,6 +5,8 @@ import { useUpdates } from '@/context/UpdateContext';
 
 export function resolveUpdateErrorText(t: (key: string) => string, errorCode: string | null): string {
   switch (errorCode) {
+    case 'release_not_published':
+      return t('updates.errorCodes.release_not_published');
     case 'network_unavailable':
       return t('updates.errorCodes.network_unavailable');
     case 'signature_verification_failed':

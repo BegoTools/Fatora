@@ -7,13 +7,19 @@ import {
   Download,
   ExternalLink,
   LifeBuoy,
+  Mail,
+  MessageCircle,
+  QrCode,
   RefreshCw,
   Send,
   ShieldCheck,
+  X,
 } from 'lucide-react';
+import telegramQrImg from '@/assets/telegram-qr.jpg';
 import { isTauri } from '@/db/fileStore';
 import { useAuth } from '@/context/AuthContext';
 import { useUpdates } from '@/context/UpdateContext';
+import { OWNER_SUPPORT_CHANNELS } from '@/services/supportChannels';
 import {
   buildSanitizedSupportDiagnostics,
   listMySupportTickets,
@@ -57,6 +63,7 @@ export function Support() {
   const [submitting, setSubmitting] = useState(false);
   const [tickets, setTickets] = useState<SupportTicketItem[]>([]);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [qrModalOpen, setQrModalOpen] = useState(false);
 
   useEffect(() => {
     if (pendingSupportIncidentRef) {
@@ -139,18 +146,34 @@ export function Support() {
     }
   };
 
-  const openExternalSupport = async () => {
-    if (!supportUrl.startsWith('https://')) return;
+  const copyOwnerEmail = async () => {
+    try {
+      await navigator.clipboard.writeText(OWNER_SUPPORT_CHANNELS.gmailAddress);
+      toast.success(t('support.emailCopied'));
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const openExternalUrl = async (targetUrl: string) => {
+    if (!targetUrl.startsWith('https://')) return;
     if (isTauri()) {
       try {
         const { invoke } = await import('@tauri-apps/api/core');
-        await invoke('open_external_url', { url: supportUrl });
+        await invoke('open_external_url', { url: targetUrl });
         return;
       } catch {
         /* fallback */
       }
     }
-    window.open(supportUrl, '_blank', 'noopener,noreferrer');
+    window.open(targetUrl, '_blank', 'noopener,noreferrer');
+  };
+
+  const scrollToInAppForm = () => {
+    const formEl = document.getElementById('in-app-support-form');
+    if (formEl) {
+      formEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
   };
 
   const statusLabel = (s: SupportTicketStatus): string => {
@@ -281,12 +304,182 @@ export function Support() {
         )}
       </section>
 
-      {/* 2. Contact App Owner Form + Recent Tickets */}
-      <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
-        <section className="lg:col-span-3 bg-card rounded-xl border border-border p-6 space-y-4">
+      {/* 2. Direct Owner Contact Channels (Telegram + QR, WhatsApp, In-App Auto-Gmail, Direct Gmail) */}
+      <section className="bg-card rounded-xl border border-border p-6 space-y-5">
+        <div className={`flex flex-wrap items-center justify-between gap-2 ${isRTL ? 'flex-row-reverse text-right' : ''}`}>
           <div>
-            <h3 className="text-base font-bold text-foreground">{t('support.contactOwnerTitle')}</h3>
-            <p className="text-xs text-muted-foreground mt-1">{t('support.contactOwnerDesc')}</p>
+            <h3 className="text-base font-bold text-foreground">{t('support.directChannelsTitle')}</h3>
+            <p className="text-xs text-muted-foreground mt-1">{t('support.directChannelsDesc')}</p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+          {/* 1. Telegram Card + QR */}
+          <div className="rounded-xl border border-sky-500/30 bg-sky-500/5 p-4 flex flex-col justify-between gap-3">
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <div className="w-8 h-8 rounded-lg bg-sky-500/15 text-sky-600 dark:text-sky-400 flex items-center justify-center">
+                    <Send size={16} />
+                  </div>
+                  <div>
+                    <h4 className="text-sm font-bold text-foreground">{t('support.telegramTitle')}</h4>
+                    <p dir="ltr" className="text-xs font-mono text-sky-600 dark:text-sky-400">
+                      {OWNER_SUPPORT_CHANNELS.telegramHandle}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setQrModalOpen(true)}
+                  title={t('support.telegramQrZoom')}
+                  className="p-1.5 rounded-lg border border-border hover:bg-accent text-muted-foreground"
+                >
+                  <QrCode size={15} />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setQrModalOpen(true)}
+                className="w-36 h-40 mx-auto block rounded-xl overflow-hidden border border-border shadow-sm bg-neutral-900 hover:ring-2 hover:ring-sky-500/50 transition"
+                aria-label={t('support.telegramQrZoom')}
+              >
+                <img
+                  src={telegramQrImg}
+                  alt={t('support.telegramQrAlt')}
+                  className="w-full h-full object-cover object-center"
+                />
+              </button>
+              <p className="text-[11px] text-center text-muted-foreground">
+                {t('support.telegramQrHint')}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void openExternalUrl(OWNER_SUPPORT_CHANNELS.telegramUrl)}
+              className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-[#229ED9] hover:bg-[#1b8cc2] text-white text-xs font-semibold transition"
+            >
+              <Send size={14} />
+              <span>{t('support.openTelegramBtn')}</span>
+              <ExternalLink size={12} />
+            </button>
+          </div>
+
+          {/* 2. WhatsApp Card */}
+          <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4 flex flex-col justify-between gap-4">
+            <div className="space-y-3">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
+                  <MessageCircle size={17} />
+                </div>
+                <div>
+                  <h4 className="text-sm font-bold text-foreground">{t('support.whatsappTitle')}</h4>
+                  <p dir="ltr" className="text-xs font-mono text-emerald-600 dark:text-emerald-400">
+                    {OWNER_SUPPORT_CHANNELS.whatsappHandle}
+                  </p>
+                </div>
+              </div>
+              <p className="text-xs text-muted-foreground leading-relaxed">
+                {t('support.whatsappDesc')}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void openExternalUrl(OWNER_SUPPORT_CHANNELS.whatsappUrl)}
+              className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition"
+            >
+              <MessageCircle size={14} />
+              <span>{t('support.openWhatsappBtn')}</span>
+              <ExternalLink size={12} />
+            </button>
+          </div>
+
+          {/* 3. In-App Form -> Auto Gmail Card */}
+          <div className="rounded-xl border border-primary/30 bg-primary/5 p-4 flex flex-col justify-between gap-4">
+            <div className="space-y-3">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-primary/15 text-primary flex items-center justify-center">
+                  <LifeBuoy size={17} />
+                </div>
+                <div>
+                  <h4 className="text-sm font-bold text-foreground">{t('support.inAppChannelTitle')}</h4>
+                  <p className="text-[11px] font-medium text-primary">
+                    {t('support.inAppAutoGmailBadge')}
+                  </p>
+                </div>
+              </div>
+              <p className="text-xs text-muted-foreground leading-relaxed">
+                {t('support.inAppChannelDesc')}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={scrollToInAppForm}
+              className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-semibold transition"
+            >
+              <Send size={14} />
+              <span>{t('support.jumpToInAppFormBtn')}</span>
+            </button>
+          </div>
+
+          {/* 4. Direct Gmail Card */}
+          <div className="rounded-xl border border-rose-500/30 bg-rose-500/5 p-4 flex flex-col justify-between gap-4">
+            <div className="space-y-3">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-rose-500/15 text-rose-600 dark:text-rose-400 flex items-center justify-center">
+                  <Mail size={17} />
+                </div>
+                <div className="min-w-0">
+                  <h4 className="text-sm font-bold text-foreground">{t('support.gmailTitle')}</h4>
+                  <p dir="ltr" className="text-[11px] font-mono text-rose-600 dark:text-rose-400 truncate">
+                    {OWNER_SUPPORT_CHANNELS.gmailAddress}
+                  </p>
+                </div>
+              </div>
+              <p className="text-xs text-muted-foreground leading-relaxed">
+                {t('support.gmailDesc')}
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => void openExternalUrl(OWNER_SUPPORT_CHANNELS.gmailComposeUrl)}
+                className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition"
+              >
+                <Mail size={14} />
+                <span>{t('support.openGmailBtn')}</span>
+                <ExternalLink size={12} />
+              </button>
+              <button
+                type="button"
+                onClick={() => void copyOwnerEmail()}
+                className="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg border border-border text-xs font-medium hover:bg-accent text-foreground"
+              >
+                <Copy size={13} />
+                <span>{t('support.copyEmailBtn')}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* 3. Contact App Owner Form (Auto-forwarded to Gmail) + Recent Tickets */}
+      <div id="in-app-support-form" className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+        <section className="lg:col-span-3 bg-card rounded-xl border border-border p-6 space-y-4">
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-base font-bold text-foreground">{t('support.contactOwnerTitle')}</h3>
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[11px] font-medium border border-emerald-500/20">
+                <Mail size={12} />
+                {t('support.autoForwardGmailTag')}
+              </span>
+            </div>
+            <p className="text-xs text-muted-foreground">{t('support.contactOwnerDesc')}</p>
           </div>
 
           <form onSubmit={handleSubmit} className="space-y-4">
@@ -422,7 +615,7 @@ export function Support() {
               </button>
               <button
                 type="button"
-                onClick={() => void openExternalSupport()}
+                onClick={() => void openExternalUrl(supportUrl)}
                 className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg border border-border text-xs font-medium hover:bg-accent"
               >
                 <ExternalLink size={14} /> {t('support.openExternalChannel')}
@@ -439,6 +632,49 @@ export function Support() {
           </div>
         </section>
       </div>
+
+      {/* Enlarged Telegram QR Modal */}
+      {qrModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setQrModalOpen(false)}
+          className="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-black/60"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-card rounded-2xl border border-border shadow-2xl max-w-sm w-full p-5 space-y-4"
+          >
+            <div className={`flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
+              <h4 className="text-sm font-bold text-foreground">{t('support.telegramTitle')}</h4>
+              <button
+                type="button"
+                onClick={() => setQrModalOpen(false)}
+                className="p-1 rounded-lg hover:bg-accent text-muted-foreground"
+                aria-label={t('common.close')}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="rounded-xl overflow-hidden border border-border bg-neutral-900">
+              <img
+                src={telegramQrImg}
+                alt={t('support.telegramQrAlt')}
+                className="w-full max-h-[60vh] object-contain mx-auto"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => void openExternalUrl(OWNER_SUPPORT_CHANNELS.telegramUrl)}
+              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-[#229ED9] hover:bg-[#1b8cc2] text-white text-sm font-semibold transition"
+            >
+              <Send size={15} />
+              <span>{t('support.openTelegramBtn')}</span>
+              <ExternalLink size={13} />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
