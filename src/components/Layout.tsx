@@ -4,14 +4,17 @@ import {
   LayoutDashboard, Package, ShoppingCart, Receipt, Landmark,
   BarChart3, Users, Settings, ChevronLeft, ChevronRight, Bell,
   Search, Menu, X, LogOut, Globe, Moon, Sun, HelpCircle,
-  UserSquare2, RotateCcw, ArrowLeftRight, PlusCircle, Wallet
+  UserSquare2, RotateCcw, ArrowLeftRight, PlusCircle, Wallet,
+  LifeBuoy, Download
 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
+import { useUpdates } from '@/context/UpdateContext';
 import type { ModuleId } from '@/types';
 import { Toaster } from './ui/sonner';
 import { toast } from 'sonner';
 import { FocusTrap } from './ui/FocusTrap';
+import { UpdateModals } from './updates/UpdateModals';
 
 // The assistant is useful, but it is not needed to draw the shell or the
 // first business page.  Keep its AI/action dependencies out of the initial
@@ -38,9 +41,10 @@ const moduleIcons: Record<ModuleId, React.ReactNode> = {
   reports: <BarChart3 size={20} />,
   hr: <Users size={20} />,
   settings: <Settings size={20} />,
+  support: <LifeBuoy size={20} />,
 };
 
-const moduleOrder: ModuleId[] = [
+const moduleOrder: Exclude<ModuleId, 'support'>[] = [
   'dashboard', 'customers', 'inventory', 'purchases', 'sales', 'returns', 'exchange',
   'expenses', 'treasury', 'reports', 'hr', 'settings',
 ];
@@ -48,6 +52,7 @@ const moduleOrder: ModuleId[] = [
 export function Layout({ children }: { children: React.ReactNode }) {
   const { state, setModule, dispatch } = useApp();
   const { user, logout, currentRole, can } = useAuth();
+  const { availableRelease, snoozedVersion, recoveryState, openWhatsNew } = useUpdates();
   const { t, i18n } = useTranslation();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -127,6 +132,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!user) return;
     const current = state.ui.currentModule;
+    if (current === 'support') return;
     if (!can(current, 'view')) {
       const first = moduleOrder.find(mod => can(mod, 'view'));
       if (first && first !== current) setModule(first);
@@ -285,6 +291,21 @@ export function Layout({ children }: { children: React.ReactNode }) {
             </p>
           )}
           <button
+            onClick={() => handleModuleClick('support')}
+            title={sidebarCollapsed ? t('nav.support') : undefined}
+            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg transition-colors relative ${
+              state.ui.currentModule === 'support'
+                ? 'bg-tertiary-container text-tertiary-on-container font-semibold'
+                : 'text-tertiary-foreground/80 hover:bg-tertiary-container/50'
+            } ${sidebarCollapsed ? 'justify-center' : ''} ${isRTL ? 'flex-row-reverse' : ''}`}
+          >
+            <LifeBuoy size={18} />
+            {!sidebarCollapsed && <span className="text-sm">{t('nav.support')}</span>}
+            {(availableRelease || recoveryState.status === 'install_incomplete' || recoveryState.status === 'first_run_failed') && (
+              <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
+            )}
+          </button>
+          <button
             onClick={toggleLanguage}
             className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-tertiary-foreground/80 hover:bg-tertiary-container/50 transition-colors ${sidebarCollapsed ? 'justify-center' : ''} ${isRTL ? 'flex-row-reverse' : ''}`}
             aria-label={sidebarCollapsed ? t('common.language') : undefined}
@@ -334,6 +355,16 @@ export function Layout({ children }: { children: React.ReactNode }) {
             </div>
 
             <div className={`flex items-center gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+              {availableRelease && snoozedVersion !== availableRelease.version && (
+                <button
+                  type="button"
+                  onClick={openWhatsNew}
+                  className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-primary/10 text-primary hover:bg-primary/20 transition-colors text-xs font-medium"
+                >
+                  <Download size={13} />
+                  <span>{t('updates.availablePill', { version: `v${availableRelease.version}` })}</span>
+                </button>
+              )}
               {/* Sync Status Indicator */}
               <div className="flex items-center gap-1.5 px-2 py-1 bg-muted rounded-full" title={syncStatus === 'error' ? (isRTL ? 'توجد تغييرات لم تُحفظ في السحابة. انقر للمحاولة.' : 'Unsaved changes. Click to retry.') : ''}>
                 {syncStatus === 'syncing' && <span className="flex h-2 w-2 rounded-full bg-blue-500 animate-pulse"></span>}
@@ -479,6 +510,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
         </header>
 
         <main className="p-4 md:p-6 min-h-[calc(100vh-64px)]">
+          <UpdateModals currentModule={state.ui.currentModule} />
           {children}
         </main>
       </div>

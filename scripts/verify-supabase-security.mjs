@@ -4,11 +4,15 @@ import { resolve } from 'node:path';
 const root = process.cwd();
 const migration = resolve(root, 'supabase/migrations/20260901214042_branches_rls_audit.sql');
 const verification = resolve(root, 'supabase/tests/verify_branches_rls_audit.sql');
+const phase1Migration = resolve(root, 'supabase/migrations/20261202020000_phase1_updates_and_support.sql');
+const phase1Verification = resolve(root, 'supabase/tests/verify_phase1_updates_support.sql');
 const client = resolve(root, 'src/services/supabase.ts');
 
-const [migrationSql, verificationSql, clientSource] = await Promise.all([
+const [migrationSql, verificationSql, phase1MigrationSql, phase1VerificationSql, clientSource] = await Promise.all([
   readFile(migration, 'utf8'),
   readFile(verification, 'utf8'),
+  readFile(phase1Migration, 'utf8'),
+  readFile(phase1Verification, 'utf8'),
   readFile(client, 'utf8'),
 ]);
 
@@ -42,4 +46,28 @@ if (!/unsafe search_path/i.test(verificationSql) || !/aclexplode\(coalesce\(p\.p
   throw new Error('SQL verification must check SECURITY DEFINER search paths and PUBLIC execution');
 }
 
-console.log('Supabase A4 static security verification passed.');
+const phase1Requirements = [
+  ['app_releases table', /create table if not exists public\.app_releases/i],
+  ['update_incidents table', /create table if not exists public\.update_incidents/i],
+  ['support_tickets table', /create table if not exists public\.support_tickets/i],
+  ['RLS for app_releases', /alter table public\.app_releases enable row level security/i],
+  ['RLS for update_incidents', /alter table public\.update_incidents enable row level security/i],
+  ['RLS for support_tickets', /alter table public\.support_tickets enable row level security/i],
+  ['append-only update_incidents grants', /grant select, insert on table public\.update_incidents to authenticated/i],
+  ['append-only support_tickets grants', /grant select, insert on table public\.support_tickets to authenticated/i],
+  ['private incident guard', /create or replace function private\.enforce_update_incident_scope/i],
+  ['private support ticket guard', /create or replace function private\.enforce_support_ticket_scope/i],
+];
+
+for (const [label, pattern] of phase1Requirements) {
+  if (!pattern.test(phase1MigrationSql)) throw new Error(`Missing Phase 1 ${label}`);
+}
+
+if (/user_metadata/i.test(phase1MigrationSql)) {
+  throw new Error('Phase 1 migration must not use user_metadata for authorization');
+}
+if (!/rollback;/i.test(phase1VerificationSql) || !/aclexplode\(coalesce\(p\.proacl/i.test(phase1VerificationSql)) {
+  throw new Error('Phase 1 SQL verification must be transactional and inspect PUBLIC execution');
+}
+
+console.log('Supabase A4 + Phase 1 static security verification passed.');

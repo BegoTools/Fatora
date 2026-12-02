@@ -1,11 +1,17 @@
+import fs from "node:fs"
 import path from "path"
 import react from "@vitejs/plugin-react"
 import { defineConfig } from "vite"
 import { inspectAttr } from 'kimi-plugin-inspect-react'
 
+const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, "./package.json"), "utf8"))
+
 // https://vite.dev/config/
 export default defineConfig(({ mode }) => ({
   base: './',
+  define: {
+    __APP_VERSION__: JSON.stringify(pkg.version),
+  },
   plugins: [...(mode === 'development' ? [inspectAttr()] : []), react()],
   server: {
     port: 3000,

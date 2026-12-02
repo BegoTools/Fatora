@@ -43,3 +43,7 @@ testsprite_tests/tmp/config.json
 
 # Local database backups (never commit raw backups)
 *.bak
+
+# Updater signing keys (never commit private keys)
+*.key
+fatora-updater*

@@ -1,8 +1,15 @@
+import { idbDelete, idbGet, idbSet } from '@/db/idb';
+
 export type PosPaymentMethod = 'cash' | 'card' | 'wallet' | 'credit';
 
 export interface PosSplitTender {
   method: PosPaymentMethod;
   amount: number;
+}
+
+export interface PosSessionScope {
+  teamId?: string | null;
+  userId?: string | null;
 }
 
 export interface SuspendedCartLine {
@@ -23,7 +30,32 @@ export interface SuspendedSale {
   splitTenders?: PosSplitTender[];
 }
 
-const storageKey = 'easy-store.pos.suspended-sales.v1';
+export interface PreUpdatePosDraft extends SuspendedSale {
+  teamId: string | null;
+  userId: string | null;
+  editingInvoiceId?: string | null;
+  collectTargetInvoiceId?: string | null;
+  collectAmount?: string;
+}
+
+const LEGACY_SUSPENDED_KEY = 'easy-store.pos.suspended-sales.v1';
+const SCOPED_SUSPENDED_PREFIX = 'easy-store.pos.suspended-sales.v2';
+const PRE_UPDATE_DRAFT_PREFIX = 'easy-store.pos.pre-update-draft.v1';
+
+function scopeSuffix(scope?: PosSessionScope): string {
+  const team = (scope?.teamId || 'local').trim() || 'local';
+  const user = (scope?.userId || 'anon').trim() || 'anon';
+  return `${team}:${user}`;
+}
+
+export function getSuspendedSalesKey(scope?: PosSessionScope): string {
+  if (!scope || (!scope.teamId && !scope.userId)) return LEGACY_SUSPENDED_KEY;
+  return `${SCOPED_SUSPENDED_PREFIX}:${scopeSuffix(scope)}`;
+}
+
+export function getPreUpdateDraftKey(scope?: PosSessionScope): string {
+  return `${PRE_UPDATE_DRAFT_PREFIX}:${scopeSuffix(scope)}`;
+}
 
 export function roundMoney(value: number): number {
   return Math.round((Number.isFinite(value) ? value : 0) * 100) / 100;
@@ -54,31 +86,180 @@ export function validateSplitTender(
   return { paid, tendered, change };
 }
 
-export function readSuspendedSales(storage: Pick<Storage, 'getItem'> | undefined): SuspendedSale[] {
+function parseSuspendedArray(raw: string | null): SuspendedSale[] {
+  if (!raw) return [];
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter((sale): sale is SuspendedSale => Boolean(sale) && typeof sale === 'object' &&
+    typeof sale.id === 'string' && Array.isArray((sale as SuspendedSale).lines));
+}
+
+export function readSuspendedSales(
+  storage: Pick<Storage, 'getItem'> | undefined,
+  scope?: PosSessionScope,
+): SuspendedSale[] {
   if (!storage) return [];
   try {
-    const parsed: unknown = JSON.parse(storage.getItem(storageKey) ?? '[]');
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter((sale): sale is SuspendedSale => Boolean(sale) && typeof sale === 'object' &&
-      typeof sale.id === 'string' && Array.isArray((sale as SuspendedSale).lines));
+    const key = getSuspendedSalesKey(scope);
+    const scopedRaw = storage.getItem(key);
+    if (scopedRaw !== null) {
+      return parseSuspendedArray(scopedRaw);
+    }
+    if (key !== LEGACY_SUSPENDED_KEY) {
+      return parseSuspendedArray(storage.getItem(LEGACY_SUSPENDED_KEY));
+    }
+    return [];
   } catch {
     return [];
   }
 }
 
-export function writeSuspendedSales(storage: Pick<Storage, 'setItem'> | undefined, sales: SuspendedSale[]): void {
+export function writeSuspendedSales(
+  storage: Pick<Storage, 'setItem' | 'getItem'> | undefined,
+  sales: SuspendedSale[],
+  scope?: PosSessionScope,
+): { ok: true } | { ok: false; error: string } {
+  if (!storage) {
+    return { ok: false, error: 'storage_unavailable' };
+  }
+  const key = getSuspendedSalesKey(scope);
+  const serialized = JSON.stringify(sales);
   try {
-    if (storage) storage.setItem(storageKey, JSON.stringify(sales));
+    storage.setItem(key, serialized);
+    if (typeof storage.getItem === 'function') {
+      const readBack = storage.getItem(key);
+      if (readBack !== serialized) {
+        return { ok: false, error: 'storage_readback_mismatch' };
+      }
+    }
+    return { ok: true };
   } catch {
-    // Suspending is a convenience feature; checkout must not be affected by a
-    // browser that has disabled local storage.
+    return { ok: false, error: 'storage_write_failed' };
   }
 }
 
-export function removeSuspendedSale(storage: Pick<Storage, 'setItem' | 'getItem'> | undefined, id: string): SuspendedSale[] {
-  const remaining = readSuspendedSales(storage).filter(sale => sale.id !== id);
-  writeSuspendedSales(storage, remaining);
+export function removeSuspendedSale(
+  storage: Pick<Storage, 'setItem' | 'getItem'> | undefined,
+  id: string,
+  scope?: PosSessionScope,
+): SuspendedSale[] {
+  const remaining = readSuspendedSales(storage, scope).filter(sale => sale.id !== id);
+  writeSuspendedSales(storage, remaining, scope);
   return remaining;
+}
+
+function validatePreUpdateDraft(draft: PreUpdatePosDraft): boolean {
+  if (!draft || typeof draft !== 'object') return false;
+  if (typeof draft.id !== 'string' || !draft.id.trim()) return false;
+  if (typeof draft.savedAt !== 'string' || !draft.savedAt.trim()) return false;
+  if (!Array.isArray(draft.lines)) return false;
+  for (const line of draft.lines) {
+    if (!line || typeof line.itemId !== 'string' || !line.itemId) return false;
+    if (!Number.isFinite(line.quantity) || line.quantity <= 0) return false;
+    if (!Number.isFinite(line.unitPrice) || line.unitPrice < 0) return false;
+    if (!Number.isFinite(line.discount) || line.discount < 0) return false;
+  }
+  if (!Array.isArray(draft.extraCharges)) return false;
+  for (const ec of draft.extraCharges) {
+    if (!ec || typeof ec.id !== 'string' || !Number.isFinite(ec.amount)) return false;
+  }
+  return true;
+}
+
+export async function savePreUpdatePosDraft(
+  draft: PreUpdatePosDraft,
+  options?: {
+    storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+    writeIdb?: (key: string, value: unknown, strict?: boolean) => Promise<void>;
+    readIdb?: <T>(key: string, strict?: boolean) => Promise<T | null>;
+  },
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (!validatePreUpdateDraft(draft)) {
+    return { ok: false, error: 'invalid_pos_draft' };
+  }
+  const scope: PosSessionScope = { teamId: draft.teamId, userId: draft.userId };
+  const key = getPreUpdateDraftKey(scope);
+  const serialized = JSON.stringify(draft);
+  const writeIdbFn = options?.writeIdb ?? idbSet;
+  const readIdbFn = options?.readIdb ?? idbGet;
+
+  let persistedDurably = false;
+  try {
+    await writeIdbFn(key, draft, true);
+    const verified = await readIdbFn<PreUpdatePosDraft>(key, true);
+    if (verified && verified.id === draft.id && JSON.stringify(verified) === serialized) {
+      persistedDurably = true;
+    }
+  } catch {
+    persistedDurably = false;
+  }
+
+  const storage = options?.storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+  let persistedLocal = false;
+  if (storage) {
+    try {
+      storage.setItem(key, serialized);
+      if (storage.getItem(key) === serialized) {
+        persistedLocal = true;
+      }
+    } catch {
+      persistedLocal = false;
+    }
+  }
+
+  // Require at least IndexedDB durable write when no explicit storage was passed,
+  // or storage readback when running in a storage-only environment.
+  if (!persistedDurably && !(options?.storage && persistedLocal)) {
+    return { ok: false, error: 'draft_save_failed' };
+  }
+  return { ok: true };
+}
+
+export async function readPreUpdatePosDraft(
+  scope?: PosSessionScope,
+  options?: {
+    storage?: Pick<Storage, 'getItem'>;
+    readIdb?: <T>(key: string, strict?: boolean) => Promise<T | null>;
+  },
+): Promise<PreUpdatePosDraft | null> {
+  const key = getPreUpdateDraftKey(scope);
+  const readIdbFn = options?.readIdb ?? idbGet;
+  try {
+    const fromIdb = await readIdbFn<PreUpdatePosDraft>(key, false);
+    if (fromIdb && validatePreUpdateDraft(fromIdb)) {
+      return fromIdb;
+    }
+  } catch {
+    /* fallback to localStorage */
+  }
+  const storage = options?.storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PreUpdatePosDraft;
+    return validatePreUpdateDraft(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function clearPreUpdatePosDraft(
+  scope?: PosSessionScope,
+  options?: {
+    storage?: Pick<Storage, 'removeItem'>;
+    deleteIdb?: (key: string) => Promise<void>;
+  },
+): Promise<void> {
+  const key = getPreUpdateDraftKey(scope);
+  const deleteIdbFn = options?.deleteIdb ?? idbDelete;
+  await deleteIdbFn(key).catch(() => {});
+  const storage = options?.storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+  try {
+    storage?.removeItem?.(key);
+  } catch {
+    /* ignore */
+  }
 }
 
 export interface CheckoutGuard { busy: boolean; }

@@ -888,7 +888,8 @@ export type ModuleId =
   | 'treasury'
   | 'reports'
   | 'hr'
-  | 'settings';
+  | 'settings'
+  | 'support';
 
 export interface NavItem {
   id: ModuleId;

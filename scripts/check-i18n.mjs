@@ -60,12 +60,12 @@ const DYNAMIC_ENUM_SOURCES = [
   { ns: 'purchases', values: ['orders', 'suppliers'] },
   { ns: 'expenses.cat', values: ['office','utilities','salaries','rent','supplies','marketing','maintenance','other','Purchases','Exchange','Returns','Advances'] },
   { ns: 'inventory', values: ['receipt', 'issue', 'damage', 'adjust'] },
-  { ns: 'nav', values: ['dashboard','inventory','sales','customers','returns','exchange','purchases','expenses','treasury','reports','hr','settings'] },
+  { ns: 'nav', values: ['dashboard','inventory','sales','customers','returns','exchange','purchases','expenses','treasury','reports','hr','settings','support'] },
   { ns: 'permissions', values: ['view', 'create', 'edit', 'delete'] },
 ];
 
 // قيم ModuleId — تستخدم في t(`${currentModule}.title`) و t(`${currentModule}.subtitle`)
-const MODULE_IDS = ['dashboard','inventory','sales','customers','returns','exchange','purchases','expenses','treasury','reports','hr','settings'];
+const MODULE_IDS = ['dashboard','inventory','sales','customers','returns','exchange','purchases','expenses','treasury','reports','hr','settings','support'];
 
 // --- 3) المشي في الكود لجمع كل المفاتيح الثابتة المستخدمة ---
 const used = new Set();

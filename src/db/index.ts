@@ -10,7 +10,7 @@
 import type { AppState, CompanySettings, TreasuryAccount, InvoiceDesign } from '@/types';
 import { createInvoiceSpreadsheetTemplate } from '@/components/invoice/invoiceSpreadsheetTemplate';
 import { idbGet, idbSet } from './idb';
-import { loadFromFile, saveToFile, getFileCache, setFileCache, isTauri, clearFileStore, setActiveTeamId, getActiveTeamId } from './fileStore';
+import { loadFromFile, saveToFile, getFileCache, setFileCache, isTauri, clearFileStore, setActiveTeamId, getActiveTeamId, flushDurableLocalState } from './fileStore';
 import { z } from 'zod';
 import { getDefaultWarehouses } from '@/services/warehouse';
 
@@ -152,6 +152,16 @@ export function saveState(state: AppState): void {
   // الكتابة للملف بشكل ذرّي ومتسلسل (fire-and-forget آمن: يُسلسل في طابور)
   void saveToFile(state);
 }
+
+export async function saveStateDurable(
+  state: AppState,
+): Promise<{ ok: true; pendingCloudSync: boolean; verifiedAt: string } | { ok: false; errorCode: string }> {
+  setFileCache(state);
+  await saveToFile(state);
+  return flushDurableLocalState(state);
+}
+
+export { flushDurableLocalState };
 
 // ============================================================
 // التحميل غير المتزامن من طبقة التخزين عند بدء التطبيق.

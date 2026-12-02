@@ -15,7 +15,22 @@ import { buildInvoicePrintHtml } from '@/components/invoice/invoicePrint';
 import { normalizeInvoice } from '@/components/invoice/invoiceModel';
 import { POSShortcutGuide } from '@/components/pos/POSShortcutGuide';
 import { SplitTenderPanel } from '@/components/pos/SplitTenderPanel';
-import { beginCheckout, endCheckout, readSuspendedSales, removeSuspendedSale, validateSplitTender, writeSuspendedSales, type PosSplitTender, type SuspendedSale } from '@/components/pos/posSession';
+import {
+  beginCheckout,
+  clearPreUpdatePosDraft,
+  endCheckout,
+  readPreUpdatePosDraft,
+  readSuspendedSales,
+  removeSuspendedSale,
+  savePreUpdatePosDraft,
+  validateSplitTender,
+  writeSuspendedSales,
+  type PosSessionScope,
+  type PosSplitTender,
+  type PreUpdatePosDraft,
+  type SuspendedSale,
+} from '@/components/pos/posSession';
+import { registerPreUpdateWorkProvider } from '@/services/preUpdateGuard';
 
 type POSView = 'terminal' | 'invoices' | 'customers';
 type PaymentMethod = 'cash' | 'card' | 'wallet' | 'credit';
@@ -57,8 +72,18 @@ export function Sales() {
   const [splitTenders, setSplitTenders] = useState<PosSplitTender[]>([
     { method: 'cash', amount: 0 }, { method: 'card', amount: 0 }, { method: 'wallet', amount: 0 }, { method: 'credit', amount: 0 },
   ]);
-  const [suspendedSales, setSuspendedSales] = useState<SuspendedSale[]>(() => readSuspendedSales(typeof window === 'undefined' ? undefined : window.localStorage));
+  const posSessionScope = useMemo<PosSessionScope>(
+    () => ({ teamId: user?.teamId ?? null, userId: user?.id ?? null }),
+    [user?.teamId, user?.id],
+  );
+  const [suspendedSales, setSuspendedSales] = useState<SuspendedSale[]>(() =>
+    readSuspendedSales(typeof window === 'undefined' ? undefined : window.localStorage, {
+      teamId: user?.teamId ?? null,
+      userId: user?.id ?? null,
+    }),
+  );
   const checkoutGuard = useRef({ busy: false });
+  const preUpdateRestoredRef = useRef(false);
 
   const itemsPerPage = 8;
 
@@ -362,7 +387,16 @@ export function Sales() {
       extraCharges, paymentMethod, amountPaid, splitTenders,
     };
     const next = [...suspendedSales, suspended];
-    writeSuspendedSales(typeof window === 'undefined' ? undefined : window.localStorage, next);
+    const writeResult = writeSuspendedSales(
+      typeof window === 'undefined' ? undefined : window.localStorage,
+      next,
+      posSessionScope,
+    );
+    if (!writeResult.ok) {
+      endCheckout(checkoutGuard.current);
+      toast.error(isRTL ? 'تعذر حفظ الفاتورة المعلقة محليًا. لم يتم مسح السلة.' : 'Could not persist suspended sale locally. Cart was preserved.');
+      return;
+    }
     setSuspendedSales(next);
     clearCart();
     setSelectedCustomer('');
@@ -397,9 +431,161 @@ export function Sales() {
             { method: 'credit', amount: 0 },
           ],
     );
-    setSuspendedSales(removeSuspendedSale(typeof window === 'undefined' ? undefined : window.localStorage, suspended.id));
+    setSuspendedSales(
+      removeSuspendedSale(
+        typeof window === 'undefined' ? undefined : window.localStorage,
+        suspended.id,
+        posSessionScope,
+      ),
+    );
     toast.success(isRTL ? 'تم استئناف الفاتورة.' : 'Sale resumed.');
   };
+
+  const posSnapshotRef = useRef({
+    cart,
+    selectedCustomer,
+    extraCharges,
+    paymentMethod,
+    amountPaid,
+    splitTenders,
+    editingInvoiceId,
+    collectTargetInvoice,
+    collectAmount,
+    showCustomerModal,
+    posSessionScope,
+  });
+  useEffect(() => {
+    posSnapshotRef.current = {
+      cart,
+      selectedCustomer,
+      extraCharges,
+      paymentMethod,
+      amountPaid,
+      splitTenders,
+      editingInvoiceId,
+      collectTargetInvoice,
+      collectAmount,
+      showCustomerModal,
+      posSessionScope,
+    };
+  });
+
+  useEffect(() => {
+    setSuspendedSales(
+      readSuspendedSales(typeof window === 'undefined' ? undefined : window.localStorage, posSessionScope),
+    );
+    preUpdateRestoredRef.current = false;
+  }, [posSessionScope]);
+
+  useEffect(() => {
+    return registerPreUpdateWorkProvider('pos-sales', {
+      inspect: () => {
+        const snap = posSnapshotRef.current;
+        const hasActiveCart = snap.cart.length > 0;
+        const hasUnsavedForm = snap.showCustomerModal;
+        const hasPendingCollection = Boolean(snap.collectTargetInvoice);
+        return {
+          hasOpenWork: hasActiveCart || hasUnsavedForm || hasPendingCollection,
+          hasActiveCart,
+          hasUnsavedForm,
+          hasPendingCollection,
+          checkoutBusy: checkoutGuard.current.busy,
+          summaryKey: hasActiveCart ? 'updates.openWork.posCart' : hasPendingCollection ? 'updates.openWork.collection' : 'updates.openWork.form',
+        };
+      },
+      saveDraft: async () => {
+        const snap = posSnapshotRef.current;
+        if (snap.cart.length === 0 && !snap.collectTargetInvoice) {
+          return { ok: true };
+        }
+        const draftId = generateId('preupd-pos');
+        const draft: PreUpdatePosDraft = {
+          id: draftId,
+          savedAt: new Date().toISOString(),
+          teamId: snap.posSessionScope.teamId ?? null,
+          userId: snap.posSessionScope.userId ?? null,
+          customerId: snap.selectedCustomer,
+          lines: snap.cart.map(line => ({
+            itemId: line.item.id,
+            quantity: line.quantity,
+            unitPrice: line.unitPrice,
+            discount: line.discount,
+          })),
+          extraCharges: snap.extraCharges,
+          paymentMethod: snap.paymentMethod,
+          amountPaid: snap.amountPaid,
+          splitTenders: snap.splitTenders,
+          editingInvoiceId: snap.editingInvoiceId,
+          collectTargetInvoiceId: snap.collectTargetInvoice?.id ?? null,
+          collectAmount: snap.collectAmount,
+        };
+        const result = await savePreUpdatePosDraft(draft);
+        if (!result.ok) {
+          return { ok: false, errorCode: result.error };
+        }
+        return { ok: true, savedDraftId: draftId };
+      },
+    });
+  }, []);
+
+  useEffect(() => {
+    if (preUpdateRestoredRef.current || cart.length > 0 || items.length === 0) return;
+    let cancelled = false;
+    void readPreUpdatePosDraft(posSessionScope).then(draft => {
+      if (cancelled || !draft) return;
+      preUpdateRestoredRef.current = true;
+      if (draft.lines.length > 0) {
+        const restoredLines: CartItem[] = draft.lines.map(line => {
+          const found = items.find(candidate => candidate.id === line.itemId);
+          const fallbackItem: Item = found ?? {
+            id: line.itemId,
+            barcode: '',
+            barcodes: [],
+            subUnits: [],
+            name: line.itemId,
+            nameAr: line.itemId,
+            categoryId: '',
+            unit: '',
+            purchasePrice: 0,
+            salePrice: line.unitPrice,
+            wholesalePrice: 0,
+            stockQuantity: 0,
+            minStockLevel: 0,
+            description: '',
+            isActive: true,
+            createdAt: draft.savedAt,
+          };
+          return {
+            item: fallbackItem,
+            quantity: line.quantity,
+            unitPrice: line.unitPrice,
+            discount: line.discount,
+          };
+        });
+        setCart(restoredLines);
+      }
+      setSelectedCustomer(draft.customerId || '');
+      setExtraCharges(draft.extraCharges || []);
+      setPaymentMethod(draft.paymentMethod || 'cash');
+      setAmountPaid(draft.amountPaid || '');
+      if (draft.splitTenders?.length) {
+        setSplitTenders(draft.splitTenders);
+      }
+      if (draft.editingInvoiceId) {
+        setEditingInvoiceId(draft.editingInvoiceId);
+      }
+      if (draft.collectTargetInvoiceId) {
+        const target = salesInvoices.find(inv => inv.id === draft.collectTargetInvoiceId) ?? null;
+        if (target) {
+          setCollectTargetInvoice(target);
+          setCollectAmount(draft.collectAmount || '');
+        }
+      }
+      void clearPreUpdatePosDraft(posSessionScope);
+      toast.success(isRTL ? 'تمت استعادة مسودة الفاتورة المحفوظة قبل التحديث.' : 'Restored POS draft saved before the update.');
+    });
+    return () => { cancelled = true; };
+  }, [items, salesInvoices, cart.length, posSessionScope, isRTL]);
 
   useEffect(() => {
     // Keep the checkout lock through React's next render. Releasing it in the

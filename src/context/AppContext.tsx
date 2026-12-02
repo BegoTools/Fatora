@@ -2227,6 +2227,8 @@ interface AppContextValue {
   clearToast: () => void;
   readOnly: boolean;
   setReadOnly: (v: boolean) => void;
+  mandatoryUpdateLock: boolean;
+  setMandatoryUpdateLock: (v: boolean) => void;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -2251,16 +2253,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [bootError, setBootError] = useState<string | null>(null);
   const [bootAttempt, setBootAttempt] = useState(0);
   const [readOnly, setReadOnly] = useState(false);
+  const [mandatoryUpdateLock, setMandatoryUpdateLock] = useState(false);
   const loadGenerationRef = useRef(0);
 
-  // غلاف dispatch يمنع إجراءات الكتابة عند انتهاء صلاحية الترخيص (قراءة فقط)
+  // غلاف dispatch يمنع إجراءات الكتابة عند انتهاء صلاحية الترخيص أو فرض تحديث ضروري
   const dispatch: React.Dispatch<Action> = useCallback((action: Action) => {
+    if (mandatoryUpdateLock && !READ_ONLY_ALLOWED_ACTIONS.has(action.type)) {
+      toast.error('يوجد تحديث ضروري مطلوب بعد انتهاء المهلة — يرجى التحديث أو التواصل مع الدعم.');
+      return;
+    }
     if (readOnly && !READ_ONLY_ALLOWED_ACTIONS.has(action.type)) {
       toast.warning('انتهت صلاحية الترخيص — التطبيق في وضع القراءة فقط. جدّد الترخيص لإجراء التعديلات.');
       return;
     }
     rawDispatch(action);
-  }, [readOnly]);
+  }, [mandatoryUpdateLock, readOnly]);
 
   // تحميل الحالة من قاعدة البيانات المحلية/السحابية مع حراسة الهوية والمهلة
   useEffect(() => {
@@ -2370,6 +2377,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     clearToast,
     readOnly,
     setReadOnly,
+    mandatoryUpdateLock,
+    setMandatoryUpdateLock,
   };
 
   if (bootStatus === 'loading') {

@@ -195,6 +195,28 @@ fn cancel_oauth_loopback(state: tauri::State<'_, OAuthLoopbackState>) -> Result<
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppRuntimeInfo {
+    version: String,
+    platform: String,
+    arch: String,
+    install_mode: &'static str,
+    identifier: String,
+}
+
+#[tauri::command]
+fn get_app_runtime_info(app: tauri::AppHandle) -> AppRuntimeInfo {
+    let package_info = app.package_info();
+    AppRuntimeInfo {
+        version: package_info.version.to_string(),
+        platform: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        install_mode: "currentUser",
+        identifier: app.config().identifier.clone(),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -204,12 +226,18 @@ pub fn run() {
             start_oauth_loopback,
             open_external_url,
             await_oauth_loopback,
-            cancel_oauth_loopback
+            cancel_oauth_loopback,
+            get_app_runtime_info
         ])
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_os::init())
         .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
+            #[cfg(desktop)]
+            app.handle()
+                .plugin(tauri_plugin_updater::Builder::new().build())?;
+
             if cfg!(debug_assertions) {
                 app.handle().plugin(
                     tauri_plugin_log::Builder::default()

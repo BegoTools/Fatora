@@ -3,6 +3,7 @@ import { AppProvider, useApp } from '@/context/AppContext';
 import { SyncProvider } from '@/context/SyncContext';
 import { AuthProvider, useAuth } from '@/context/AuthContext';
 import { LicenseProvider, useLicense } from '@/context/LicenseContext';
+import { UpdateProvider, useUpdates } from '@/context/UpdateContext';
 import { Layout } from '@/components/Layout';
 import { Login } from '@/pages/Login';
 import './i18n';
@@ -21,6 +22,7 @@ const Treasury = lazy(() => import('@/pages/Treasury').then(m => ({ default: m.T
 const Reports = lazy(() => import('@/pages/Reports').then(m => ({ default: m.Reports })));
 const HR = lazy(() => import('@/pages/HR').then(m => ({ default: m.HR })));
 const Settings = lazy(() => import('@/pages/Settings').then(m => ({ default: m.Settings })));
+const Support = lazy(() => import('@/pages/Support').then(m => ({ default: m.Support })));
 
 function ModuleRouter() {
   const { state } = useApp();
@@ -39,6 +41,7 @@ function ModuleRouter() {
     case 'reports': return <Reports />;
     case 'hr': return <HR />;
     case 'settings': return <Settings />;
+    case 'support': return <Support />;
     default: return <Dashboard />;
   }
 }
@@ -52,13 +55,19 @@ function LoadingFallback() {
 }
 
 function AppContent() {
-  const { setReadOnly } = useApp();
+  const { setReadOnly, setMandatoryUpdateLock } = useApp();
   const { info } = useLicense();
+  const { mandatoryBlocked } = useUpdates();
 
   // مزامنة حالة القراءة فقط مع حالة الترخيص
   useEffect(() => {
     setReadOnly(Boolean(info?.isReadOnly));
   }, [info, setReadOnly]);
+
+  // حظر العمليات الجديدة عند انتهاء مهلة التحديث الضروري
+  useEffect(() => {
+    setMandatoryUpdateLock(mandatoryBlocked);
+  }, [mandatoryBlocked, setMandatoryUpdateLock]);
 
   return (
     <Layout>
@@ -66,6 +75,15 @@ function AppContent() {
         <ModuleRouter />
       </Suspense>
     </Layout>
+  );
+}
+
+function AppWithUpdates() {
+  const { setModule } = useApp();
+  return (
+    <UpdateProvider onNavigateToSupport={() => setModule('support')}>
+      <AppContent />
+    </UpdateProvider>
   );
 }
 
@@ -88,7 +106,7 @@ function AuthGate() {
     <AppProvider>
       <SyncProvider>
         <LicenseProvider>
-          <AppContent />
+          <AppWithUpdates />
         </LicenseProvider>
       </SyncProvider>
     </AppProvider>

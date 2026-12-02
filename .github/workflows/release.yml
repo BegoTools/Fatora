@@ -1,0 +1,261 @@
+name: Approved Windows Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Release action (publish or yank)
+        required: true
+        default: publish
+        type: choice
+        options:
+          - publish
+          - yank
+      commit_sha:
+        description: Exact commit SHA from main to build and release
+        required: true
+        type: string
+      version:
+        description: Product SemVer version (must match package.json & tauri.conf.json)
+        required: true
+        type: string
+      channel:
+        description: Release distribution channel
+        required: true
+        default: stable
+        type: choice
+        options:
+          - stable
+          - beta
+      update_type:
+        description: Update urgency policy
+        required: true
+        default: normal
+        type: choice
+        options:
+          - normal
+          - mandatory
+      min_compatible_version:
+        description: Minimum compatible version when update_type is mandatory
+        required: false
+        default: ''
+        type: string
+      deadline_utc:
+        description: Mandatory enforcement UTC timestamp (ISO-8601, e.g. 2026-12-06T00:00:00Z)
+        required: false
+        default: ''
+        type: string
+      title_ar:
+        description: Arabic release title
+        required: true
+        type: string
+      title_en:
+        description: English release title
+        required: true
+        type: string
+      features_ar:
+        description: Arabic features (pipe or newline separated)
+        required: true
+        type: string
+      features_en:
+        description: English features (pipe or newline separated)
+        required: true
+        type: string
+      fixes_ar:
+        description: Arabic fixes (pipe or newline separated)
+        required: false
+        default: ''
+        type: string
+      fixes_en:
+        description: English fixes (pipe or newline separated)
+        required: false
+        default: ''
+        type: string
+      support_url:
+        description: Public support URL shown if update fails
+        required: false
+        default: 'https://github.com/BegoTools/Fatora-Releases/issues'
+        type: string
+      support_contact:
+        description: Temporary support contact string shown in app
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    env:
+      RELEASES_REPO: ${{ vars.RELEASES_REPO || 'BegoTools/Fatora-Releases' }}
+    steps:
+      - name: Checkout exact approved commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit_sha }}
+
+      - name: Validate commit SHA and SemVer version parity
+        shell: pwsh
+        run: |
+          if ('${{ inputs.commit_sha }}' -notmatch '^[0-9a-fA-F]{7,40}$') {
+            throw "commit_sha must be a valid git SHA"
+          }
+          node scripts/release-tools.mjs --check-version '${{ inputs.version }}'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatiniki/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run quality gate before build
+        if: inputs.action == 'publish'
+        run: |
+          npm run check:i18n
+          npm run lint
+          npm run typecheck
+          npm test
+          npm run verify:supabase:security
+
+      - name: Build signed Windows NSIS installer and updater signature
+        if: inputs.action == 'publish'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY }}
+          VITE_UPDATE_MANIFEST_URL: https://raw.githubusercontent.com/${{ env.RELEASES_REPO }}/main/channels/${{ inputs.channel }}/catalog.json
+        run: npx tauri build --ci
+
+      - name: Clone public releases repository
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+        run: |
+          gh repo clone "${{ env.RELEASES_REPO }}" releases-repo
+
+      - name: Prepare manifests and verify immutability
+        if: inputs.action == 'publish'
+        shell: pwsh
+        run: |
+          $version = '${{ inputs.version }}'
+          $channel = '${{ inputs.channel }}'
+          $repo = '${{ env.RELEASES_REPO }}'
+          $installer = "src-tauri/target/release/bundle/nsis/Fatora_${version}_x64-setup.exe"
+          $sig = "${installer}.sig"
+          if (-not (Test-Path $installer)) { throw "Missing installer: $installer" }
+          if (-not (Test-Path $sig)) { throw "Missing updater signature: $sig" }
+
+          $existingCatalog = "releases-repo/channels/$channel/catalog.json"
+          $downloadUrl = "https://github.com/$repo/releases/download/v$version/Fatora_${version}_x64-setup.exe"
+
+          $cmdArgs = @(
+            "scripts/release-tools.mjs",
+            "--generate-manifests",
+            "--version", $version,
+            "--commit", '${{ github.sha }}',
+            "--channel", $channel,
+            "--update-type", '${{ inputs.update_type }}',
+            "--download-url", $downloadUrl,
+            "--installer", $installer,
+            "--signature", $sig,
+            "--out-dir", "staging-release",
+            "--title-ar", '${{ inputs.title_ar }}',
+            "--title-en", '${{ inputs.title_en }}',
+            "--features-ar", '${{ inputs.features_ar }}',
+            "--features-en", '${{ inputs.features_en }}',
+            "--fixes-ar", '${{ inputs.fixes_ar }}',
+            "--fixes-en", '${{ inputs.fixes_en }}',
+            "--support-url", '${{ inputs.support_url }}',
+            "--support-contact", '${{ inputs.support_contact }}'
+          )
+          if ('${{ inputs.min_compatible_version }}') {
+            $cmdArgs += @("--min-compatible-version", '${{ inputs.min_compatible_version }}')
+          }
+          if ('${{ inputs.deadline_utc }}') {
+            $cmdArgs += @("--deadline-utc", '${{ inputs.deadline_utc }}')
+          }
+          if (Test-Path $existingCatalog) {
+            $cmdArgs += @("--existing-catalog", $existingCatalog)
+          }
+          node @cmdArgs
+
+      - name: Upload versioned assets to public GitHub Release
+        if: inputs.action == 'publish'
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+        shell: pwsh
+        run: |
+          $version = '${{ inputs.version }}'
+          $tag = "v$version"
+          $repo = '${{ env.RELEASES_REPO }}'
+          $installer = "src-tauri/target/release/bundle/nsis/Fatora_${version}_x64-setup.exe"
+          $sig = "${installer}.sig"
+          $record = "staging-release/release-record.json"
+
+          $exists = gh release view $tag --repo $repo 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            $tmpDir = "existing-release-check"
+            New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+            gh release download $tag --repo $repo -p "release-record.json" -D $tmpDir
+            node -e "
+              import('./scripts/release-tools.mjs').then(async m => {
+                const fs = await import('node:fs/promises');
+                const existing = JSON.parse(await fs.readFile('$tmpDir/release-record.json', 'utf8'));
+                const candidate = JSON.parse(await fs.readFile('$record', 'utf8'));
+                const res = m.evaluateIdempotentPublish({ existingRecord: existing, candidateRecord: candidate });
+                console.log(JSON.stringify(res));
+              });
+            "
+          } else {
+            gh release create $tag $installer $sig $record --repo $repo --title "Fatora $version" --notes '${{ inputs.title_en }} / ${{ inputs.title_ar }}'
+          }
+
+      - name: Verify public unauthenticated HTTPS downloads before updating channel pointer
+        if: inputs.action == 'publish'
+        shell: pwsh
+        run: |
+          $version = '${{ inputs.version }}'
+          $repo = '${{ env.RELEASES_REPO }}'
+          $record = Get-Content "staging-release/release-record.json" -Raw | ConvertFrom-Json
+          $sigUrl = "https://github.com/$repo/releases/download/v$version/Fatora_${version}_x64-setup.exe.sig"
+          node scripts/release-tools.mjs --verify-download `
+            --url $record.artifact.url `
+            --sha256 $record.artifact.sha256 `
+            --size $record.artifact.sizeBytes `
+            --signature-url $sigUrl `
+            --expected-signature $record.artifact.signature
+
+      - name: Update channel latest pointer and release audit log
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+        shell: pwsh
+        run: |
+          $channel = '${{ inputs.channel }}'
+          $version = '${{ inputs.version }}'
+          New-Item -ItemType Directory -Force -Path "releases-repo/channels/$channel" | Out-Null
+          if ('${{ inputs.action }}' -eq 'publish') {
+            Copy-Item "staging-release/latest.json" "releases-repo/channels/$channel/latest.json" -Force
+            Copy-Item "staging-release/catalog.json" "releases-repo/channels/$channel/catalog.json" -Force
+          } else {
+            node scripts/release-tools.mjs --yank --version $version --channel $channel --catalog "releases-repo/channels/$channel/catalog.json" --latest-out "releases-repo/channels/$channel/latest.json"
+          }
+          Push-Location releases-repo
+          git config user.name "fatora-release-bot"
+          git config user.email "release-bot@users.noreply.github.com"
+          git add "channels/$channel/"
+          git commit -m "release($channel): ${{ inputs.action }} Fatora $version"
+          git push origin main
+          Pop-Location

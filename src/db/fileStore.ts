@@ -11,6 +11,32 @@ let writeQueue: Promise<void> = Promise.resolve();
 let isWritePending = false;
 let pendingGeneration = 0;
 
+export interface LocalSaveStatus {
+  ok: boolean;
+  generation: number;
+  savedAt: string | null;
+  errorCode: string | null;
+  pendingCloudSync: boolean;
+}
+
+let lastLocalSaveStatus: LocalSaveStatus = {
+  ok: true,
+  generation: 0,
+  savedAt: null,
+  errorCode: null,
+  pendingCloudSync: false,
+};
+
+export function getLastLocalSaveStatus(): LocalSaveStatus {
+  return { ...lastLocalSaveStatus };
+}
+
+function emitStorageWriteError(code: string): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('storage-write-error', { detail: { code } }));
+  }
+}
+
 function stateKey(teamId: string | null | undefined): string {
   return `state:${teamId || 'local'}`;
 }
@@ -285,9 +311,19 @@ export function saveToFile(state: AppState, expectedTeamId?: string | null): Pro
           [stateKey(scopedTeamId), currentState],
           [pendingKey(scopedTeamId), true],
         ], true);
+        lastLocalSaveStatus = {
+          ok: true,
+          generation: writeGeneration,
+          savedAt: new Date().toISOString(),
+          errorCode: null,
+          pendingCloudSync: true,
+        };
 
         const user = await getCurrentUser();
-        if (!user || !user.teamId) return;
+        if (!user || !user.teamId) {
+          lastLocalSaveStatus.pendingCloudSync = false;
+          return;
+        }
 
         // Cross-tenant safety: never push another tenant's payload into the signed-in team.
         if (scopedTeamId && scopedTeamId !== user.teamId) {
@@ -308,6 +344,10 @@ export function saveToFile(state: AppState, expectedTeamId?: string | null): Pro
           // Only clear dirty flag if no newer local mutation arrived while uploading.
           if (pendingGeneration === writeGeneration) {
             await idbSetMany([[pendingKey(teamId), false]]);
+            lastLocalSaveStatus = {
+              ...lastLocalSaveStatus,
+              pendingCloudSync: false,
+            };
           }
           emitSyncStatus('success');
         } else if (outcome === 'conflict') {
@@ -318,6 +358,14 @@ export function saveToFile(state: AppState, expectedTeamId?: string | null): Pro
         }
       } catch (err) {
         console.error('fileStore: failed to save:', err);
+        lastLocalSaveStatus = {
+          ok: false,
+          generation: writeGeneration,
+          savedAt: null,
+          errorCode: 'durable_save_failed',
+          pendingCloudSync: true,
+        };
+        emitStorageWriteError('durable_save_failed');
         await idbSetMany([[pendingKey(scopedTeamId), true]]);
         emitSyncStatus('error');
       }
@@ -326,6 +374,55 @@ export function saveToFile(state: AppState, expectedTeamId?: string | null): Pro
     return run;
   }
   return writeQueue;
+}
+
+export async function flushDurableLocalState(
+  stateOverride?: AppState,
+  expectedTeamId?: string | null,
+): Promise<{ ok: true; pendingCloudSync: boolean; verifiedAt: string } | { ok: false; errorCode: string }> {
+  await writeQueue.catch(() => { /* continue to explicit durable verification */ });
+  const user = await getCurrentUser().catch(() => null);
+  const scopedTeamId = expectedTeamId !== undefined ? expectedTeamId : (activeTeamId ?? user?.teamId ?? null);
+  const snapshot = stateOverride ?? fileCache;
+  if (!snapshot) {
+    return { ok: true, pendingCloudSync: false, verifiedAt: new Date().toISOString() };
+  }
+
+  try {
+    const existingPending = await idbGet<boolean>(pendingKey(scopedTeamId));
+    const pendingFlag = Boolean(existingPending || hasUnsyncedConflict || lastLocalSaveStatus.pendingCloudSync);
+    await idbSetMany(
+      [
+        [stateKey(scopedTeamId), snapshot],
+        [pendingKey(scopedTeamId), pendingFlag],
+      ],
+      true,
+    );
+    const verified = await idbGet<AppState>(stateKey(scopedTeamId), true);
+    if (!verified || typeof verified !== 'object') {
+      throw new Error('Durable readback verification returned empty state');
+    }
+    const verifiedAt = new Date().toISOString();
+    lastLocalSaveStatus = {
+      ok: true,
+      generation: pendingGeneration,
+      savedAt: verifiedAt,
+      errorCode: null,
+      pendingCloudSync: pendingFlag,
+    };
+    return { ok: true, pendingCloudSync: pendingFlag, verifiedAt };
+  } catch (err) {
+    console.error('flushDurableLocalState failed:', err);
+    lastLocalSaveStatus = {
+      ok: false,
+      generation: pendingGeneration,
+      savedAt: null,
+      errorCode: 'durable_save_failed',
+      pendingCloudSync: true,
+    };
+    emitStorageWriteError('durable_save_failed');
+    return { ok: false, errorCode: 'durable_save_failed' };
+  }
 }
 
 export async function clearFileStore(teamId?: string | null): Promise<void> {
