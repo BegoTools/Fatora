@@ -332,7 +332,7 @@ function parseCliArgs(argv) {
     if (!token.startsWith('--')) continue;
     const key = token.slice(2);
     const next = argv[i + 1];
-    if (!next || next.startsWith('--')) {
+    if (next === undefined || next.startsWith('--')) {
       args[key] = true;
     } else {
       args[key] = next;

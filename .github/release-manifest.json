@@ -1,0 +1,15 @@
+{
+  "version": "1.0.1",
+  "channel": "stable",
+  "update_type": "normal",
+  "min_compatible_version": "",
+  "deadline_utc": "",
+  "title_ar": "تحديث قنوات الدعم والتواصل المباشر",
+  "title_en": "Support Channels & Updater Improvements",
+  "features_ar": "إضافة أزرار التواصل المباشر عبر تيليجرام وواتساب وجيميل | إضافة رمز QR للتيليجرام في صفحة الدعم | إرسال بلاغات الدعم داخل التطبيق تلقائيًا إلى Gmail المالك",
+  "features_en": "Added direct Telegram, WhatsApp, and Gmail owner support channels | Added scannable Telegram QR code in Support | Automatic Gmail forwarding for in-app support tickets",
+  "fixes_ar": "تحسين رسالة التحقق من التحديثات عند عدم توفر كتالوج منشور بعد",
+  "fixes_en": "Improved update check error clarity when no release catalog is published yet",
+  "support_url": "https://t.me/ahmed_mabrouk10",
+  "support_contact": "ahmed.mabrouk.dev@gmail.com | Telegram: @ahmed_mabrouk10"
+}

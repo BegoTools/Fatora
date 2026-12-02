@@ -1,6 +1,9 @@
 name: Approved Windows Release
 
 on:
+  push:
+    tags:
+      - 'v*.*.*'
   workflow_dispatch:
     inputs:
       action:
@@ -94,15 +97,107 @@ jobs:
       - name: Checkout exact approved commit
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.commit_sha }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.commit_sha || github.sha }}
+
+      - name: Resolve release parameters
+        id: params
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+          IN_ACTION: ${{ inputs.action }}
+          IN_COMMIT_SHA: ${{ inputs.commit_sha }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_CHANNEL: ${{ inputs.channel }}
+          IN_UPDATE_TYPE: ${{ inputs.update_type }}
+          IN_MIN_COMPAT: ${{ inputs.min_compatible_version }}
+          IN_DEADLINE: ${{ inputs.deadline_utc }}
+          IN_TITLE_AR: ${{ inputs.title_ar }}
+          IN_TITLE_EN: ${{ inputs.title_en }}
+          IN_FEATURES_AR: ${{ inputs.features_ar }}
+          IN_FEATURES_EN: ${{ inputs.features_en }}
+          IN_FIXES_AR: ${{ inputs.fixes_ar }}
+          IN_FIXES_EN: ${{ inputs.fixes_en }}
+          IN_SUPPORT_URL: ${{ inputs.support_url }}
+          IN_SUPPORT_CONTACT: ${{ inputs.support_contact }}
+        run: |
+          $emit = {
+            param([string]$Name, [string]$Value)
+            $delim = "EOF_$([Guid]::NewGuid().ToString('N'))"
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "$Name<<$delim" -Encoding utf8
+            Add-Content -Path $env:GITHUB_OUTPUT -Value ([string]$Value) -Encoding utf8
+            Add-Content -Path $env:GITHUB_OUTPUT -Value $delim -Encoding utf8
+          }
+
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            $action = $env:IN_ACTION
+            $commitSha = $env:IN_COMMIT_SHA
+            $version = $env:IN_VERSION
+            $channel = if ($env:IN_CHANNEL) { $env:IN_CHANNEL } else { 'stable' }
+            $updateType = if ($env:IN_UPDATE_TYPE) { $env:IN_UPDATE_TYPE } else { 'normal' }
+            $minCompat = $env:IN_MIN_COMPAT
+            $deadline = $env:IN_DEADLINE
+            $titleAr = $env:IN_TITLE_AR
+            $titleEn = $env:IN_TITLE_EN
+            $featuresAr = $env:IN_FEATURES_AR
+            $featuresEn = $env:IN_FEATURES_EN
+            $fixesAr = $env:IN_FIXES_AR
+            $fixesEn = $env:IN_FIXES_EN
+            $supportUrl = if ($env:IN_SUPPORT_URL) { $env:IN_SUPPORT_URL } else { 'https://github.com/BegoTools/BegoTools-Fatora-Releases/issues' }
+            $supportContact = $env:IN_SUPPORT_CONTACT
+          } else {
+            if (-not (Test-Path '.github/release-manifest.json')) {
+              throw 'Missing .github/release-manifest.json for tag release'
+            }
+            $m = Get-Content '.github/release-manifest.json' -Raw -Encoding utf8 | ConvertFrom-Json
+            $tagVer = $env:REF_NAME -replace '^v', ''
+            if ([string]$m.version -ne $tagVer) {
+              throw "Tag version ($tagVer) does not match .github/release-manifest.json version ($($m.version))"
+            }
+            $action = 'publish'
+            $commitSha = $env:GITHUB_SHA_VAL
+            $version = [string]$m.version
+            $channel = if ($m.channel) { [string]$m.channel } else { 'stable' }
+            $updateType = if ($m.update_type) { [string]$m.update_type } else { 'normal' }
+            $minCompat = [string]$m.min_compatible_version
+            $deadline = [string]$m.deadline_utc
+            $titleAr = [string]$m.title_ar
+            $titleEn = [string]$m.title_en
+            $featuresAr = [string]$m.features_ar
+            $featuresEn = [string]$m.features_en
+            $fixesAr = [string]$m.fixes_ar
+            $fixesEn = [string]$m.fixes_en
+            $supportUrl = if ($m.support_url) { [string]$m.support_url } else { 'https://github.com/BegoTools/BegoTools-Fatora-Releases/issues' }
+            $supportContact = [string]$m.support_contact
+          }
+
+          & $emit 'action' $action
+          & $emit 'commit_sha' $commitSha
+          & $emit 'version' $version
+          & $emit 'channel' $channel
+          & $emit 'update_type' $updateType
+          & $emit 'min_compatible_version' $minCompat
+          & $emit 'deadline_utc' $deadline
+          & $emit 'title_ar' $titleAr
+          & $emit 'title_en' $titleEn
+          & $emit 'features_ar' $featuresAr
+          & $emit 'features_en' $featuresEn
+          & $emit 'fixes_ar' $fixesAr
+          & $emit 'fixes_en' $fixesEn
+          & $emit 'support_url' $supportUrl
+          & $emit 'support_contact' $supportContact
 
       - name: Validate commit SHA and SemVer version parity
         shell: pwsh
+        env:
+          REL_COMMIT_SHA: ${{ steps.params.outputs.commit_sha }}
+          REL_VERSION: ${{ steps.params.outputs.version }}
         run: |
-          if ('${{ inputs.commit_sha }}' -notmatch '^[0-9a-fA-F]{7,40}$') {
+          if ($env:REL_COMMIT_SHA -notmatch '^[0-9a-fA-F]{7,40}$') {
             throw "commit_sha must be a valid git SHA"
           }
-          node scripts/release-tools.mjs --check-version '${{ inputs.version }}'
+          node scripts/release-tools.mjs --check-version $env:REL_VERSION
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -122,7 +217,7 @@ jobs:
         run: npm ci
 
       - name: Run quality gate before build
-        if: inputs.action == 'publish'
+        if: steps.params.outputs.action == 'publish'
         run: |
           npm run check:i18n
           npm run lint
@@ -131,28 +226,45 @@ jobs:
           npm run verify:supabase:security
 
       - name: Build signed Windows NSIS installer and updater signature
-        if: inputs.action == 'publish'
+        if: steps.params.outputs.action == 'publish'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY }}
-          VITE_UPDATE_MANIFEST_URL: https://raw.githubusercontent.com/${{ env.RELEASES_REPO }}/main/channels/${{ inputs.channel }}/catalog.json
+          VITE_UPDATE_MANIFEST_URL: https://raw.githubusercontent.com/${{ env.RELEASES_REPO }}/main/channels/${{ steps.params.outputs.channel }}/catalog.json
         run: npx tauri build --ci
 
       - name: Clone public releases repository
         env:
           GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
-        run: |
-          gh repo clone "${{ env.RELEASES_REPO }}" releases-repo
-
-      - name: Prepare manifests and verify immutability
-        if: inputs.action == 'publish'
         shell: pwsh
         run: |
-          $version = '${{ inputs.version }}'
-          $channel = '${{ inputs.channel }}'
-          $repo = '${{ env.RELEASES_REPO }}'
+          gh auth setup-git
+          gh repo clone $env:RELEASES_REPO releases-repo
+
+      - name: Prepare manifests and verify immutability
+        if: steps.params.outputs.action == 'publish'
+        shell: pwsh
+        env:
+          REL_COMMIT_SHA: ${{ steps.params.outputs.commit_sha }}
+          REL_VERSION: ${{ steps.params.outputs.version }}
+          REL_CHANNEL: ${{ steps.params.outputs.channel }}
+          REL_UPDATE_TYPE: ${{ steps.params.outputs.update_type }}
+          REL_MIN_COMPAT: ${{ steps.params.outputs.min_compatible_version }}
+          REL_DEADLINE: ${{ steps.params.outputs.deadline_utc }}
+          REL_TITLE_AR: ${{ steps.params.outputs.title_ar }}
+          REL_TITLE_EN: ${{ steps.params.outputs.title_en }}
+          REL_FEATURES_AR: ${{ steps.params.outputs.features_ar }}
+          REL_FEATURES_EN: ${{ steps.params.outputs.features_en }}
+          REL_FIXES_AR: ${{ steps.params.outputs.fixes_ar }}
+          REL_FIXES_EN: ${{ steps.params.outputs.fixes_en }}
+          REL_SUPPORT_URL: ${{ steps.params.outputs.support_url }}
+          REL_SUPPORT_CONTACT: ${{ steps.params.outputs.support_contact }}
+        run: |
+          $version = $env:REL_VERSION
+          $channel = $env:REL_CHANNEL
+          $repo = $env:RELEASES_REPO
           $installer = "src-tauri/target/release/bundle/nsis/Fatora_${version}_x64-setup.exe"
           $sig = "${installer}.sig"
           if (-not (Test-Path $installer)) { throw "Missing installer: $installer" }
@@ -165,27 +277,35 @@ jobs:
             "scripts/release-tools.mjs",
             "--generate-manifests",
             "--version", $version,
-            "--commit", '${{ github.sha }}',
+            "--commit", $env:REL_COMMIT_SHA,
             "--channel", $channel,
-            "--update-type", '${{ inputs.update_type }}',
+            "--update-type", $env:REL_UPDATE_TYPE,
             "--download-url", $downloadUrl,
             "--installer", $installer,
             "--signature", $sig,
             "--out-dir", "staging-release",
-            "--title-ar", '${{ inputs.title_ar }}',
-            "--title-en", '${{ inputs.title_en }}',
-            "--features-ar", '${{ inputs.features_ar }}',
-            "--features-en", '${{ inputs.features_en }}',
-            "--fixes-ar", '${{ inputs.fixes_ar }}',
-            "--fixes-en", '${{ inputs.fixes_en }}',
-            "--support-url", '${{ inputs.support_url }}',
-            "--support-contact", '${{ inputs.support_contact }}'
+            "--title-ar", $env:REL_TITLE_AR,
+            "--title-en", $env:REL_TITLE_EN,
+            "--features-ar", $env:REL_FEATURES_AR,
+            "--features-en", $env:REL_FEATURES_EN
           )
-          if ('${{ inputs.min_compatible_version }}') {
-            $cmdArgs += @("--min-compatible-version", '${{ inputs.min_compatible_version }}')
+          if ($env:REL_FIXES_AR) {
+            $cmdArgs += @("--fixes-ar", $env:REL_FIXES_AR)
           }
-          if ('${{ inputs.deadline_utc }}') {
-            $cmdArgs += @("--deadline-utc", '${{ inputs.deadline_utc }}')
+          if ($env:REL_FIXES_EN) {
+            $cmdArgs += @("--fixes-en", $env:REL_FIXES_EN)
+          }
+          if ($env:REL_SUPPORT_URL) {
+            $cmdArgs += @("--support-url", $env:REL_SUPPORT_URL)
+          }
+          if ($env:REL_SUPPORT_CONTACT) {
+            $cmdArgs += @("--support-contact", $env:REL_SUPPORT_CONTACT)
+          }
+          if ($env:REL_MIN_COMPAT) {
+            $cmdArgs += @("--min-compatible-version", $env:REL_MIN_COMPAT)
+          }
+          if ($env:REL_DEADLINE) {
+            $cmdArgs += @("--deadline-utc", $env:REL_DEADLINE)
           }
           if (Test-Path $existingCatalog) {
             $cmdArgs += @("--existing-catalog", $existingCatalog)
@@ -193,20 +313,28 @@ jobs:
           node @cmdArgs
 
       - name: Upload versioned assets to public GitHub Release
-        if: inputs.action == 'publish'
+        if: steps.params.outputs.action == 'publish'
         env:
           GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+          REL_VERSION: ${{ steps.params.outputs.version }}
+          REL_TITLE_AR: ${{ steps.params.outputs.title_ar }}
+          REL_TITLE_EN: ${{ steps.params.outputs.title_en }}
         shell: pwsh
         run: |
-          $version = '${{ inputs.version }}'
+          $version = $env:REL_VERSION
           $tag = "v$version"
-          $repo = '${{ env.RELEASES_REPO }}'
+          $repo = $env:RELEASES_REPO
           $installer = "src-tauri/target/release/bundle/nsis/Fatora_${version}_x64-setup.exe"
           $sig = "${installer}.sig"
           $record = "staging-release/release-record.json"
 
-          $exists = gh release view $tag --repo $repo 2>$null
-          if ($LASTEXITCODE -eq 0) {
+          $prevPref = $PSNativeCommandUseErrorActionPreference
+          $PSNativeCommandUseErrorActionPreference = $false
+          gh release view $tag --repo $repo 2>$null | Out-Null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $PSNativeCommandUseErrorActionPreference = $prevPref
+
+          if ($releaseExists) {
             $tmpDir = "existing-release-check"
             New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
             gh release download $tag --repo $repo -p "release-record.json" -D $tmpDir
@@ -220,15 +348,18 @@ jobs:
               });
             "
           } else {
-            gh release create $tag $installer $sig $record --repo $repo --title "Fatora $version" --notes '${{ inputs.title_en }} / ${{ inputs.title_ar }}'
+            $notes = "$($env:REL_TITLE_EN) / $($env:REL_TITLE_AR)"
+            gh release create $tag $installer $sig $record --repo $repo --title "Fatora $version" --notes $notes
           }
 
       - name: Verify public unauthenticated HTTPS downloads before updating channel pointer
-        if: inputs.action == 'publish'
+        if: steps.params.outputs.action == 'publish'
+        env:
+          REL_VERSION: ${{ steps.params.outputs.version }}
         shell: pwsh
         run: |
-          $version = '${{ inputs.version }}'
-          $repo = '${{ env.RELEASES_REPO }}'
+          $version = $env:REL_VERSION
+          $repo = $env:RELEASES_REPO
           $record = Get-Content "staging-release/release-record.json" -Raw | ConvertFrom-Json
           $sigUrl = "https://github.com/$repo/releases/download/v$version/Fatora_${version}_x64-setup.exe.sig"
           node scripts/release-tools.mjs --verify-download `
@@ -241,12 +372,16 @@ jobs:
       - name: Update channel latest pointer and release audit log
         env:
           GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+          REL_ACTION: ${{ steps.params.outputs.action }}
+          REL_VERSION: ${{ steps.params.outputs.version }}
+          REL_CHANNEL: ${{ steps.params.outputs.channel }}
         shell: pwsh
         run: |
-          $channel = '${{ inputs.channel }}'
-          $version = '${{ inputs.version }}'
+          $channel = $env:REL_CHANNEL
+          $version = $env:REL_VERSION
+          $action = $env:REL_ACTION
           New-Item -ItemType Directory -Force -Path "releases-repo/channels/$channel" | Out-Null
-          if ('${{ inputs.action }}' -eq 'publish') {
+          if ($action -eq 'publish') {
             Copy-Item "staging-release/latest.json" "releases-repo/channels/$channel/latest.json" -Force
             Copy-Item "staging-release/catalog.json" "releases-repo/channels/$channel/catalog.json" -Force
           } else {
@@ -257,6 +392,11 @@ jobs:
           git config user.name "fatora-release-bot"
           git config user.email "release-bot@users.noreply.github.com"
           git add "channels/$channel/"
-          git commit -m "release($channel): ${{ inputs.action }} Fatora $version"
-          git push -u origin main
+          if (git status --porcelain) {
+            git commit -m "release($channel): $action Fatora $version"
+            gh auth setup-git
+            git push -u origin main
+          } else {
+            Write-Output "Channel files already up to date; skipping commit."
+          }
           Pop-Location
