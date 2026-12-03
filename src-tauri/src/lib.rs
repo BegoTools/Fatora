@@ -217,6 +217,11 @@ fn get_app_runtime_info(app: tauri::AppHandle) -> AppRuntimeInfo {
     }
 }
 
+#[tauri::command]
+fn force_close_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.destroy().map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -227,7 +232,8 @@ pub fn run() {
             open_external_url,
             await_oauth_loopback,
             cancel_oauth_loopback,
-            get_app_runtime_info
+            get_app_runtime_info,
+            force_close_window
         ])
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_os::init())

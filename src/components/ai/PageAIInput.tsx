@@ -1,9 +1,11 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { toast } from 'sonner';
 import { Bot, Send, Loader2, X, CheckCircle, Pencil, Trash2 } from 'lucide-react';
 import { aiManager } from '@/services/ai';
 import { buildAIContext } from '@/services/ai/context';
 import { executeActionPlan } from '@/services/ai/actions';
+import { exportGeneratedAIReports } from '@/services/ai/reportExport';
 import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { AI_PERMISSIONS, ACTION_LABELS } from '@/types/ai';
@@ -16,7 +18,7 @@ interface PageAIInputProps {
 export function PageAIInput({ contextType }: PageAIInputProps) {
   const { i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
-  const { state, dispatch } = useApp();
+  const { state, dispatch, readOnly, mandatoryUpdateLock } = useApp();
   const { user, can } = useAuth();
 
   const [input, setInput] = useState('');
@@ -37,24 +39,28 @@ export function PageAIInput({ contextType }: PageAIInputProps) {
     setPendingPlan(null);
 
     try {
-      const context = buildAIContext(state.data, { can, branchId: state.data.activeBranchId });
+      const context = buildAIContext(state.data, {
+        can,
+        branchId: state.data.activeBranchId,
+        currentModule: state.ui.currentModule,
+      });
       const aiResponse = await aiManager.sendMessage(msg, context, state.data);
 
       if (aiResponse.type === 'plan' && aiResponse.plan) {
         const plan = aiResponse.plan;
-        const forbidden = plan.actions.filter(a => !allowedActions.includes(a.type));
+        const forbidden = plan.actions.filter((a) => !allowedActions.includes(a.type));
         if (forbidden.length > 0) {
           setResponse({
             text: isRTL
-              ? `⚠️ ليس لديك صلاحية لتنفيذ هذا الإجراء.`
-              : `⚠️ You don't have permission for this action.`,
+              ? '⚠️ ليس لديك صلاحية لتنفيذ هذا الإجراء.'
+              : '⚠️ You don\'t have permission for this action.',
           });
           setLoading(false);
           return;
         }
         setPendingPlan(plan);
         setResponse({
-          text: isRTL ? (plan.summaryAr || plan.summary) : plan.summary,
+          text: isRTL ? plan.summaryAr || plan.summary : plan.summary,
         });
       } else if (aiResponse.type === 'error') {
         setResponse({
@@ -64,20 +70,33 @@ export function PageAIInput({ contextType }: PageAIInputProps) {
         });
       } else {
         setResponse({
-          text: isRTL ? (aiResponse.messageAr || aiResponse.message) : aiResponse.message,
+          text: isRTL ? aiResponse.messageAr || aiResponse.message : aiResponse.message,
         });
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : (isRTL ? 'حدث خطأ. يرجى المحاولة مرة أخرى.' : 'An error occurred.');
+      const msgText = err instanceof Error ? err.message : isRTL ? 'حدث خطأ. يرجى المحاولة مرة أخرى.' : 'An error occurred.';
       setResponse({
-        text: isRTL ? `⚠️ ${msg}` : `⚠️ ${msg}`,
+        text: isRTL ? `⚠️ ${msgText}` : `⚠️ ${msgText}`,
       });
     }
     setLoading(false);
   };
 
-  const confirmPlan = () => {
+  const confirmPlan = async () => {
     if (!pendingPlan) return;
+    const mutating = pendingPlan.actions.some(
+      (a) => a.type !== 'NAVIGATE' && a.type !== 'GENERATE_REPORT',
+    );
+    if (mutating && (readOnly || mandatoryUpdateLock)) {
+      setResponse({
+        text: isRTL
+          ? '⚠️ التطبيق في وضع القراءة فقط حاليًا ولا يمكن تنفيذ عمليات تعديل.'
+          : '⚠️ Application is in read-only mode.',
+      });
+      setPendingPlan(null);
+      return;
+    }
+
     const { results, navigate } = executeActionPlan(
       pendingPlan.actions,
       (action) => dispatch(action as never),
@@ -85,8 +104,26 @@ export function PageAIInput({ contextType }: PageAIInputProps) {
       can,
     );
     if (navigate) {
-      dispatch({ type: 'SET_MODULE', payload: navigate as 'dashboard' | 'inventory' | 'sales' | 'purchases' | 'treasury' | 'reports' | 'hr' | 'settings' });
+      dispatch({
+        type: 'SET_MODULE',
+        payload: navigate as
+          | 'dashboard'
+          | 'inventory'
+          | 'sales'
+          | 'purchases'
+          | 'treasury'
+          | 'reports'
+          | 'hr'
+          | 'settings'
+          | 'support',
+      });
     }
+
+    const exportedCount = await exportGeneratedAIReports(results, state.data);
+    if (exportedCount > 0) {
+      toast.success(isRTL ? 'تم تصدير التقرير إلى ملف Excel بنجاح.' : 'Report exported to Excel.');
+    }
+
     const lines = results.map((r, i) => `${r.success ? '✅' : '❌'} ${i + 1}. ${r.message}`).join('\n');
     setResponse({ text: lines });
     setPendingPlan(null);
@@ -94,7 +131,7 @@ export function PageAIInput({ contextType }: PageAIInputProps) {
 
   const editPlan = () => {
     if (!pendingPlan) return;
-    setInput(isRTL ? (pendingPlan.summaryAr || pendingPlan.summary) : pendingPlan.summary);
+    setInput(isRTL ? pendingPlan.summaryAr || pendingPlan.summary : pendingPlan.summary);
     setResponse({
       text: isRTL
         ? '✏️ عدّل طلبك ثم أرسله من جديد.'
@@ -128,14 +165,16 @@ export function PageAIInput({ contextType }: PageAIInputProps) {
         <input
           type="text"
           value={input}
-          onChange={e => setInput(e.target.value)}
-          onKeyDown={e => { if (e.key === 'Enter') handleSubmit(); }}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') void handleSubmit();
+          }}
           placeholder={isRTL ? 'اسأل أو اطلب أمراً...' : 'Ask or command...'}
           className="flex-1 px-3 py-2 bg-muted/50 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent"
           disabled={loading}
         />
         <button
-          onClick={handleSubmit}
+          onClick={() => void handleSubmit()}
           disabled={loading || !input.trim()}
           className="p-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
         >
@@ -156,17 +195,21 @@ export function PageAIInput({ contextType }: PageAIInputProps) {
               <ol className={`mt-2 space-y-1.5 ${isRTL ? 'text-right' : 'text-left'}`}>
                 {pendingPlan.actions.map((a, i) => (
                   <li key={i} className="flex items-start gap-2 text-xs">
-                    <span className="flex-shrink-0 w-5 h-5 rounded-full bg-primary/15 text-primary flex items-center justify-center font-semibold">{i + 1}</span>
+                    <span className="flex-shrink-0 w-5 h-5 rounded-full bg-primary/15 text-primary flex items-center justify-center font-semibold">
+                      {i + 1}
+                    </span>
                     <span className="flex-1">
-                      <span className="font-medium">{isRTL ? ACTION_LABELS[a.type].ar : ACTION_LABELS[a.type].en}: </span>
-                      {isRTL ? (a.messageAr || a.message) : a.message}
+                      <span className="font-medium">
+                        {(isRTL ? ACTION_LABELS[a.type]?.ar : ACTION_LABELS[a.type]?.en) || a.type}:{' '}
+                      </span>
+                      {isRTL ? a.messageAr || a.message : a.message}
                     </span>
                   </li>
                 ))}
               </ol>
               <div className={`flex flex-wrap gap-2 mt-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
                 <button
-                  onClick={confirmPlan}
+                  onClick={() => void confirmPlan()}
                   className="flex items-center gap-1 px-3 py-1.5 bg-green-600 text-white rounded-lg text-xs font-medium hover:bg-green-700"
                 >
                   <CheckCircle size={14} />

@@ -901,11 +901,15 @@ export interface NavItem {
 
 // ============================================================
 // واجهة مزود الذكاء الاصطناعي (AI Provider Interface)
-// تسمح بتبديل مزود الخدمة (Gemini, OpenAI, Claude...) بسهولة
+// تسمح بتبديل مزود الخدمة عبر بوابة Fatora متعددة المزودين
 // ============================================================
 export interface AIProvider {
   name: string;
-  generateResponse(prompt: string, context?: string): Promise<string>;
+  generateResponse(
+    prompt: string,
+    context?: string,
+    image?: { base64: string; mimeType: string },
+  ): Promise<string>;
   isAvailable(): boolean;
 }
 

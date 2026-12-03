@@ -77,4 +77,29 @@ describe('parseLocally', () => {
     expect(result!.action!.data.salary).toBe(3000);
     expect(result!.action!.data.jobTitle).toBe('محاسب');
   });
+
+  it('parses Arabic report generation requests', () => {
+    const salesReport = parseLocally('اعمل تقرير المبيعات', getDefaultState());
+    expect(salesReport).not.toBeNull();
+    expect(salesReport!.action!.type).toBe('GENERATE_REPORT');
+    expect(salesReport!.action!.data.reportType).toBe('sales');
+
+    const invReport = parseLocally('استخرج تقرير المخزون', getDefaultState());
+    expect(invReport).not.toBeNull();
+    expect(invReport!.action!.type).toBe('GENERATE_REPORT');
+    expect(invReport!.action!.data.reportType).toBe('inventory');
+
+    const debtReport = parseLocally('تقرير ديون العملاء', getDefaultState());
+    expect(debtReport).not.toBeNull();
+    expect(debtReport!.action!.type).toBe('GENERATE_REPORT');
+    expect(debtReport!.action!.data.reportType).toBe('customer_debts');
+  });
+
+  it('parses colloquial Arabic item creation with ضيف صنف', () => {
+    const result = parseLocally('ضيف صنف شاي العروسة بسعر 25 كمية 10', getDefaultState());
+    expect(result).not.toBeNull();
+    expect(result!.action!.type).toBe('ADD_ITEM');
+    expect(result!.action!.data.salePrice).toBe(25);
+    expect(result!.action!.data.stockQuantity).toBe(10);
+  });
 });

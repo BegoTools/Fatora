@@ -2,12 +2,13 @@ import { saveFile } from '@/services/saveFile';
 import { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
-import { Save, Upload, Download, RotateCcw, Building2, Globe, Database, Users, Shield, X, Plus, Trash2, Sparkles, Eye, EyeOff, Lock, Pencil, ReceiptText, Image as ImageIcon, Store, DollarSign, RefreshCw, GripVertical, Cloud } from 'lucide-react';
+import { Save, Upload, Download, RotateCcw, Building2, Globe, Database, Users, Shield, X, Plus, Trash2, Sparkles, Lock, Pencil, ReceiptText, Image as ImageIcon, Store, DollarSign, RefreshCw, GripVertical, Cloud } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { resetToZero, exportState, importState } from '@/db';
 import { restoreSignedBackup } from '@/db/backup';
-import { GeminiProvider } from '@/services/ai/gemini';
+import { getPlatformAdminStatus } from '@/services/ai/providers';
+import { PlatformAdminAIPanel } from '@/components/settings/PlatformAdminAIPanel';
 import * as authService from '@/services/auth';
 import * as rolesService from '@/services/roles';
 import type { User, UserRole, InvoiceDesign, InvoiceLayoutSettings, InvoiceSectionId, InvoiceCustomField } from '@/types';
@@ -83,27 +84,21 @@ export function Settings() {
     refreshUsers();
   }, []);
 
-  const [apiKey, setApiKey] = useState('');
-  const [showApiKey, setShowApiKey] = useState(false);
-  const [apiStatus, setApiStatus] = useState<'idle' | 'saved' | 'cleared'>('idle');
+  const [isPlatformAdmin, setIsPlatformAdmin] = useState(false);
 
   useEffect(() => {
-    setApiKey(localStorage.getItem('easy_store_gemini_key') || '');
-  }, []);
-
-  const handleSaveApiKey = () => {
-    const key = apiKey.trim();
-    if (key) {
-      GeminiProvider.saveApiKey(key);
-      setApiStatus('saved');
-    }
-  };
-
-  const handleClearApiKey = () => {
-    GeminiProvider.clearApiKey();
-    setApiKey('');
-    setApiStatus('cleared');
-  };
+    let active = true;
+    void getPlatformAdminStatus().then((status) => {
+      if (!active) return;
+      setIsPlatformAdmin(status);
+      if (!status && tab === 'ai') {
+        setTab('company');
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [currentUser?.id, tab]);
 
   const handleSaveCompany = () => {
     dispatch({ type: 'UPDATE_COMPANY', payload: companyForm });
@@ -196,7 +191,7 @@ export function Settings() {
   const handleExport = async () => {
     if (!canEditSettings) { toast.error(t('settings.errForbidden')); return; }
     const data = exportState();
-    const fileName = `easy_store_backup_${new Date().toISOString().split('T')[0]}.json`;
+    const fileName = `fatora_backup_${new Date().toISOString().split('T')[0]}.json`;
     const blob = new Blob([data], { type: 'application/json' });
     if (await saveFile(blob, fileName)) toast.success(t('settings.backupSuccess'));
   };
@@ -216,7 +211,7 @@ export function Settings() {
     try {
       const parsed = JSON.parse(importText);
       // دعم ملفات .esbak الموقعة (غلاف يحتوي state) — تحقق من التوقيع ثم فك الغلاف
-      if (parsed && typeof parsed === 'object' && parsed.app === 'easy-store-erp' && parsed.signature && parsed.state) {
+      if (parsed && typeof parsed === 'object' && (parsed.app === 'easy-store-erp' || parsed.app === 'fatora') && parsed.signature && parsed.state) {
         const restored = await restoreSignedBackup(importText);
         if (!restored.ok) { toast.error(restored.error); return; }
         payload = JSON.stringify(restored.state);
@@ -394,7 +389,7 @@ export function Settings() {
     ...(canDesignInvoice ? [{ id: 'invoice', label: t('settings.invoiceDesigner'), icon: <ReceiptText size={16} /> }] : []),
     ...(canManageUsers ? [{ id: 'users', label: t('settings.users'), icon: <Users size={16} /> }] : []),
     ...(canEditUsers ? [{ id: 'roles', label: t('settings.roles'), icon: <Shield size={16} /> }] : []),
-    { id: 'ai', label: t('settings.ai'), icon: <Sparkles size={16} /> },
+    ...(isPlatformAdmin ? [{ id: 'ai', label: t('settings.ai'), icon: <Sparkles size={16} /> }] : []),
     { id: 'language', label: t('settings.language'), icon: <Globe size={16} /> },
     { id: 'backup', label: t('settings.backup'), icon: <Database size={16} /> },
     { id: 'sync', label: isRTL ? 'تخزين سحابي' : 'Cloud Sync', icon: <Cloud size={16} /> },
@@ -662,63 +657,8 @@ export function Settings() {
         </div>
       )}
 
-      {/* AI Settings */}
-      {tab === 'ai' && (
-        <div className="bg-card rounded-xl border border-border p-6 max-w-2xl">
-          <h3 className="text-lg font-semibold text-foreground mb-4">{t('settings.ai')}</h3>
-          <p className="text-sm text-muted-foreground mb-4">{t('settings.aiDesc')}</p>
-          <div className="space-y-4">
-            <div>
-              <label className="block text-xs font-medium text-muted-foreground mb-1">{t('settings.geminiApiKey')}</label>
-              <div className="flex gap-2">
-                <input
-                  type={showApiKey ? 'text' : 'password'}
-                  value={apiKey}
-                  onChange={e => setApiKey(e.target.value)}
-                  placeholder={isRTL ? "تم تحميل مفتاح النظام تلقائياً وبأمان" : "System API key loaded automatically & securely"}
-                  className="flex-1 px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary font-mono"
-                />
-                <button
-                  onClick={() => setShowApiKey(v => !v)}
-                  className="p-2 border border-border rounded-lg hover:bg-accent text-muted-foreground"
-                >
-                  {showApiKey ? <EyeOff size={16} /> : <Eye size={16} />}
-                </button>
-              </div>
-            </div>
-            <div className={`flex gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
-              <button onClick={handleSaveApiKey} className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90">
-                <Save size={16} /> {t('settings.saveApiKey')}
-              </button>
-              <button onClick={handleClearApiKey} className="flex items-center gap-2 px-4 py-2 border border-border rounded-lg text-sm font-medium hover:bg-accent text-muted-foreground">
-                <X size={16} /> {t('settings.clearApiKey')}
-              </button>
-            </div>
-            {apiStatus === 'saved' && (
-              <p className="text-sm text-emerald-600 dark:text-emerald-400">{t('settings.apiKeySaved')}</p>
-            )}
-            {apiStatus === 'cleared' && (
-              <p className="text-sm text-amber-600 dark:text-amber-400">{t('settings.apiKeyCleared')}</p>
-            )}
-            <div className="bg-muted/50 rounded-lg p-3 text-xs text-muted-foreground space-y-1">
-              <p>{t('settings.aiProvider')}: <span className="font-medium text-foreground">Google Gemini</span></p>
-              <p>{t('settings.aiModel')}: <span className="font-medium text-foreground">gemini-2.5-flash</span></p>
-              <p>
-                {isRTL ? 'حالة مفتاح الخدمة:' : 'API Key Status:'}{' '}
-                {apiKey.trim() ? (
-                  <span className="font-medium text-emerald-600 dark:text-emerald-400">
-                    {isRTL ? 'مفتاح مخصص نشط' : 'Custom key active'}
-                  </span>
-                ) : (
-                  <span className="font-medium text-emerald-600 dark:text-emerald-400">
-                    {isRTL ? 'مفتاح النظام المدمج نشط وآمن 🔒' : 'System key active & secure 🔒'}
-                  </span>
-                )}
-              </p>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* AI Settings (Platform Admin Only) */}
+      {tab === 'ai' && isPlatformAdmin && <PlatformAdminAIPanel />}
 
       {/* Account Security */}
       {tab === 'account' && (

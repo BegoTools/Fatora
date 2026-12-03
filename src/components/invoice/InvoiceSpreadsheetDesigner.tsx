@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ChangeEvent, type PointerEve
 import { AlignCenter, AlignLeft, AlignRight, Bold, ClipboardPaste, Copy, Italic, Merge, Minus, Plus, QrCode, Redo2, RotateCcw, Scissors, TableCellsMerge, Trash2, Type, Undo2, Upload } from 'lucide-react';
 import { toast } from 'sonner';
 import type { CompanySettings, InvoiceDesign, InvoiceSheetCell, InvoiceSheetCellStyle, InvoiceSpreadsheetLayout } from '@/types';
-import { GeminiProvider } from '@/services/ai/gemini';
+import { aiManager } from '@/services/ai';
 import type { NormalizedInvoice } from './invoiceModel';
 import { formatMoney } from './invoiceModel';
 import { createInvoiceSpreadsheetTemplate, getInvoiceItemsPerPage, importInvoicePdfTemplate, importInvoiceSpreadsheetTemplate, isInvoiceSummaryCell, mapInvoiceItemRange, parseAiInvoiceSpreadsheetTemplate } from './invoiceSpreadsheetTemplate';
@@ -294,12 +294,7 @@ export function InvoiceSpreadsheetDesigner({ value, onChange }: DesignerProps) {
   const analyzePdfWithAi = async () => {
     if (!pendingPdf) return;
     if (!visionConsentRef.current) {
-      toast.warning('أكد موافقتك الصريحة قبل إرسال الملف إلى Gemini.');
-      return;
-    }
-    const provider = new GeminiProvider();
-    if (!provider.isAvailable()) {
-      setAiImportError('أضف مفتاح Gemini API من الإعدادات أولًا لاستخدام التحليل البصري.');
+      toast.warning('أكد موافقتك الصريحة قبل إرسال الملف إلى المساعد الذكي.');
       return;
     }
     if (pendingPdf.size > MAX_PDF_TEMPLATE_BYTES) {
@@ -319,11 +314,11 @@ export function InvoiceSpreadsheetDesigner({ value, onChange }: DesignerProps) {
       // before the PDF leaves the device. The user can uncheck or cancel
       // while FileReader is preparing the data URL.
       if (!visionConsentRef.current) {
-        toast.info('تم إلغاء الموافقة؛ لم يُرسل الملف إلى Gemini.');
+        toast.info('تم إلغاء الموافقة؛ لم يُرسل الملف إلى المساعد الذكي.');
         return;
       }
       const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
-      const response = await provider.analyzeInvoiceTemplate(base64, pendingPdf.type || 'application/pdf');
+      const response = await aiManager.analyzeInvoiceTemplate(base64, pendingPdf.type || 'application/pdf');
       const imported = parseAiInvoiceSpreadsheetTemplate(response);
       stageTemplateImport({ source: 'Vision', name: pendingPdf.name, layout: imported });
       clearPendingPdf();
@@ -469,8 +464,8 @@ export function InvoiceSpreadsheetDesigner({ value, onChange }: DesignerProps) {
       </div>
     </section>}
     {pendingPdf && pdfPreviewUrl && <div className="border-b border-slate-300 bg-white p-3">
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600"><span>معاينة محلية: {pendingPdf.name} — راجع الصفحة الأولى قبل استبدال القالب.</span><div className="flex flex-wrap gap-2"><button type="button" onClick={() => void importPdf()} className="rounded bg-blue-700 px-3 py-1.5 text-white hover:bg-blue-800">تحويل محلي إلى مسودة</button><button type="button" disabled={aiImporting || !visionConsent} onClick={() => void analyzePdfWithAi()} className="rounded bg-violet-700 px-3 py-1.5 text-white hover:bg-violet-800 disabled:opacity-50">{aiImporting ? 'جارٍ التحليل…' : 'تحليل بصري بالـAI (يرسل إلى Google)'}</button><button type="button" onClick={clearPendingPdf} className="rounded border border-slate-300 px-3 py-1.5 hover:bg-slate-50">إلغاء</button></div></div>
-      <label className="mb-2 flex items-start gap-2 text-[11px] text-amber-800"><input aria-label="الموافقة على إرسال ملف PDF إلى Gemini" type="checkbox" checked={visionConsent} onChange={event => { visionConsentRef.current = event.target.checked; setVisionConsent(event.target.checked); }} className="mt-0.5" /><span>أوافق صراحةً على إرسال ملف PDF هذا إلى Google Gemini للتحليل البصري. التحويل المحلي لا يرسل أي ملف، والنتيجة لا تستبدل القالب إلا بعد المعاينة والتطبيق.</span></label>
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600"><span>معاينة محلية: {pendingPdf.name} — راجع الصفحة الأولى قبل استبدال القالب.</span><div className="flex flex-wrap gap-2"><button type="button" onClick={() => void importPdf()} className="rounded bg-blue-700 px-3 py-1.5 text-white hover:bg-blue-800">تحويل محلي إلى مسودة</button><button type="button" disabled={aiImporting || !visionConsent} onClick={() => void analyzePdfWithAi()} className="rounded bg-violet-700 px-3 py-1.5 text-white hover:bg-violet-800 disabled:opacity-50">{aiImporting ? 'جارٍ التحليل…' : 'تحليل بصري بالمساعد الذكي'}</button><button type="button" onClick={clearPendingPdf} className="rounded border border-slate-300 px-3 py-1.5 hover:bg-slate-50">إلغاء</button></div></div>
+      <label className="mb-2 flex items-start gap-2 text-[11px] text-amber-800"><input aria-label="الموافقة على إرسال ملف PDF إلى المساعد الذكي" type="checkbox" checked={visionConsent} onChange={event => { visionConsentRef.current = event.target.checked; setVisionConsent(event.target.checked); }} className="mt-0.5" /><span>أوافق صراحةً على إرسال ملف PDF هذا إلى خدمة التحليل البصري. التحويل المحلي لا يرسل أي ملف، والنتيجة لا تستبدل القالب إلا بعد المعاينة والتطبيق.</span></label>
       {aiImportError && <p role="alert" className="mb-2 rounded bg-red-50 px-2 py-1 text-xs text-red-700">{aiImportError}</p>}
       <object data={pdfPreviewUrl} type="application/pdf" aria-label="معاينة ملف PDF" className="h-64 w-full rounded border border-slate-300 bg-slate-50">يتعذر عرض المعاينة في هذا الجهاز، لكن يمكنك تحويل PDF أو إلغاؤه.</object>
     </div>}
@@ -490,7 +485,7 @@ export function InvoiceSpreadsheetDesigner({ value, onChange }: DesignerProps) {
         })}</div>)}</div>
       </div>
     </div>
-    <p className="border-t border-slate-300 bg-white px-3 py-2 text-[11px] text-slate-500">استورد Excel أو حوّل الصفحة الأولى من PDF إلى مسودة قابلة للتحرير محليًا. لتجهيز قالب حر: حدد صفوف الأصناف وخمسة أعمدة (كود، اسم، كمية، سعر، إجمالي) ثم اضغط «جدول أصناف»؛ لا يخمّن التطبيق النطاق أو يستبدله تلقائيًا. أضف صورة (شعار/ختم/توقيع) أو QR ثابتًا إلى الخلية المحددة؛ الحد 1 ميجابايت للصورة و1024 حرفًا لـQR. PDF النصي يحافظ على مواضع النص تقريبًا؛ أما PDF الممسوح فيمكن تحليله اختياريًا عبر Gemini بعد الموافقة الصريحة وإضافة المفتاح. انقر لتحديد خلية واكتب في شريط الخلية أو انقر مرتين للكتابة داخلها. يدعم المحرر التراجع/الإعادة والنسخ/القص/اللصق ومسح المحتوى عبر الأزرار أو اختصارات Ctrl، وCtrl+A وCtrl+B وCtrl+I والأسهم وTab وEnter/F2.</p>
+    <p className="border-t border-slate-300 bg-white px-3 py-2 text-[11px] text-slate-500">استورد Excel أو حوّل الصفحة الأولى من PDF إلى مسودة قابلة للتحرير محليًا. لتجهيز قالب حر: حدد صفوف الأصناف وخمسة أعمدة (كود، اسم، كمية، سعر، إجمالي) ثم اضغط «جدول أصناف»؛ لا يخمّن التطبيق النطاق أو يستبدله تلقائيًا. أضف صورة (شعار/ختم/توقيع) أو QR ثابتًا إلى الخلية المحددة؛ الحد 1 ميجابايت للصورة و1024 حرفًا لـQR. PDF النصي يحافظ على مواضع النص تقريبًا؛ أما PDF الممسوح فيمكن تحليله اختياريًا عبر المساعد الذكي بعد الموافقة الصريحة. انقر لتحديد خلية واكتب في شريط الخلية أو انقر مرتين للكتابة داخلها. يدعم المحرر التراجع/الإعادة والنسخ/القص/اللصق ومسح المحتوى عبر الأزرار أو اختصارات Ctrl، وCtrl+A وCtrl+B وCtrl+I والأسهم وTab وEnter/F2.</p>
   </div>;
 }
 

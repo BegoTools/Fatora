@@ -1,11 +1,17 @@
-import { Suspense, lazy, useEffect } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { toast } from 'sonner';
 import { AppProvider, useApp } from '@/context/AppContext';
 import { SyncProvider } from '@/context/SyncContext';
 import { AuthProvider, useAuth } from '@/context/AuthContext';
 import { LicenseProvider, useLicense } from '@/context/LicenseContext';
 import { UpdateProvider, useUpdates } from '@/context/UpdateContext';
 import { Layout } from '@/components/Layout';
+import { CloseBackupModal } from '@/components/backup/CloseBackupModal';
 import { Login } from '@/pages/Login';
+import { createSignedBackup } from '@/db/backup';
+import { flushDurableLocalState, isTauri } from '@/db/fileStore';
+import { saveFile } from '@/services/saveFile';
 import './i18n';
 import './App.css';
 
@@ -55,9 +61,19 @@ function LoadingFallback() {
 }
 
 function AppContent() {
-  const { setReadOnly, setMandatoryUpdateLock } = useApp();
+  const { t } = useTranslation();
+  const { state, setReadOnly, setMandatoryUpdateLock } = useApp();
   const { info } = useLicense();
-  const { mandatoryBlocked } = useUpdates();
+  const { mandatoryBlocked, status: updateStatus } = useUpdates();
+
+  const [closePromptOpen, setClosePromptOpen] = useState(false);
+  const [closingBackupBusy, setClosingBackupBusy] = useState(false);
+  const allowCloseRef = useRef(false);
+  const updateStatusRef = useRef(updateStatus);
+
+  useEffect(() => {
+    updateStatusRef.current = updateStatus;
+  }, [updateStatus]);
 
   // مزامنة حالة القراءة فقط مع حالة الترخيص
   useEffect(() => {
@@ -69,11 +85,104 @@ function AppContent() {
     setMandatoryUpdateLock(mandatoryBlocked);
   }, [mandatoryBlocked, setMandatoryUpdateLock]);
 
+  const forceCloseAppWindow = useCallback(async () => {
+    allowCloseRef.current = true;
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('force_close_window');
+      return;
+    } catch {
+      /* fallback below */
+    }
+    try {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      await getCurrentWindow().destroy();
+    } catch {
+      window.close();
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | undefined;
+    let mounted = true;
+
+    void import('@tauri-apps/api/window')
+      .then(({ getCurrentWindow }) =>
+        getCurrentWindow().onCloseRequested((event) => {
+          if (allowCloseRef.current || updateStatusRef.current === 'ready_to_restart') {
+            return;
+          }
+          event.preventDefault();
+          if (mounted) {
+            setClosePromptOpen(true);
+          }
+        }),
+      )
+      .then((fn) => {
+        if (!mounted) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {
+        /* ignore outside desktop */
+      });
+
+    return () => {
+      mounted = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const handleBackupAndClose = useCallback(async () => {
+    if (closingBackupBusy) return;
+    setClosingBackupBusy(true);
+    try {
+      const signed = await createSignedBackup(state.data);
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      const saved = await saveFile(
+        new Blob([signed], { type: 'application/json' }),
+        `fatora_backup_${stamp}.json`,
+      );
+      if (!saved) {
+        setClosingBackupBusy(false);
+        return;
+      }
+      await flushDurableLocalState().catch(() => {});
+      toast.success(t('closeBackup.savedToast'));
+      setClosePromptOpen(false);
+      await forceCloseAppWindow();
+    } catch {
+      setClosingBackupBusy(false);
+    }
+  }, [closingBackupBusy, forceCloseAppWindow, state.data, t]);
+
+  const handleDeclineAndClose = useCallback(async () => {
+    if (closingBackupBusy) return;
+    await flushDurableLocalState().catch(() => {});
+    setClosePromptOpen(false);
+    await forceCloseAppWindow();
+  }, [closingBackupBusy, forceCloseAppWindow]);
+
+  const handleCancelStay = useCallback(() => {
+    if (closingBackupBusy) return;
+    setClosePromptOpen(false);
+  }, [closingBackupBusy]);
+
   return (
     <Layout>
       <Suspense fallback={<LoadingFallback />}>
         <ModuleRouter />
       </Suspense>
+      <CloseBackupModal
+        isOpen={closePromptOpen}
+        saving={closingBackupBusy}
+        onBackupAndClose={handleBackupAndClose}
+        onDeclineAndClose={handleDeclineAndClose}
+        onCancelStay={handleCancelStay}
+      />
     </Layout>
   );
 }

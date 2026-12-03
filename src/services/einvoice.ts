@@ -58,7 +58,7 @@ export async function simulateEInvoicePackage(
   const invoiceHash = await computeSHA256(rawData);
 
   const qrCodeBase64 = generateTaxQr({
-    sellerName: company.nameAr || company.name || 'Easy Store',
+    sellerName: company.nameAr || company.name || 'Fatora',
     vatNumber: company.taxId || '300000000000003',
     timestamp: invoice.createdAt,
     totalInclTax: invoice.total,

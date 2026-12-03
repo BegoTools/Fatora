@@ -80,7 +80,7 @@ export async function restoreSignedBackup(json: string): Promise<{ ok: true; sta
     return { ok: false, error: 'ملف غير صالح (JSON تالف)' };
   }
   // دعم ملف .esbak موقّع أو ملف JSON خام للحالة
-  if (parsed && typeof parsed === 'object' && (parsed as BackupEnvelope).app === 'easy-store-erp' && (parsed as BackupEnvelope).signature) {
+  if (parsed && typeof parsed === 'object' && ((parsed as BackupEnvelope).app === 'easy-store-erp' || (parsed as { app?: string }).app === 'fatora') && (parsed as BackupEnvelope).signature) {
     const env = parsed as BackupEnvelope;
     const expected = await sign(JSON.stringify(env.state));
     if (expected !== env.signature) {

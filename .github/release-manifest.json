@@ -1,15 +1,15 @@
 {
-  "version": "1.0.1",
+  "version": "1.0.2",
   "channel": "stable",
   "update_type": "normal",
   "min_compatible_version": "",
   "deadline_utc": "",
-  "title_ar": "تحديث قنوات الدعم والتواصل المباشر",
-  "title_en": "Support Channels & Updater Improvements",
-  "features_ar": "إضافة أزرار التواصل المباشر عبر تيليجرام وواتساب وجيميل | إضافة رمز QR للتيليجرام في صفحة الدعم | إرسال بلاغات الدعم داخل التطبيق تلقائيًا إلى Gmail المالك",
-  "features_en": "Added direct Telegram, WhatsApp, and Gmail owner support channels | Added scannable Telegram QR code in Support | Automatic Gmail forwarding for in-app support tickets",
-  "fixes_ar": "تحسين رسالة التحقق من التحديثات عند عدم توفر كتالوج منشور بعد",
-  "fixes_en": "Improved update check error clarity when no release catalog is published yet",
+  "title_ar": "تحديث دردشة الدعم الفني، المساعد الذكي متعدد النماذج، والنسخ الاحتياطي عند الإغلاق",
+  "title_en": "Live Support Chat, Multi-Provider AI Assistant & Close Backup Reminder",
+  "features_ar": "إضافة محادثة دعم فني مباشرة داخل التطبيق مع مزامنة البريد وحدود استخدام آمنة | دعم أكثر من مزود ذكاء اصطناعي وإضافة رفع الصور ولقطات الشاشة للمساعد الذكي | تفعيل إنشاء وتصدير التقارير وإضافة الأصناف عبر المساعد الذكي مع تدريب شامل على نظام Fatora | إضافة نافذة تذكير بالنسخ الاحتياطي المحلي لمدة 60 ثانية قبل إغلاق التطبيق",
+  "features_en": "Added live in-app Technical Support chat with email sync and rate limits | Multi-provider AI Assistant with screenshot/image upload support | Live Excel report generation, smart item creation, and full Fatora knowledge base | Added 60-second local database backup reminder modal on app close",
+  "fixes_ar": "استبدال جميع عبارات صاحب/مالك التطبيق بعبارة الدعم الفني في كامل الواجهة | إخفاء إعدادات مفاتيح الذكاء الاصطناعي عن المستخدمين وتعزيز أمان المساعد الذكي لمنع تعديل السجلات الموجودة",
+  "fixes_en": "Unified all support labels to Technical Support across the application | Restricted AI provider settings to platform administration and hardened AI actions against modifying existing records",
   "support_url": "https://t.me/ahmed_mabrouk10",
   "support_contact": "ahmed.mabrouk.dev@gmail.com | Telegram: @ahmed_mabrouk10"
 }

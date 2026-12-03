@@ -1,9 +1,10 @@
 import type { AIProvider, AppState } from '@/types';
 import { getDefaultState } from '@/db';
-import { GeminiProvider } from './gemini';
+import { GatewayAIProvider } from './providers';
+import { buildFatoraSystemPrompt } from './knowledge';
 import { PERMISSION_MODULES, normalizePermissions } from '@/types/permissions';
 import type { RolePermissions } from '@/types/permissions';
-import type { AIResponse, AIAction } from '@/types/ai';
+import type { AIResponse, AIAction, AIImageAttachment } from '@/types/ai';
 import { parseLocally, handleOfflineQuery } from './localParser';
 
 export type AssistantType =
@@ -16,8 +17,10 @@ export type AssistantType =
   | 'treasury';
 
 const ACTION_SYSTEM_PROMPT = `
-You are an AI assistant for Easy Store ERP, a store management system.
-You can answer questions AND perform real actions in the system on the user's behalf.
+You are the AI Assistant for **Fatora (فاتورة)**, a professional retail and inventory ERP system.
+You can answer questions, analyze screenshots of Fatora, generate reports, AND perform safe creation actions in Fatora on the user's behalf.
+
+${buildFatoraSystemPrompt()}
 
 ## CRITICAL FORMAT RULES (MUST FOLLOW):
 - You MUST respond with ONLY a single valid JSON object.
@@ -27,39 +30,41 @@ You can answer questions AND perform real actions in the system on the user's be
 - Always respond in the SAME language as the user's message (Arabic user => Arabic messages).
 
 ## Response Types:
-1. QUESTION (info/advice only, no changes needed):
+1. QUESTION (info/advice/screenshot diagnosis only, no changes needed):
    {"type":"question","message":"English answer","messageAr":"إجابة بالعربية"}
 
-2. PLAN (the user asked you to DO something — ALWAYS use this for any create/add/update/navigate request).
+2. PLAN (the user asked you to DO something — ALWAYS use this for any create/add/report/navigate request).
    A plan contains one OR MORE ordered steps that will be executed together after the user approves:
    {"type":"plan","summary":"Short English summary","summaryAr":"ملخص قصير بالعربية","actions":[
      {"type":"ACTION_TYPE","data":{...},"message":"Step description EN","messageAr":"وصف الخطوة بالعربية"}
    ]}
 
-3. ERROR (cannot do it):
+3. ERROR (cannot do it or violates security policy):
    {"type":"error","message":"...","messageAr":"..."}
 
 ## IMPORTANT BEHAVIOR:
-- When the user describes a purchase (e.g. "I bought 50 phones, purchase price 10, sale price 12"), you MUST create a single CREATE_PURCHASE action. The system AUTOMATICALLY creates the item if it does not exist AND increases the stock quantity in inventory — you do NOT need a separate ADD_ITEM step, but you MAY include one first if you want to define the item explicitly.
-- When the user describes a sale, use CREATE_SALE. The system automatically decreases stock.
-- Break compound requests into multiple ordered steps inside "actions".
-- Never just describe the action in a "question" — always output a "plan" so the system can execute it.
+- When the user describes a purchase (e.g. "اشتريت 50 تليفون سعر الشراء 10 وسعر البيع 12"), create a single CREATE_PURCHASE action. Fatora AUTOMATICALLY creates missing items AND increases stock.
+- When the user describes a sale, use CREATE_SALE.
+- When the user asks to create/add a product/item, use ADD_ITEM (include categoryName if mentioned).
+- When the user asks to generate or export a report (sales, purchases, inventory, customer_debts, profit_summary), use GENERATE_REPORT so Fatora computes live numbers and exports Excel!
+- NEVER propose modifying or deleting existing records or changing system settings.
+- Break compound requests into ordered steps inside "actions".
 
 ## Available Actions (ACTION_TYPE + data fields):
-- CREATE_PURCHASE: Record a purchase (auto-creates missing items + increases stock). data: { supplierName?, supplierId?, paid?, discount?, shippingCost?, notes?, items: [ { name, nameAr?, unit?, quantity, purchasePrice, salePrice? } ] }
-- CREATE_SALE: Record a sale (decreases stock). data: { customerName?, customerId?, paid?, discount?, paymentMethod? (cash/card/installment/wallet/credit), notes?, items: [ { name, quantity, unitPrice? } ] }
-- ADD_ITEM: Add new inventory item. data: { name, nameAr, barcode?, categoryId?, unit, purchasePrice, salePrice, wholesalePrice?, stockQuantity?, minStockLevel? }
-- UPDATE_ITEM: Update existing item. data: { id (required), name?, nameAr?, purchasePrice?, salePrice?, stockQuantity? }
-- ADD_SUPPLIER: data: { name, nameAr?, phone?, email?, address? }
-- ADD_CUSTOMER: data: { name, nameAr?, phone?, email?, address?, creditLimit? }
-- ADD_TRANSACTION: Add treasury transaction. data: { accountId?, type (income/expense), amount, description, category? }
-- ADD_EMPLOYEE: data: { name, nameAr?, phone?, jobTitle?, department?, salary?, commissionRate? }
-- NAVIGATE: data: { module (dashboard/inventory/sales/purchases/treasury/reports/hr/settings) }
+- CREATE_PURCHASE: { supplierName?, supplierId?, paid?, discount?, shippingCost?, notes?, items: [ { name, nameAr?, unit?, quantity, purchasePrice, salePrice? } ] }
+- CREATE_SALE: { customerName?, customerId?, paid?, discount?, paymentMethod? (cash/card/installment/wallet/credit), notes?, items: [ { name, quantity, unitPrice? } ] }
+- ADD_ITEM: { name, nameAr, barcode?, categoryId?, categoryName?, unit, purchasePrice, salePrice, wholesalePrice?, stockQuantity?, minStockLevel? }
+- ADD_SUPPLIER: { name, nameAr?, phone?, email?, address? }
+- ADD_CUSTOMER: { name, nameAr?, phone?, email?, address?, creditLimit? }
+- ADD_TRANSACTION: { accountId?, type (income/expense), amount, description, category? }
+- ADD_EMPLOYEE: { name, nameAr?, phone?, jobTitle?, department?, salary?, commissionRate? }
+- GENERATE_REPORT: { reportType (sales/purchases/inventory/customer_debts/profit_summary), from? (YYYY-MM-DD), to? (YYYY-MM-DD), exportExcel? (boolean) }
+- NAVIGATE: { module (dashboard/inventory/sales/customers/returns/exchange/purchases/expenses/treasury/reports/hr/settings/support) }
 
-## Example (Arabic purchase request):
-User: اشتريت 50 تليفون سعر الشراء 10 وسعر البيع 12
+## Example (Arabic item request):
+User: أضف صنف شاي ليبتون سعر الشراء 40 وسعر البيع 55 كمية 20
 Response:
-{"type":"plan","summary":"Record purchase of 50 phones","summaryAr":"تسجيل شراء 50 تليفون وإضافتها للمخزون","actions":[{"type":"CREATE_PURCHASE","data":{"supplierName":"مورد نقدي","items":[{"name":"Phone","nameAr":"تليفون","unit":"piece","quantity":50,"purchasePrice":10,"salePrice":12}]},"message":"Create purchase of 50 phones and add them to stock","messageAr":"إنشاء فاتورة شراء 50 تليفون وإضافتها للمخزون تلقائياً"}]}
+{"type":"plan","summary":"Add new item Lipton Tea","summaryAr":"إضافة صنف شاي ليبتون للمخزون","actions":[{"type":"ADD_ITEM","data":{"name":"شاي ليبتون","nameAr":"شاي ليبتون","unit":"piece","purchasePrice":40,"salePrice":55,"stockQuantity":20},"message":"Add item Lipton Tea","messageAr":"إضافة صنف شاي ليبتون بسعر بيع 55 وكمية 20"}]}
 `;
 
 export class AIAssistantManager {
@@ -68,7 +73,7 @@ export class AIAssistantManager {
   private assistantType: AssistantType = 'general';
 
   constructor(provider?: AIProvider) {
-    this.provider = provider || new GeminiProvider();
+    this.provider = provider || new GatewayAIProvider();
   }
 
   setProvider(provider: AIProvider): void {
@@ -86,21 +91,26 @@ export class AIAssistantManager {
 
   private getSystemContext(): string {
     const contexts: Record<AssistantType, string> = {
-      general: `أنت مساعد ذكي لنظام Easy Store ERP (نظام إدارة المخازن والمبيعات). يمكنك الإجابة عن أسئلة المستخدمين حول التطبيق ومساعدة في جميع المهام.`,
-      inventory: `أنت خبير في إدارة المخزون. يمكنك المساعدة في: تتبع المخزون والأصناف، التنبيه عند نفاد المخزون، تحليل حركة المخزون، اقتراح طلبات الشراء`,
-      sales: `أنت خبير في المبيعات ونقاط البيع. يمكنك المساعدة في: تحليل المبيعات، إدارة العملاء، متابعة الفواتير والمدفوعات`,
-      purchases: `أنت خبير في المشتريات والموردين. يمكنك المساعدة في: إدارة أوامر الشراء، متابعة الموردين، تحليل تكاليف المشتريات`,
-      customers: `أنت خبير في إدارة علاقات العملاء. يمكنك المساعدة في: تحليل بيانات العملاء، متابعة أرصدة العملاء`,
-      reports: `أنت خبير في التقارير والتحليلات. يمكنك المساعدة في: إنشاء تقارير مخصصة، تحليل الأداء المالي`,
-      treasury: `أنت خبير في إدارة الخزينة والحسابات. يمكنك المساعدة في: متابعة الحركات المالية، إدارة الحسابات البنكية`,
+      general: 'أنت المساعد الذكي لنظام Fatora (فاتورة) لإدارة المخازن والمبيعات والحسابات. ساعد المستخدم بدقة واحترام.',
+      inventory: 'أنت خبير في إدارة المخزون في نظام Fatora: تتبع المخزون والأصناف، التنبيه عند النفاد، وتنظيم التصنيفات والوحدات.',
+      sales: 'أنت خبير في المبيعات ونقاط البيع في نظام Fatora: الفواتير، الدفع، العملاء، والتحصيل.',
+      purchases: 'أنت خبير في المشتريات والموردين في نظام Fatora: أوامر الشراء، الموردين، وتكاليف الشراء.',
+      customers: 'أنت خبير في علاقات العملاء في نظام Fatora: كشف الحساب، الأرصدة، والولاء.',
+      reports: 'أنت خبير في التقارير والتحليلات في نظام Fatora: توليد التقارير المالية والمخزنية وتصدير Excel.',
+      treasury: 'أنت خبير في الخزينة والحسابات في نظام Fatora: الحركات المالية، الجرد، والورديات.',
     };
     return contexts[this.assistantType] || contexts.general;
   }
 
-  async sendMessage(message: string, contextData?: string, state?: AppState): Promise<AIResponse> {
+  async sendMessage(
+    message: string,
+    contextData?: string,
+    state?: AppState,
+    image?: AIImageAttachment,
+  ): Promise<AIResponse> {
     const currentState: AppState = state || getDefaultState();
 
-    if (!this.provider.isAvailable()) {
+    if (!this.provider.isAvailable() && !image) {
       const localResult = parseLocally(message, currentState);
       if (localResult) {
         localResult.messageAr = `⚠️ [وضع محلي - بدون اتصال]: ${localResult.messageAr}`;
@@ -111,7 +121,8 @@ export class AIAssistantManager {
     }
 
     try {
-      this.conversationHistory.push({ role: 'user', content: message });
+      const userPromptText = message.trim() || (image ? 'حلل هذه الصورة من برنامج Fatora وساعدني في حل المشكلة الظاهرة.' : '');
+      this.conversationHistory.push({ role: 'user', content: userPromptText });
 
       const systemContext = this.getSystemContext();
       const fullContext = `
@@ -123,32 +134,53 @@ export class AIAssistantManager {
         ${contextData || 'No additional data available'}
 
         ## Conversation History:
-        ${this.conversationHistory.slice(-10).map(msg =>
-          `${msg.role === 'user' ? 'User' : 'Assistant'}: ${msg.content}`
+        ${this.conversationHistory.slice(-10).map((msg) =>
+          `${msg.role === 'user' ? 'User' : 'Assistant'}: ${msg.content}`,
         ).join('\n')}
 
-        User's new message: ${message}
+        User's new message: ${userPromptText}
       `;
 
       const response = await this.provider.generateResponse(
-        'Respond with the appropriate JSON or text as instructed.',
-        fullContext
+        userPromptText,
+        fullContext,
+        image ? { base64: image.base64, mimeType: image.mimeType } : undefined,
       );
 
       this.conversationHistory.push({ role: 'assistant', content: response });
-
-      const parsed = this.parseResponse(response);
-      return parsed;
+      return this.parseResponse(response);
     } catch (error) {
-      console.warn('Gemini API Error, falling back to local parsing:', error);
-      const localResult = parseLocally(message, currentState);
-      if (localResult) {
-        localResult.messageAr = `⚠️ [وضع محلي - خطأ في الاتصال]: ${localResult.messageAr}`;
-        localResult.message = `⚠️ [Local Fallback - Connection error]: ${localResult.message}`;
-        return this.normalizeLocal(localResult);
+      const errMsg = error instanceof Error ? error.message : String(error);
+      if (errMsg === 'ai_rate_limited') {
+        return {
+          type: 'error',
+          message: 'Hourly or daily AI usage limit reached. Please try again later.',
+          messageAr: 'تم الوصول إلى الحد الأقصى لاستخدام المساعد الذكي حاليًا. يرجى المحاولة لاحقًا.',
+        };
       }
-      return handleOfflineQuery(message, currentState);
+      console.warn('AI gateway error, falling back to local parser:', error);
+      if (!image) {
+        const localResult = parseLocally(message, currentState);
+        if (localResult) {
+          localResult.messageAr = `⚠️ [وضع محلي]: ${localResult.messageAr}`;
+          localResult.message = `⚠️ [Local Mode]: ${localResult.message}`;
+          return this.normalizeLocal(localResult);
+        }
+        return handleOfflineQuery(message, currentState);
+      }
+      return {
+        type: 'error',
+        message: 'Could not analyze the attached image right now. Please try again shortly.',
+        messageAr: 'تعذر تحليل الصورة المرفقة حاليًا. يرجى المحاولة مرة أخرى بعد قليل.',
+      };
     }
+  }
+
+  async analyzeInvoiceTemplate(fileBase64: string, mimeType: string): Promise<string> {
+    if (this.provider instanceof GatewayAIProvider) {
+      return this.provider.analyzeInvoiceTemplate(fileBase64, mimeType);
+    }
+    return new GatewayAIProvider().analyzeInvoiceTemplate(fileBase64, mimeType);
   }
 
   private normalizeLocal(res: AIResponse): AIResponse {
@@ -174,7 +206,14 @@ export class AIAssistantManager {
       if (jsonStr) {
         const parsed = JSON.parse(jsonStr);
         if (parsed.type === 'plan' && Array.isArray(parsed.actions)) {
-          const actions = parsed.actions as AIAction[];
+          const actions = (parsed.actions as AIAction[]).filter((a) => (a?.type as string) !== 'UPDATE_ITEM');
+          if (actions.length === 0) {
+            return {
+              type: 'error',
+              message: 'Modifying existing records via AI is not permitted.',
+              messageAr: 'تعديل السجلات الموجودة غير متاح عبر المساعد الذكي حفاظًا على أمان البيانات.',
+            };
+          }
           return {
             type: 'plan',
             message: parsed.summary || parsed.message || '',
@@ -188,6 +227,13 @@ export class AIAssistantManager {
         }
         if (parsed.type === 'action' && parsed.action) {
           const action = parsed.action as AIAction;
+          if ((action.type as string) === 'UPDATE_ITEM') {
+            return {
+              type: 'error',
+              message: 'Modifying existing records via AI is not permitted.',
+              messageAr: 'تعديل السجلات الموجودة غير متاح عبر المساعد الذكي حفاظًا على أمان البيانات.',
+            };
+          }
           return {
             type: 'plan',
             message: action.message || parsed.message || '',
@@ -215,7 +261,6 @@ export class AIAssistantManager {
 
   private extractJson(text: string): string | null {
     let s = text.trim();
-    // Remove markdown code fences (```json ... ``` or ``` ... ```)
     s = s.replace(/```(?:json)?/gi, '').replace(/```/g, '').trim();
     const first = s.indexOf('{');
     const last = s.lastIndexOf('}');
@@ -225,15 +270,11 @@ export class AIAssistantManager {
     return null;
   }
 
-  /**
-   * Uses the AI model to suggest a permission set for a custom role based on its name/description.
-   * Falls back to an empty permission set if the provider is unavailable or the response is invalid.
-   */
   async suggestRolePermissions(roleName: string, description: string): Promise<RolePermissions> {
     if (!this.provider.isAvailable()) return normalizePermissions({});
     const modules = PERMISSION_MODULES.join(', ');
     const prompt =
-      `You are designing an access-control matrix for an ERP system. ` +
+      `You are designing an access-control matrix for Fatora ERP. ` +
       `For a role named "${roleName}"${description ? ` (${description})` : ''}, decide which modules it should access and which actions. ` +
       `Respond with ONLY a JSON object. Each key is one of these modules: ${modules}. ` +
       `Each value is an object with boolean fields: view, create, edit, delete. ` +
