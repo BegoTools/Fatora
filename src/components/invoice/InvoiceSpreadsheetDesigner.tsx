@@ -121,7 +121,7 @@ export function InvoiceSpreadsheetDesigner({ value, onChange }: DesignerProps) {
     const cells = copiedCells();
     if (cells.length === 0) return;
     clipboardRef.current = cells;
-    try { await navigator.clipboard?.writeText(JSON.stringify({ type: 'easy-store-invoice-cells', cells })); } catch { /* local fallback is enough */ }
+    try { await navigator.clipboard?.writeText(JSON.stringify({ type: 'fatora-erp-invoice-cells', cells })); } catch { /* local fallback is enough */ }
   };
   const cut = async () => { await copy(); clearContents(); };
   const paste = async () => {
@@ -129,7 +129,7 @@ export function InvoiceSpreadsheetDesigner({ value, onChange }: DesignerProps) {
     try {
       const text = await navigator.clipboard?.readText();
       const parsed = text ? JSON.parse(text) as { type?: string; cells?: CopiedCell[] } : null;
-      if (parsed?.type === 'easy-store-invoice-cells' && Array.isArray(parsed.cells)) cells = parsed.cells;
+      if ((parsed?.type === 'fatora-erp-invoice-cells' || parsed?.type === 'easy-store-invoice-cells') && Array.isArray(parsed.cells)) cells = parsed.cells;
     } catch { /* clipboard access can be blocked in desktop webviews */ }
     if (cells.length === 0) return;
     const maxRow = Math.max(...cells.map(cell => cell.rowOffset + (cell.rowSpan || 1)));

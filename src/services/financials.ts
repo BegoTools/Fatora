@@ -1,5 +1,5 @@
 // ============================================================
-// Easy Store ERP - المحاسبة المالية المتقدمة والتقارير (Financials & Reports - v2)
+// Fatora ERP - المحاسبة المالية المتقدمة والتقارير (Financials & Reports - v2)
 // ------------------------------------------------------------
 // - إدارة الشيكات (Cheques).
 // - القروض/السلف المالية (Loans & Financing).
@@ -10,7 +10,7 @@
 // ============================================================
 
 import type { AppState, FixedAsset, Transaction } from '@/types';
-import { round2 } from './tax';
+import { round2 } from '@/lib/money';
 
 export interface Cheque {
   id: string;
@@ -48,6 +48,30 @@ export interface PartnerDrawing {
   reason: string;
   treasuryAccountId: string;
   createdAt: string;
+}
+
+export interface BalanceSheetReport {
+  asOfDate: string;
+  assets: TrialBalanceRow[];
+  liabilities: TrialBalanceRow[];
+  equity: TrialBalanceRow[];
+  totalAssets: number;
+  totalLiabilities: number;
+  totalEquity: number;
+  netIncome: number;
+  totalLiabilitiesAndEquity: number;
+}
+
+export interface VatSummaryReport {
+  periodStart: string;
+  periodEnd: string;
+  outputVatSales: number;
+  outputVatReturnsAndReversals: number;
+  netOutputVat: number;
+  inputVatPurchases: number;
+  inputVatReversals: number;
+  netInputVat: number;
+  netVatPayable: number;
 }
 
 export interface TrialBalanceRow {
@@ -129,6 +153,8 @@ const NON_OPERATING_EXPENSE_CATEGORIES = new Set([
   'Opening Balance',
   'Notes',
   'Supplier Payment',
+  'Maintenance Deposit Refund',
+  'Maintenance Commission',
 ]);
 
 const NON_OPERATING_INCOME_CATEGORIES = new Set([
@@ -141,9 +167,20 @@ const NON_OPERATING_INCOME_CATEGORIES = new Set([
   'Notes',
   'Customer Receipt',
   'Maintenance Deposit',
+  'Maintenance Settlement',
 ]);
 
-function isOperatingExpenseTransaction(state: AppState, t: Transaction): boolean {
+function parseAuditMeta(raw: string | undefined): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isOperatingExpenseTransaction(state: AppState, t: Transaction): boolean {
   if (t.type !== 'expense') return false;
   if (NON_OPERATING_EXPENSE_CATEGORIES.has(t.category)) return false;
   if (t.category === 'Payment Voucher') {
@@ -153,14 +190,14 @@ function isOperatingExpenseTransaction(state: AppState, t: Transaction): boolean
     const isSupplierAudit = (state.auditLogs || []).some(
       log => log.entityType === 'TreasuryVoucher'
         && log.description.includes(`[${t.referenceNumber}]`)
-        && Boolean(log.after && JSON.parse(log.after)?.supplierId),
+        && Boolean(parseAuditMeta(log.after)?.supplierId),
     );
     if (isSupplierAllocation || isSupplierAudit) return false;
   }
   return true;
 }
 
-function isOperatingIncomeTransaction(state: AppState, t: Transaction): boolean {
+export function isOperatingIncomeTransaction(state: AppState, t: Transaction): boolean {
   if (t.type !== 'income') return false;
   if (NON_OPERATING_INCOME_CATEGORIES.has(t.category)) return false;
   if (t.category === 'Receipt Voucher') {
@@ -170,7 +207,7 @@ function isOperatingIncomeTransaction(state: AppState, t: Transaction): boolean 
     const isCustomerAudit = (state.auditLogs || []).some(
       log => log.entityType === 'TreasuryVoucher'
         && log.description.includes(`[${t.referenceNumber}]`)
-        && Boolean(log.after && JSON.parse(log.after)?.customerId),
+        && Boolean(parseAuditMeta(log.after)?.customerId),
     );
     if (isCustomerAllocation || isCustomerAudit) return false;
   }
@@ -185,38 +222,44 @@ export function generateIncomeStatement(
   startDate?: string,
   endDate?: string
 ): IncomeStatementReport {
-  const start = startDate ? new Date(startDate).getTime() : 0;
-  const end = endDate ? new Date(endDate).getTime() : Infinity;
+  const startDay = startDate ? startDate.slice(0, 10) : '';
+  const endDay = endDate ? endDate.slice(0, 10) : '';
 
-  const isInPeriod = (dateStr: string) => {
-    const t = new Date(dateStr).getTime();
-    return t >= start && t <= end;
+  const isInPeriod = (dateStr?: string) => {
+    if (!dateStr) return !startDay && !endDay;
+    const day = dateStr.slice(0, 10);
+    return (!startDay || day >= startDay) && (!endDay || day <= endDay);
   };
 
-  // 1. إيرادات المبيعات المرحلة، بعد خصم المرتجعات وفروق الاستبدال وقيود العكس في فترتها الفعلية
+  // 1. إيرادات المبيعات المرحلة (صافي بدون ضريبة القيمة المضافة)، بعد خصم المرتجعات وفروق الاستبدال وقيود العكس
+  const netSaleAmt = (inv: { total: number; taxAmount?: number }) =>
+    Math.max(0, round2((inv.total || 0) - (Number(inv.taxAmount) || 0)));
+
   const postedSales = state.salesInvoices.filter(inv => {
     const status = inv.lifecycleStatus || 'posted';
     const recognitionDate = inv.postedAt || inv.createdAt;
     return status === 'posted' && isInPeriod(recognitionDate);
   });
-  // Reversed sales that have explicit postedAt & reversedAt preserve their original posting period
-  // and subtract their reversal in the reversal period instead of rewriting prior closed periods.
   const reversedOriginatedInPeriod = state.salesInvoices.filter(inv =>
-    inv.lifecycleStatus === 'reversed' && inv.postedAt && inv.reversedAt && isInPeriod(inv.postedAt),
+    inv.lifecycleStatus === 'reversed' && inv.reversedAt && isInPeriod(inv.postedAt || inv.createdAt),
   );
   const reversedInPeriod = state.salesInvoices.filter(inv =>
-    inv.lifecycleStatus === 'reversed' && inv.postedAt && inv.reversedAt && isInPeriod(inv.reversedAt),
+    inv.lifecycleStatus === 'reversed' && inv.reversedAt && isInPeriod(inv.reversedAt),
   );
 
-  const filteredReturns = state.returns.filter(returnInvoice => isInPeriod(returnInvoice.createdAt));
-  const filteredExchanges = state.exchanges.filter(exchange => isInPeriod(exchange.createdAt));
+  const filteredReturns = (state.returns || []).filter(returnInvoice => isInPeriod(returnInvoice.createdAt));
+  const filteredExchanges = (state.exchanges || []).filter(exchange => isInPeriod(exchange.createdAt));
 
   const totalSalesRevenue = round2(
-    postedSales.reduce((sum, inv) => sum + inv.total, 0)
-    + reversedOriginatedInPeriod.reduce((sum, inv) => sum + inv.total, 0)
-    - reversedInPeriod.reduce((sum, inv) => sum + inv.total, 0)
-    - filteredReturns.reduce((sum, returnInvoice) => sum + returnInvoice.total, 0)
-    + filteredExchanges.reduce((sum, exchange) => sum + exchange.newTotal - exchange.returnedTotal, 0),
+    postedSales.reduce((sum, inv) => sum + netSaleAmt(inv), 0)
+    + reversedOriginatedInPeriod.reduce((sum, inv) => sum + netSaleAmt(inv), 0)
+    - reversedInPeriod.reduce((sum, inv) => sum + netSaleAmt(inv), 0)
+    - filteredReturns.reduce((sum, returnInvoice) => sum + Math.max(0, round2((returnInvoice.total || 0) - (Number(returnInvoice.taxAmount) || 0))), 0)
+    + filteredExchanges.reduce((sum, exchange) => {
+      const netNew = Math.max(0, round2((exchange.newTotal || 0) - (Number(exchange.newTaxAmount) || 0)));
+      const netRet = Math.max(0, round2((exchange.returnedTotal || 0) - (Number(exchange.returnedTaxAmount) || 0)));
+      return sum + netNew - netRet;
+    }, 0),
   );
 
   // 2. تكلفة البضاعة المباعة (COGS)
@@ -242,20 +285,37 @@ export function generateIncomeStatement(
   costOfGoodsSold = round2(costOfGoodsSold);
   const grossProfit = round2(totalSalesRevenue - costOfGoodsSold);
 
-  // 3. الإيرادات التشغيلية الأخرى والمصروفات التشغيلية (باستثناء مدفوعات المشتريات والموردين والسلف)
+  // 3. الإيرادات التشغيلية الأخرى والمصروفات التشغيلية (من معاملات الخزينة حسب t.date || t.createdAt + قيود الصيانة وتلف المخزون)
+  const journalMaintenanceRevenue = (state.journalEntries || [])
+    .filter(j => isInPeriod(j.date))
+    .reduce((sum, j) => sum + j.lines.filter(l => l.accountId === 'acc-maintenance-revenue').reduce((s, l) => s + (l.credit || 0) - (l.debit || 0), 0), 0);
+
+  const journalMaintenanceCommission = (state.journalEntries || [])
+    .filter(j => isInPeriod(j.date))
+    .reduce((sum, j) => sum + j.lines.filter(l => l.accountId === 'acc-maintenance-commission-expense').reduce((s, l) => s + (l.debit || 0) - (l.credit || 0), 0), 0);
+
+  const journalInventoryDamage = (state.journalEntries || [])
+    .filter(j => isInPeriod(j.date))
+    .reduce((sum, j) => sum + j.lines.filter(l => l.accountId === 'acc-inventory-damage-expense').reduce((s, l) => s + (l.debit || 0) - (l.credit || 0), 0), 0);
+
   const otherOperatingIncome = round2(
     state.transactions
-      .filter(t => isInPeriod(t.createdAt) && isOperatingIncomeTransaction(state, t))
-      .reduce((sum, t) => sum + t.amount, 0),
+      .filter(t => isInPeriod(t.date || t.createdAt) && isOperatingIncomeTransaction(state, t))
+      .reduce((sum, t) => sum + t.amount, 0)
+    + journalMaintenanceRevenue,
   );
 
   const totalOperatingExpenses = round2(
     state.transactions
-      .filter(t => isInPeriod(t.createdAt) && isOperatingExpenseTransaction(state, t))
-      .reduce((sum, t) => sum + t.amount, 0),
+      .filter(t => isInPeriod(t.date || t.createdAt) && isOperatingExpenseTransaction(state, t))
+      .reduce((sum, t) => sum + t.amount, 0)
+    + journalMaintenanceCommission
+    + journalInventoryDamage,
   );
 
   // 4. إهلاك الأصول الموزّع نسبيًا على فترة التقرير فقط
+  const start = startDay ? new Date(`${startDay}T00:00:00Z`).getTime() : 0;
+  const end = endDay ? new Date(`${endDay}T23:59:59Z`).getTime() : Infinity;
   const effectivePeriodEnd = Number.isFinite(end) ? end : Date.now();
   let assetDepreciationExpense = 0;
   for (const asset of state.fixedAssets) {
@@ -295,16 +355,26 @@ export function generateIncomeStatement(
 // ============================================================
 // توليد ميزان المراجعة (Trial Balance)
 // ============================================================
-export function generateTrialBalance(state: AppState): TrialBalanceRow[] {
-  const entries = state.journalEntries || [];
+export function generateTrialBalance(state: AppState, startDate?: string, endDate?: string): TrialBalanceRow[] {
+  const startDay = startDate ? startDate.slice(0, 10) : '';
+  const endDay = endDate ? endDate.slice(0, 10) : '';
+  const allEntries = state.journalEntries || [];
+  const entries = (startDay || endDay)
+    ? allEntries.filter(e => {
+        const day = (e.date || '').slice(0, 10);
+        return (!startDay || day >= startDay) && (!endDay || day <= endDay);
+      })
+    : allEntries;
+
   if (entries.length > 0) {
     const byAccount = new Map<string, TrialBalanceRow>();
     const inferType = (accountId: string, name: string): TrialBalanceRow['accountType'] => {
       const lower = `${accountId} ${name}`.toLowerCase();
-      if (lower.includes('payable') || lower.includes('vat-output') || lower.includes('liability')) return 'liability';
-      if (lower.includes('equity') || lower.includes('capital')) return 'equity';
+      if (lower.includes('vat-input')) return 'asset';
+      if (lower.includes('payable') || lower.includes('vat-output') || lower.includes('liability') || lower.includes('accrued') || lower.includes('loans-payable') || lower.includes('insurance-payable')) return 'liability';
+      if (lower.includes('equity') || lower.includes('capital') || lower.includes('drawings')) return 'equity';
       if (lower.includes('revenue') || lower.includes('surplus') || lower.includes('other-income')) return 'revenue';
-      if (lower.includes('expense') || lower.includes('cogs') || lower.includes('deficit') || lower.includes('salaries') || lower.includes('return')) return 'expense';
+      if (lower.includes('expense') || lower.includes('cogs') || lower.includes('deficit') || lower.includes('salaries') || lower.includes('return') || lower.includes('adjustment') || lower.includes('commission')) return 'expense';
       return 'asset';
     };
 
@@ -413,4 +483,101 @@ export function generateTrialBalance(state: AppState): TrialBalanceRow[] {
   }
 
   return rows;
+}
+
+// ============================================================
+// توليد الميزانية العمومية / المركز المالي (Balance Sheet)
+// ============================================================
+export function generateBalanceSheet(state: AppState, asOfDate?: string): BalanceSheetReport {
+  const endDay = asOfDate ? asOfDate.slice(0, 10) : '';
+  const tb = generateTrialBalance(state, undefined, endDay || undefined);
+  const assets = tb.filter(r => r.accountType === 'asset');
+  const liabilities = tb.filter(r => r.accountType === 'liability');
+  const equity = tb.filter(r => r.accountType === 'equity');
+  const revenues = tb.filter(r => r.accountType === 'revenue');
+  const expenses = tb.filter(r => r.accountType === 'expense');
+
+  const totalAssets = round2(assets.reduce((s, r) => s + r.netBalance, 0));
+  const totalLiabilities = round2(liabilities.reduce((s, r) => s + (-r.netBalance), 0));
+  const totalEquity = round2(equity.reduce((s, r) => s + (-r.netBalance), 0));
+  const hasJournalsInRange = (state.journalEntries || []).some(e => !endDay || (e.date || '').slice(0, 10) <= endDay);
+  const netIncome = hasJournalsInRange
+    ? round2(revenues.reduce((s, r) => s + (-r.netBalance), 0) - expenses.reduce((s, r) => s + r.netBalance, 0))
+    : generateIncomeStatement(state, undefined, endDay || undefined).netProfit;
+
+  return {
+    asOfDate: endDay || new Date().toISOString().split('T')[0],
+    assets,
+    liabilities,
+    equity,
+    totalAssets,
+    totalLiabilities,
+    totalEquity,
+    netIncome,
+    totalLiabilitiesAndEquity: round2(totalLiabilities + totalEquity + netIncome),
+  };
+}
+
+// ============================================================
+// ملخص ضريبة القيمة المضافة (VAT Input vs Output Summary)
+// ============================================================
+export function generateVatSummary(state: AppState, startDate?: string, endDate?: string): VatSummaryReport {
+  const startDay = startDate ? startDate.slice(0, 10) : '';
+  const endDay = endDate ? endDate.slice(0, 10) : '';
+  const inPeriod = (dateStr?: string) => {
+    if (!dateStr) return !startDay && !endDay;
+    const day = dateStr.slice(0, 10);
+    return (!startDay || day >= startDay) && (!endDay || day <= endDay);
+  };
+
+  let outputVatSales = 0;
+  let outputVatReturnsAndReversals = 0;
+  let inputVatPurchases = 0;
+  let inputVatReversals = 0;
+
+  for (const inv of state.salesInvoices) {
+    const status = inv.lifecycleStatus || 'posted';
+    const tax = round2(Math.max(0, Number(inv.taxAmount) || 0));
+    if (tax <= 0) continue;
+    if (status === 'posted' && inPeriod(inv.postedAt || inv.createdAt)) {
+      outputVatSales = round2(outputVatSales + tax);
+    } else if (status === 'reversed' && inv.reversedAt) {
+      if (inPeriod(inv.postedAt || inv.createdAt)) outputVatSales = round2(outputVatSales + tax);
+      if (inPeriod(inv.reversedAt)) outputVatReturnsAndReversals = round2(outputVatReturnsAndReversals + tax);
+    }
+  }
+  for (const r of state.returns || []) {
+    if (!inPeriod(r.createdAt)) continue;
+    outputVatReturnsAndReversals = round2(outputVatReturnsAndReversals + Math.max(0, Number(r.taxAmount) || 0));
+  }
+  for (const ex of state.exchanges || []) {
+    if (!inPeriod(ex.createdAt)) continue;
+    outputVatSales = round2(outputVatSales + Math.max(0, Number(ex.newTaxAmount) || 0));
+    outputVatReturnsAndReversals = round2(outputVatReturnsAndReversals + Math.max(0, Number(ex.returnedTaxAmount) || 0));
+  }
+  for (const pur of state.purchaseInvoices) {
+    const status = pur.lifecycleStatus || 'posted';
+    const tax = round2(Math.max(0, Number(pur.taxAmount) || 0));
+    if (tax <= 0) continue;
+    if (status === 'posted' && inPeriod(pur.postedAt || pur.createdAt)) {
+      inputVatPurchases = round2(inputVatPurchases + tax);
+    } else if (status === 'reversed' && pur.reversedAt) {
+      if (inPeriod(pur.postedAt || pur.createdAt)) inputVatPurchases = round2(inputVatPurchases + tax);
+      if (inPeriod(pur.reversedAt)) inputVatReversals = round2(inputVatReversals + tax);
+    }
+  }
+
+  const netOutputVat = round2(outputVatSales - outputVatReturnsAndReversals);
+  const netInputVat = round2(inputVatPurchases - inputVatReversals);
+  return {
+    periodStart: startDay || 'Beginning',
+    periodEnd: endDay || new Date().toISOString().split('T')[0],
+    outputVatSales,
+    outputVatReturnsAndReversals,
+    netOutputVat,
+    inputVatPurchases,
+    inputVatReversals,
+    netInputVat,
+    netVatPayable: round2(netOutputVat - netInputVat),
+  };
 }

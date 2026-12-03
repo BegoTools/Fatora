@@ -256,7 +256,7 @@ export function Login() {
       <div className="w-full max-w-md">
         <div className="text-center mb-8">
           <div className="h-16 mx-auto rounded-2xl bg-gradient-to-br from-primary to-[#00355f] flex items-center justify-center mb-4 shadow-lg px-5">
-            <img src={logoUrl} alt="Fatora" className="h-11 w-auto object-contain" />
+            <img src={logoUrl} alt="Fatora ERP" className="h-11 w-auto object-contain" />
           </div>
           <h1 className="text-2xl font-bold text-foreground">{t('app.name')}</h1>
           <p className="text-sm text-muted-foreground mt-1">{subtitleText}</p>

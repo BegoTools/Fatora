@@ -1,5 +1,5 @@
 // ============================================================
-// Easy Store ERP - دمج الفروع للقراءة فقط (Branch Rollup - Phase 9 / L3)
+// Fatora ERP - دمج الفروع للقراءة فقط (Branch Rollup - Phase 9 / L3)
 // ------------------------------------------------------------
 // - تصدير بيانات الفرع المحلي إلى ملف snapshot موقّع `.esbranch`.
 // - تحميل واستيراد 1..N ملفات فروع في ذاكرة العرض فقط (Memory Rollup).
@@ -9,6 +9,7 @@
 
 import type { AppState } from '@/types';
 import { round2 } from './tax';
+import { isPosted } from './reporting';
 
 export interface BranchExportPackage {
   version: '1.0';
@@ -70,8 +71,10 @@ export function buildBranchRollupReport(branchPackagesJson: string[]): BranchRol
       if (!pkg.snapshot) continue;
 
       const snap = pkg.snapshot;
-      const totalSales = round2(snap.salesInvoices.reduce((s, inv) => s + inv.total, 0));
-      const totalPurchases = round2(snap.purchaseInvoices.reduce((s, inv) => s + inv.total, 0));
+      const postedSales = snap.salesInvoices.filter(inv => isPosted(inv));
+      const postedPurchases = snap.purchaseInvoices.filter(inv => isPosted(inv));
+      const totalSales = round2(postedSales.reduce((s, inv) => s + inv.total, 0));
+      const totalPurchases = round2(postedPurchases.reduce((s, inv) => s + inv.total, 0));
       const totalCustomerBalances = round2(snap.customers.reduce((s, c) => s + Math.max(0, c.balance), 0));
       const totalSupplierBalances = round2(snap.suppliers.reduce((s, sup) => s + Math.max(0, sup.balance), 0));
       const treasuryBalance = round2(snap.treasuryAccounts.reduce((s, a) => s + a.balance, 0));
@@ -85,7 +88,7 @@ export function buildBranchRollupReport(branchPackagesJson: string[]): BranchRol
         totalSupplierBalances,
         treasuryBalance,
         itemCount: snap.items.length,
-        salesCount: snap.salesInvoices.length,
+        salesCount: postedSales.length,
       });
     } catch {
       /* تجاهل الحزم التالفة */

@@ -1,5 +1,5 @@
 // ============================================================
-// Easy Store ERP — تصدير التقارير إلى Excel
+// Fatora ERP — تصدير التقارير إلى Excel
 // Read-only: لا يعدّل أي بيانات في قاعدة البيانات
 // ============================================================
 import * as XLSX from 'xlsx';
@@ -44,7 +44,7 @@ export function exportSalesReport(
     '#': i + 1,
     'رقم الفاتورة': inv.invoiceNumber,
     'العميل': inv.customerName,
-    'التاريخ': new Date(inv.createdAt).toLocaleDateString('ar-EG'),
+    'التاريخ': new Date(inv.postedAt || inv.createdAt).toLocaleDateString('ar-EG'),
     [`الإجمالي (${currencySymbol})`]: inv.total,
     [`المدفوع (${currencySymbol})`]: inv.paid,
     [`المتبقي (${currencySymbol})`]: inv.remaining,
@@ -138,7 +138,7 @@ export function exportPurchasesReport(
     '#': i + 1,
     'رقم فاتورة الشراء': inv.invoiceNumber,
     'المورد': inv.supplierName,
-    'التاريخ': new Date(inv.createdAt).toLocaleDateString('ar-EG'),
+    'التاريخ': new Date(inv.postedAt || inv.createdAt).toLocaleDateString('ar-EG'),
     [`الإجمالي (${currencySymbol})`]: inv.total,
     [`المدفوع (${currencySymbol})`]: inv.paid,
     [`المتبقي (${currencySymbol})`]: inv.remaining,

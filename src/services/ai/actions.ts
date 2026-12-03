@@ -1,19 +1,29 @@
 import type { AIAction, AIActionType } from '@/types/ai';
 import type { PermissionAction, PermissionModule } from '@/types/permissions';
 import type {
+  AppState,
   Category,
+  CompanySettings,
   Customer,
   Employee,
+  ExchangeInvoice,
+  FixedAsset,
   Item,
+  JournalEntry,
   PaymentMethod,
   PurchaseInvoice,
   PurchaseItem,
+  ReturnInvoice,
   SaleInvoice,
   SaleItem,
+  SectorProfile,
   Supplier,
   Transaction,
 } from '@/types';
 import { inDateRange, isPosted } from '@/services/reporting';
+import { generateIncomeStatement } from '@/services/financials';
+import { computeInvoiceTax, round2 } from '@/services/tax';
+import { isTreasuryAccountLocked } from '@/services/treasuryControls';
 
 const AI_ACTION_PERMISSION_MAP: Record<AIActionType, { module: PermissionModule; action: PermissionAction } | null> = {
   ADD_ITEM: { module: 'inventory', action: 'create' },
@@ -159,9 +169,31 @@ const actionHandlers: Record<
   },
 
   CREATE_PURCHASE: (data, dispatch, context) => {
-    const ctx = context as { items?: Item[] };
+    const ctx = context as { items?: Item[]; suppliers?: Supplier[]; company?: Partial<CompanySettings> };
     const workingItems = [...(ctx.items || [])];
+    const workingSuppliers = [...(ctx.suppliers || [])];
     const createdItems: Item[] = [];
+
+    const requestedSupplierId = safeString(data.supplierId, 80);
+    const requestedSupplierName = safeString(data.supplierName, 140) || 'مورد نقدي';
+    let supplier = requestedSupplierId
+      ? workingSuppliers.find(s => s.id === requestedSupplierId)
+      : workingSuppliers.find(s => s.name.toLowerCase() === requestedSupplierName.toLowerCase() || s.nameAr === requestedSupplierName);
+    if (!supplier) {
+      const createdSupplier: Supplier = {
+        id: requestedSupplierId || getNextId('sup', workingSuppliers),
+        name: requestedSupplierName,
+        nameAr: requestedSupplierName,
+        phone: safeString(data.supplierPhone, 40) || '',
+        email: '',
+        address: '',
+        balance: 0,
+        isActive: true,
+        createdAt: new Date().toISOString(),
+      };
+      dispatch({ type: 'ADD_SUPPLIER', payload: createdSupplier });
+      supplier = createdSupplier;
+    }
 
     const rawLines = (data.items as Record<string, unknown>[]) || [];
     if (!Array.isArray(rawLines) || rawLines.length === 0) {
@@ -217,22 +249,39 @@ const actionHandlers: Record<
       });
     }
 
-    const subtotal = purchaseItems.reduce((s, l) => s + l.total, 0);
+    const subtotal = round2(purchaseItems.reduce((s, l) => s + l.total, 0));
     const discount = nonNegativeNumber(data.discount, 0);
     const shippingCost = nonNegativeNumber(data.shippingCost, 0);
-    const total = Math.max(0, subtotal - discount + shippingCost);
-    const paid = data.paid !== undefined ? nonNegativeNumber(data.paid, total) : total;
-    const remaining = total - paid;
+    const configuredRate = ctx.company?.vatRate;
+    const taxRate = data.taxRate !== undefined
+      ? Math.max(0, Number(data.taxRate) || 0)
+      : (configuredRate !== undefined ? Math.max(0, Number(configuredRate) || 0) : undefined);
+    const pricesIncludeVat = Boolean(data.pricesIncludeVat ?? ctx.company?.pricesIncludeVat ?? false);
+    const taxRes = taxRate !== undefined && taxRate > 0
+      ? computeInvoiceTax({
+          lines: purchaseItems.map(l => ({ itemId: l.itemId, quantity: l.quantity, unitPrice: l.unitPrice, discount: l.discount })),
+          items: workingItems,
+          defaultTaxRate: taxRate,
+          pricesIncludeVat,
+          invoiceDiscount: discount,
+        })
+      : null;
+    const total = taxRes
+      ? round2(taxRes.totalInclTax + shippingCost)
+      : round2(Math.max(0, subtotal - discount + shippingCost));
+    const paid = data.paid !== undefined ? Math.min(total, nonNegativeNumber(data.paid, total)) : total;
+    const remaining = round2(total - paid);
 
     const invoice: PurchaseInvoice = {
       id: `pur-${Date.now()}`,
       invoiceNumber: `PUR-${Date.now()}`,
-      supplierId: safeString(data.supplierId, 80),
-      supplierName: safeString(data.supplierName, 140) || 'مورد نقدي',
+      supplierId: supplier.id,
+      supplierName: supplier.nameAr || supplier.name || requestedSupplierName,
       items: purchaseItems,
       subtotal,
       discount,
       shippingCost,
+      ...(taxRate !== undefined ? { taxRate, taxableAmount: taxRes ? taxRes.taxableAmount : round2(Math.max(0, subtotal - discount)), taxAmount: taxRes ? taxRes.taxAmount : 0, pricesIncludeVat } : {}),
       total,
       paid,
       remaining,
@@ -248,14 +297,16 @@ const actionHandlers: Record<
   },
 
   CREATE_SALE: (data, dispatch, context) => {
-    const ctx = context as { items?: Item[] };
+    const ctx = context as { items?: Item[]; company?: Partial<CompanySettings>; sectorProfile?: Partial<SectorProfile> };
     const workingItems = [...(ctx.items || [])];
+    const allowNegativeStock = ctx.sectorProfile?.allowNegativeStock === true;
 
     const rawLines = (data.items as Record<string, unknown>[]) || [];
     if (!Array.isArray(rawLines) || rawLines.length === 0) {
       return { success: false, message: 'No items specified for the sale' };
     }
 
+    const requestedQtyByItem = new Map<string, number>();
     const saleItems: SaleItem[] = [];
     for (const line of rawLines) {
       const lineName = safeString(line.name || line.itemName || line.nameAr, 140);
@@ -270,22 +321,64 @@ const actionHandlers: Record<
       if (qty <= 0) {
         return { success: false, message: `Invalid quantity for ${item.name}` };
       }
+      const nextRequestedQty = (requestedQtyByItem.get(item.id) || 0) + qty;
+      if (!allowNegativeStock && nextRequestedQty > (Number(item.stockQuantity) || 0)) {
+        return { success: false, message: `الكمية المطلوبة غير متوفرة في المخزون للصنف: ${item.nameAr || item.name}` };
+      }
+      requestedQtyByItem.set(item.id, nextRequestedQty);
       const unitPrice = nonNegativeNumber(line.unitPrice ?? line.salePrice, item.salePrice);
+      const lineDiscount = Math.min(qty * unitPrice, nonNegativeNumber(line.discount, 0));
       saleItems.push({
         itemId: item.id,
         itemName: item.name,
         quantity: qty,
         unitPrice,
-        discount: 0,
-        total: qty * unitPrice,
+        discount: round2(lineDiscount),
+        total: round2(qty * unitPrice - lineDiscount),
       });
     }
 
-    const subtotal = saleItems.reduce((s, l) => s + l.total, 0);
-    const discount = nonNegativeNumber(data.discount, 0);
-    const total = Math.max(0, subtotal - discount);
-    const paid = data.paid !== undefined ? nonNegativeNumber(data.paid, total) : total;
-    const remaining = total - paid;
+    const subtotal = round2(saleItems.reduce((s, l) => s + l.unitPrice * l.quantity, 0));
+    const existingLineDiscounts = round2(saleItems.reduce((s, l) => s + l.discount, 0));
+    const requestedDiscount = nonNegativeNumber(data.discount, 0);
+    // Distribute invoice-level discount proportionally across lines so normalization keeps exact net total.
+    if (requestedDiscount > 0) {
+      const baseSum = round2(saleItems.reduce((s, l) => s + l.total, 0));
+      const extraToAllocate = round2(Math.min(baseSum, Math.max(0, requestedDiscount)));
+      if (extraToAllocate > 0 && baseSum > 0) {
+        let rem = extraToAllocate;
+        saleItems.forEach((line, idx) => {
+          const share = idx === saleItems.length - 1 ? rem : round2(extraToAllocate * (line.total / baseSum));
+          const applied = round2(Math.min(line.total, Math.max(0, share)));
+          line.discount = round2(line.discount + applied);
+          line.total = round2(line.total - applied);
+          rem = round2(rem - applied);
+        });
+      }
+    }
+    const discount = round2(existingLineDiscounts + requestedDiscount);
+    const configuredRate = ctx.company?.vatRate;
+    const taxRate = data.taxRate !== undefined
+      ? Math.max(0, Number(data.taxRate) || 0)
+      : (configuredRate !== undefined ? Math.max(0, Number(configuredRate) || 0) : undefined);
+    const pricesIncludeVat = Boolean(data.pricesIncludeVat ?? ctx.company?.pricesIncludeVat ?? false);
+    const taxRes = taxRate !== undefined && taxRate > 0
+      ? computeInvoiceTax({
+          lines: saleItems.map(l => ({ itemId: l.itemId, quantity: l.quantity, unitPrice: l.unitPrice, discount: l.discount })),
+          items: workingItems,
+          defaultTaxRate: taxRate,
+          pricesIncludeVat,
+          invoiceDiscount: 0,
+        })
+      : null;
+    const netItemsTotal = round2(saleItems.reduce((s, l) => s + l.total, 0));
+    const total = taxRes ? taxRes.totalInclTax : netItemsTotal;
+    const customerId = safeString(data.customerId, 80) || null;
+    const paid = data.paid !== undefined ? Math.min(total, nonNegativeNumber(data.paid, total)) : total;
+    const remaining = round2(total - paid);
+    if (!customerId && remaining > 0) {
+      return { success: false, message: 'لا يمكن تسجيل فاتورة آجلة للعميل النقدي — يجب تحديد العميل أو تحصيل كامل المبلغ' };
+    }
     const paymentMethod = (['cash', 'card', 'installment', 'wallet', 'credit'].includes(String(data.paymentMethod))
       ? data.paymentMethod
       : 'cash') as PaymentMethod;
@@ -293,16 +386,17 @@ const actionHandlers: Record<
     const invoice: SaleInvoice = {
       id: `sale-${Date.now()}`,
       invoiceNumber: `INV-${Date.now()}`,
-      customerId: safeString(data.customerId, 80) || null,
+      customerId,
       customerName: safeString(data.customerName, 140) || 'عميل نقدي',
       items: saleItems,
       subtotal,
       discount,
+      ...(taxRate !== undefined ? { taxRate, taxableAmount: taxRes ? taxRes.taxableAmount : netItemsTotal, taxAmount: taxRes ? taxRes.taxAmount : 0, pricesIncludeVat } : {}),
       total,
       paid,
       remaining,
       paymentMethod,
-      paymentStatus: remaining <= 0 ? 'paid' : paid > 0 ? 'partial' : 'unpaid',
+      paymentStatus: remaining <= 0 ? 'paid' : paid > 0 ? 'partial' : 'credit',
       notes: safeString(data.notes, 300) || 'أُنشئت بواسطة المساعد الذكي',
       extraCharges: [],
       createdAt: new Date().toISOString(),
@@ -314,19 +408,26 @@ const actionHandlers: Record<
   },
 
   ADD_TRANSACTION: (data, dispatch, context) => {
-    const { treasuryAccounts = [] } = context as {
+    const { treasuryAccounts = [], lockedTreasuryAccounts } = context as {
       treasuryAccounts?: { id: string; name: string; type: string; balance: number }[];
+      lockedTreasuryAccounts?: AppState['lockedTreasuryAccounts'];
     };
     const accountId = safeString(data.accountId, 80);
     const account = accountId
       ? treasuryAccounts.find((a) => a.id === accountId)
       : treasuryAccounts.find((a) => a.type === 'safe') || treasuryAccounts[0];
     if (!account) return { success: false, message: 'No treasury account found' };
+    if (isTreasuryAccountLocked({ lockedTreasuryAccounts } as AppState, account.id)) {
+      return { success: false, message: 'الحساب المالي مغلق حالياً لجرد/إقفال الوردية' };
+    }
 
     const amount = nonNegativeNumber(data.amount, 0);
     if (amount <= 0) return { success: false, message: 'Transaction amount must be positive' };
 
     const txType = data.type === 'expense' ? 'expense' : 'income';
+    if (txType === 'expense' && (Number(account.balance) || 0) < amount) {
+      return { success: false, message: 'رصيد الخزينة أو الحساب غير كافٍ لتنفيذ المصروف' };
+    }
     const newTransaction: Transaction = {
       id: `tr-${Date.now()}`,
       accountId: account.id,
@@ -376,7 +477,13 @@ const actionHandlers: Record<
       customers?: Customer[];
       salesInvoices?: SaleInvoice[];
       purchaseInvoices?: PurchaseInvoice[];
+      returns?: ReturnInvoice[];
+      exchanges?: ExchangeInvoice[];
       transactions?: Transaction[];
+      fixedAssets?: FixedAsset[];
+      journalEntries?: JournalEntry[];
+      paymentAllocations?: AppState['paymentAllocations'];
+      auditLogs?: AppState['auditLogs'];
     };
     const branchId = ctx.activeBranchId;
     const inBranch = <T extends { branchId?: string }>(row: T) =>
@@ -422,22 +529,21 @@ const actionHandlers: Record<
       const totalDebt = debtors.reduce((s, c) => s + c.balance, 0);
       summary = `تقرير مديونيات العملاء: ${debtors.length} عميل مدين | إجمالي المديونية: ${totalDebt.toLocaleString()} ${currency}`;
     } else {
-      const totalSales = sales.reduce((s, i) => s + i.total, 0);
-      const itemMap = new Map(items.map((i) => [i.id, i]));
-      const cogs = sales.reduce(
-        (s, inv) =>
-          s +
-          inv.items.reduce((ls, li) => {
-            const it = itemMap.get(li.itemId);
-            return ls + (li.unitCost ?? it?.averageCost ?? it?.purchasePrice ?? 0) * li.quantity;
-          }, 0),
-        0,
-      );
-      const expenses = (ctx.transactions || [])
-        .filter((t) => t.type === 'expense' && inBranch(t) && inDateRange(t.createdAt, from, to))
-        .reduce((s, t) => s + t.amount, 0);
-      const net = totalSales - cogs - expenses;
-      summary = `ملخص الأرباح (${from} إلى ${to}): المبيعات ${totalSales.toLocaleString()} ${currency} | تكلفة المبيعات ${Math.round(cogs).toLocaleString()} ${currency} | المصروفات ${expenses.toLocaleString()} ${currency} | صافي الربح التقديري ${Math.round(net).toLocaleString()} ${currency}`;
+      const scopedState = {
+        items,
+        customers,
+        salesInvoices: (ctx.salesInvoices || []).filter(inBranch),
+        purchaseInvoices: (ctx.purchaseInvoices || []).filter(inBranch),
+        returns: (ctx.returns || []).filter(inBranch),
+        exchanges: (ctx.exchanges || []).filter(inBranch),
+        transactions: (ctx.transactions || []).filter(inBranch),
+        fixedAssets: ctx.fixedAssets || [],
+        journalEntries: ctx.journalEntries || [],
+        paymentAllocations: ctx.paymentAllocations || [],
+        auditLogs: ctx.auditLogs || [],
+      } as unknown as AppState;
+      const stmt = generateIncomeStatement(scopedState, from, to);
+      summary = `ملخص الأرباح (${from} إلى ${to}): صافي المبيعات ${stmt.totalSalesRevenue.toLocaleString()} ${currency} | تكلفة المبيعات ${stmt.costOfGoodsSold.toLocaleString()} ${currency} | المصروفات التشغيلية ${stmt.totalOperatingExpenses.toLocaleString()} ${currency} | صافي الربح ${stmt.netProfit.toLocaleString()} ${currency}`;
     }
 
     return {

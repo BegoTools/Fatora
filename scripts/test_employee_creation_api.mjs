@@ -14,7 +14,7 @@ if (!supabaseUrl || !supabaseAnonKey || !ownerEmail || !ownerPassword || !employ
 const supabase = createClient(supabaseUrl, supabaseAnonKey);
 const authSupabase = createClient(supabaseUrl, supabaseAnonKey, {
   auth: {
-    storageKey: 'easy-store-employee-provisioning',
+    storageKey: 'fatora-erp-employee-provisioning',
     persistSession: false,
     autoRefreshToken: false,
     detectSessionInUrl: false,

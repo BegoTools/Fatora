@@ -62,11 +62,12 @@ export function customerLedger(data: AppState): StatementEntry[] {
           inv,
         });
       }
-    } else if (status === 'reversed' && inv.postedAt && inv.reversedAt) {
-      // Preserve historical posting in its original period and record reversal at reversedAt
+    } else if (status === 'reversed' && inv.reversedAt) {
+      // Preserve historical posting in its original period (fallback to createdAt for legacy invoices)
+      const origPostedDate = inv.postedAt || inv.createdAt;
       rows.push({
         customerId: inv.customerId,
-        date: inv.postedAt,
+        date: origPostedDate,
         kind: 'invoice',
         ref: inv.invoiceNumber,
         debit: inv.total || 0,
@@ -94,7 +95,7 @@ export function customerLedger(data: AppState): StatementEntry[] {
   });
   data.customerAdjustments.forEach(a => rows.push({ customerId: a.customerId, date: a.createdAt, kind: 'adjustment', ref: '-', ...signed(a.amount || 0), note: a.reason || '' }));
   (data.customerTransactions || []).forEach(p => rows.push({ customerId: p.customerId, date: p.createdAt, kind: p.type === 'payment' ? 'payment' : 'adjustment', ref: p.relatedInvoiceNumber || '-', ...signed(Math.max(0, Number(p.amount) || 0) * (p.direction === 'credit' ? -1 : 1)), note: p.reason || '' }));
-  data.creditDebitNotes.filter(n => n.partyType === 'customer').forEach(n => rows.push({ customerId: n.partyId, date: n.createdAt, kind: n.direction, ref: n.number, ...signed((n.totalInclTax ?? n.amount ?? 0) * (n.direction === 'credit' ? -1 : 1)), note: n.reason || '' }));
+  data.creditDebitNotes.filter(n => n.partyType === 'customer' && n.settlementMode !== 'cash').forEach(n => rows.push({ customerId: n.partyId, date: n.createdAt, kind: n.direction, ref: n.number, ...signed((n.totalInclTax ?? n.amount ?? 0) * (n.direction === 'credit' ? -1 : 1)), note: n.reason || '' }));
   return rows.sort((a, b) => a.date.localeCompare(b.date));
 }
 

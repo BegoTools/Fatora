@@ -2,9 +2,10 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Plus, X, RotateCcw } from 'lucide-react';
 
-import { useApp } from '@/context/AppContext';
+import { cashAvailableForSale, useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { generateId, generateInvoiceNumber } from '@/db';
+import { round2 } from '@/lib/money';
 import type { ReturnInvoice, SaleItem, AuditLogEntry } from '@/types';
 
 const inp = 'w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary bg-card text-foreground';
@@ -50,7 +51,18 @@ export function Returns() {
         })
         .filter(li => li.quantity > 0)
     : [];
-  const returnTotal = returnItems.reduce((s, li) => s + li.total, 0);
+  const merchandiseReturnTotal = round2(returnItems.reduce((s, li) => s + li.total, 0));
+  const origMerchTotal = selectedInvoice
+    ? round2(Math.max(0, selectedInvoice.items.reduce((s, li) => s + li.total, 0) - ((selectedInvoice.loyaltyDiscount || 0) + (selectedInvoice.couponDiscount || 0))))
+    : 0;
+  const origTaxAmt = round2(Math.max(0, Number(selectedInvoice?.taxAmount) || 0));
+  const returnTaxAmt = selectedInvoice && origTaxAmt > 0 && origMerchTotal > 0
+    ? round2(Math.min(origTaxAmt, origTaxAmt * (merchandiseReturnTotal / origMerchTotal)))
+    : 0;
+  const returnTotal = origTaxAmt > 0 && selectedInvoice && !selectedInvoice.pricesIncludeVat
+    ? round2(merchandiseReturnTotal + returnTaxAmt)
+    : merchandiseReturnTotal;
+  const maxCashRefund = selectedInvoice ? round2(Math.min(returnTotal, cashAvailableForSale(state.data, selectedInvoice))) : 0;
 
   const openNew = () => {
     setInvoiceId(''); setQtys({}); setRefund(''); setNotes(''); setShowModal(true);
@@ -59,7 +71,7 @@ export function Returns() {
   const save = () => {
     if (returnItems.length === 0) return;
     const cust = selectedInvoice?.customerId ? customers.find(c => c.id === selectedInvoice.customerId) : undefined;
-    const refundAmount = Math.max(0, Math.min(returnTotal, Number(refund) || 0));
+    const refundAmount = maxCashRefund > 0 ? round2(Math.max(0, Math.min(maxCashRefund, Number(refund) || 0))) : 0;
     const ret: ReturnInvoice = {
       id: generateId('ret'),
       returnNumber: generateInvoiceNumber('RET', returns.map(i => i.returnNumber)),
@@ -181,11 +193,36 @@ export function Returns() {
                 <span className="text-muted-foreground">{t('returns.returnTotal')}</span>
                 <span className="font-mono text-primary">{formatCurrency(returnTotal)}</span>
               </div>
+              {returnTaxAmt > 0 && (
+                <div className={`flex justify-between text-xs text-muted-foreground ${isRTL ? 'flex-row-reverse' : ''}`}>
+                  <span>{isRTL ? 'تشمل ضريبة القيمة المضافة المستردة' : 'Includes Reversed VAT'}</span>
+                  <span className="font-mono">{formatCurrency(returnTaxAmt)}</span>
+                </div>
+              )}
 
               <div>
-                <label className="block text-xs text-muted-foreground mb-1">{t('returns.refund')}</label>
-                <input type="number" min={0} max={returnTotal} value={refund} onChange={e => setRefund(e.target.value)} placeholder={String(returnTotal)} className={`${inp} font-mono`} />
-                <p className="text-[11px] text-muted-foreground mt-1">{t('returns.refundHint')}</p>
+                <div className={`flex justify-between text-xs text-muted-foreground mb-1 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                  <label>{t('returns.refund')}</label>
+                  <span>{isRTL ? `الحد المتاح للاسترداد النقدي: ${formatCurrency(maxCashRefund)}` : `Max cash refund: ${formatCurrency(maxCashRefund)}`}</span>
+                </div>
+                <input
+                  type="number"
+                  min={0}
+                  max={maxCashRefund}
+                  disabled={maxCashRefund <= 0}
+                  value={maxCashRefund <= 0 ? '0' : refund}
+                  onChange={e => {
+                    const v = Math.max(0, Math.min(maxCashRefund, Number(e.target.value) || 0));
+                    setRefund(e.target.value === '' ? '' : String(v));
+                  }}
+                  placeholder={String(maxCashRefund)}
+                  className={`${inp} font-mono disabled:opacity-50`}
+                />
+                <p className="text-[11px] text-muted-foreground mt-1">
+                  {maxCashRefund <= 0 && selectedInvoice
+                    ? (isRTL ? 'الفاتورة أصلها آجل غير مدفوع — قيمة المرتجع تُخصم تلقائياً من رصيد العميل دون صرف نقدية.' : 'Original sale was unpaid credit — return reduces customer balance with no cash disbursement.')
+                    : t('returns.refundHint')}
+                </p>
               </div>
 
               <div>

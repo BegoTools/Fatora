@@ -12,6 +12,7 @@ import { printReport } from '@/services/reportPrint';
 import { buildCustomerStatement } from '@/services/customerStatement';
 import { inDateRange, isPosted } from '@/services/reporting';
 import { postPartyVoucher } from '@/services/treasuryControls';
+import { round2 } from '@/lib/money';
 
 const emptyForm = { name: '', nameAr: '', phone: '', email: '', address: '', creditLimit: 0, notes: '' };
 const inp = 'w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary bg-card text-foreground';
@@ -22,7 +23,7 @@ export function Customers() {
   const { state, dispatch } = useApp();
   const { user, can } = useAuth();
   const canAdjustCustomerBalance = can('customers', 'edit');
-  const { customers, salesInvoices, customerTransactions = [], treasuryAccounts } = state.data;
+  const { customers, salesInvoices, returns = [], exchanges = [], creditDebitNotes = [], customerTransactions = [], treasuryAccounts } = state.data;
 
   const [search, setSearch] = useState('');
   const [showModal, setShowModal] = useState(false);
@@ -42,10 +43,25 @@ export function Customers() {
 
   const stats = (id: string) => {
     const invs = salesInvoices.filter(inv => inv.customerId === id && isPosted(inv));
-    const totalPurchases = invs.reduce((s, i) => s + (i.total || 0), 0);
-    const totalPayments = invs.reduce((s, i) => s + (i.paid || 0), 0) + customerTransactions.filter(transaction => transaction.customerId === id && transaction.type === 'payment' && transaction.direction === 'credit').reduce((sum, transaction) => sum + transaction.amount, 0);
+    const rets = returns.filter(r => r.customerId === id);
+    const exchs = exchanges.filter(e => e.customerId === id);
+    const custNotes = creditDebitNotes.filter(n => n.partyType === 'customer' && n.partyId === id && n.settlementMode !== 'cash');
+    const netPurchases = round2(
+      invs.reduce((s, i) => s + (i.total || 0), 0)
+      - rets.reduce((s, r) => s + (r.total || 0), 0)
+      + exchs.reduce((s, e) => s + (e.priceDifference || 0), 0)
+      + custNotes.reduce((s, n) => s + ((n.totalInclTax ?? n.amount ?? 0) * (n.direction === 'debit' ? 1 : -1)), 0),
+    );
+    const totalPayments = round2(
+      invs.reduce((s, i) => s + (i.paid || 0), 0)
+      - rets.reduce((s, r) => s + (r.refund || 0), 0)
+      + exchs.reduce((s, e) => s + (e.paid || 0), 0)
+      + customerTransactions
+          .filter(transaction => transaction.customerId === id && transaction.type === 'payment' && transaction.direction === 'credit')
+          .reduce((sum, transaction) => sum + transaction.amount, 0),
+    );
     const lastPurchase = invs.reduce<string | null>((last, i) => (!last || i.createdAt > last ? i.createdAt : last), null);
-    return { count: invs.length, totalPurchases, totalPayments, lastPurchase };
+    return { count: invs.length, totalPurchases: netPurchases, totalPayments, lastPurchase };
   };
 
   const filtered = useMemo(() => {
@@ -161,6 +177,9 @@ export function Customers() {
     const st = stats(accountCustomer.id);
     const labels = { invoice: t('customers.stmtInvoice'), return: t('customers.stmtReturn'), exchange: t('customers.stmtExchange'), adjustment: t('customers.stmtAdjust'), payment: isRTL ? 'سند قبض' : 'Receipt voucher', credit: isRTL ? 'إشعار دائن' : 'Credit note', debit: isRTL ? 'إشعار مدين' : 'Debit note' };
     const statementRows = buildCustomerStatement(state.data, accountCustomer.id).map(row => ({ ...row, type: labels[row.kind] }));
+    const priorOpeningBalance = statementFrom
+      ? round2(statementRows.filter(row => row.date.slice(0, 10) < statementFrom).reduce((s, r) => s + r.debit - r.credit, 0))
+      : 0;
     const filteredStatementRows = statementRows.filter(row => inDateRange(row.date, statementFrom, statementTo));
     const unpostedCount = salesInvoices.filter(inv => inv.customerId === accountCustomer.id && !isPosted(inv) && inv.lifecycleStatus !== 'reversed').length;
     const exportStatementPdf = () => printReport({
@@ -224,7 +243,18 @@ export function Customers() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
-                {filteredStatementRows.length === 0 && (
+                {statementFrom && (
+                  <tr className="bg-muted/20 font-medium">
+                    <td className="px-3 py-2 whitespace-nowrap">{statementFrom}</td>
+                    <td className="px-3 py-2">{isRTL ? 'رصيد سابق مرحّل' : 'Opening Balance'}</td>
+                    <td className="px-3 py-2 font-mono text-muted-foreground">—</td>
+                    <td className="px-3 py-2 font-mono">{priorOpeningBalance > 0 ? formatCurrency(priorOpeningBalance) : '-'}</td>
+                    <td className="px-3 py-2 font-mono">{priorOpeningBalance < 0 ? formatCurrency(Math.abs(priorOpeningBalance)) : '-'}</td>
+                    <td className="px-3 py-2 font-mono font-bold">{formatCurrency(priorOpeningBalance)}</td>
+                    <td className="px-3 py-2"></td>
+                  </tr>
+                )}
+                {filteredStatementRows.length === 0 && !statementFrom && (
                   <tr><td colSpan={7} className="px-3 py-6 text-center text-muted-foreground">{t('customers.noTransactions')}</td></tr>
                 )}
                 {filteredStatementRows.map((r, idx) => {

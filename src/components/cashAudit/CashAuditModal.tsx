@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { FocusTrap } from '@/components/ui/FocusTrap';
 import { useApp } from '@/context/AppContext';
 import { performCashAudit } from '@/services/cashAudit';
+import { isTreasuryAccountLocked } from '@/services/treasuryControls';
 import { DollarSign, CheckCircle2, AlertTriangle, ShieldAlert } from 'lucide-react';
 
 export function CashAuditModal({ isOpen, onClose }: { isOpen: boolean; onClose: () => void }) {
@@ -11,35 +12,53 @@ export function CashAuditModal({ isOpen, onClose }: { isOpen: boolean; onClose: 
   const treasuries = state.data.treasuryAccounts || [];
 
   const [selectedTreasuryId, setSelectedTreasuryId] = useState(treasuries[0]?.id || '');
-  const [actualCashBalance, setActualCashBalance] = useState<number>(0);
+  const [actualCashBalance, setActualCashBalance] = useState<number>(() => treasuries[0]?.balance ?? 0);
   const [notes, setNotes] = useState('');
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const acc = (state.data.treasuryAccounts || []).find(tr => tr.id === selectedTreasuryId) || (state.data.treasuryAccounts || [])[0];
+    if (acc) {
+      setSelectedTreasuryId(acc.id);
+      setActualCashBalance(acc.balance);
+    }
+  }, [isOpen, selectedTreasuryId, state.data.treasuryAccounts]);
 
   if (!isOpen) return null;
 
-  const currentTreasury = treasuries.find(t => t.id === selectedTreasuryId) || treasuries[0];
+  const currentTreasury = treasuries.find(tr => tr.id === selectedTreasuryId) || treasuries[0];
+  const isLocked = currentTreasury ? isTreasuryAccountLocked(state.data, currentTreasury.id) : false;
   const bookBalance = currentTreasury ? currentTreasury.balance : 0;
   const difference = actualCashBalance - bookBalance;
 
   const handleAudit = () => {
     if (!currentTreasury) return;
-
-    const { updatedState, auditRecord } = performCashAudit(state.data, {
-      treasuryAccount: currentTreasury,
-      actualCashBalance,
-      notes,
-    });
-
-    dispatch({ type: 'SET_STATE', payload: updatedState });
-
-    if (auditRecord.status === 'matched') {
-      showToast(t('cashAudit.matchedSuccess'), 'success');
-    } else if (auditRecord.status === 'deficit') {
-      showToast(t('cashAudit.deficitRecorded', { amount: Math.abs(auditRecord.difference) }), 'warning');
-    } else {
-      showToast(t('cashAudit.surplusRecorded', { amount: auditRecord.difference }), 'info');
+    if (isLocked) {
+      showToast('هذه الخزينة مغلقة حالياً لإغلاق الوردية ولا يمكن جردها قبل إعادة الفتح.', 'error');
+      return;
     }
 
-    onClose();
+    try {
+      const { updatedState, auditRecord } = performCashAudit(state.data, {
+        treasuryAccount: currentTreasury,
+        actualCashBalance,
+        notes,
+      });
+
+      dispatch({ type: 'SET_STATE', payload: updatedState });
+
+      if (auditRecord.status === 'matched') {
+        showToast(t('cashAudit.matchedSuccess'), 'success');
+      } else if (auditRecord.status === 'deficit') {
+        showToast(t('cashAudit.deficitRecorded', { amount: Math.abs(auditRecord.difference) }), 'warning');
+      } else {
+        showToast(t('cashAudit.surplusRecorded', { amount: auditRecord.difference }), 'info');
+      }
+
+      onClose();
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'تعذر تنفيذ جرد الخزينة.', 'error');
+    }
   };
 
   return (
@@ -129,10 +148,11 @@ export function CashAuditModal({ isOpen, onClose }: { isOpen: boolean; onClose: 
           </button>
           <button
             onClick={handleAudit}
-            className="px-5 py-2 text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl text-sm font-bold transition flex items-center gap-2"
+            disabled={isLocked}
+            className="px-5 py-2 text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 rounded-xl text-sm font-bold transition flex items-center gap-2"
           >
             <CheckCircle2 className="w-4 h-4" />
-            <span>{t('cashAudit.confirmAudit')}</span>
+            <span>{isLocked ? 'الخزينة مغلقة' : t('cashAudit.confirmAudit')}</span>
           </button>
         </div>
       </div>

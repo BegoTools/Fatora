@@ -6,9 +6,9 @@ const resources = {
   en: {
     translation: {
       app: {
-        name: 'Fatora',
+        name: 'Fatora ERP',
         tagline: 'Retail ERP System',
-        version: 'v1.0.1',
+        version: 'v1.0.3',
       },
       nav: {
         dashboard: 'Dashboard',
@@ -621,7 +621,7 @@ const resources = {
         theme: 'Theme',
         ai: 'AI Assistant',
         aiAdminTitle: 'AI Assistant Management (Admin)',
-        aiDesc: 'Configure multi-provider AI routing, free models, fallback priority, and usage limits for all Fatora users.',
+        aiDesc: 'Configure multi-provider AI routing, free models, fallback priority, and usage limits for all Fatora ERP users.',
         aiAdminOnlyHint: 'This control panel is restricted to Technical Support administration.',
         aiProvider: 'Active Provider',
         aiModel: 'Active Model',
@@ -849,12 +849,12 @@ const resources = {
       },
       closeBackup: {
         title: 'Save a Local Backup Before Closing?',
-        subtitle: 'Keep a local copy of your Fatora database on this computer in case of system or server issues.',
+        subtitle: 'Keep a local copy of your Fatora ERP database on this computer in case of system or server issues.',
         countdownLabel: 'Closing automatically in {{seconds}}s',
         saveAndCloseBtn: 'Save Local Backup & Close',
         savingBtn: 'Saving backup...',
         declineAndCloseBtn: 'Skip & Close Now',
-        stayBtn: 'Stay in Fatora',
+        stayBtn: 'Stay in Fatora ERP',
         savedToast: 'Local backup saved successfully.',
       },
       updates: {
@@ -900,9 +900,9 @@ const resources = {
   ar: {
     translation: {
       app: {
-        name: 'Fatora',
+        name: 'Fatora ERP',
         tagline: 'نظام إدارة المخازن والحسابات',
-        version: 'v1.0.1',
+        version: 'v1.0.3',
       },
       nav: {
         dashboard: 'لوحة التحكم',
@@ -1515,7 +1515,7 @@ const resources = {
         theme: 'المظهر',
         ai: 'المساعد الذكي',
         aiAdminTitle: 'إدارة المساعد الذكي (لوحة التحكم)',
-        aiDesc: 'توجيه مزودي الذكاء الاصطناعي، النماذج المجانية، ترتيب البدائل التلقائي، وحدود الاستخدام لكل مستخدمي Fatora.',
+        aiDesc: 'توجيه مزودي الذكاء الاصطناعي، النماذج المجانية، ترتيب البدائل التلقائي، وحدود الاستخدام لكل مستخدمي Fatora ERP.',
         aiAdminOnlyHint: 'هذه اللوحة مخصصة لإدارة الدعم الفني فقط ولا تظهر للمستخدمين.',
         aiProvider: 'المزود النشط',
         aiModel: 'النموذج النشط',
@@ -1742,7 +1742,7 @@ const resources = {
       },
       closeBackup: {
         title: 'حفظ نسخة احتياطية قبل الإغلاق؟',
-        subtitle: 'يُنصح بحفظ نسخة احتياطية من قاعدة بيانات فاتورة محليًا على جهازك لحماية بياناتك في حال حدوث أي مشكلة في النظام أو الخوادم.',
+        subtitle: 'يُنصح بحفظ نسخة احتياطية من قاعدة بيانات Fatora ERP محليًا على جهازك لحماية بياناتك في حال حدوث أي مشكلة في النظام أو الخوادم.',
         countdownLabel: 'سيتم إغلاق التطبيق تلقائيًا خلال {{seconds}} ثانية',
         saveAndCloseBtn: 'حفظ نسخة احتياطية وإغلاق',
         savingBtn: 'جارٍ حفظ النسخة الاحتياطية...',

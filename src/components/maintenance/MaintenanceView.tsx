@@ -4,7 +4,7 @@ import { useApp } from '@/context/AppContext';
 import { FocusTrap } from '@/components/ui/FocusTrap';
 import { createMaintenanceReceipt, getTechnicianLedger } from '@/services/maintenance';
 import { inDateRange } from '@/services/reporting';
-import type { MaintenanceStatus } from '@/types';
+import type { MaintenanceReceipt, MaintenanceStatus, PaymentMethod } from '@/types';
 import { Wrench, Plus, Search, UserCheck } from 'lucide-react';
 
 export function MaintenanceView({ dateFrom, dateTo }: { dateFrom?: string; dateTo?: string } = {}) {
@@ -26,6 +26,11 @@ export function MaintenanceView({ dateFrom, dateTo }: { dateFrom?: string; dateT
   const [expectedDeliveryDate] = useState(() =>
     new Date(Date.now() + 86400000 * 3).toISOString().split('T')[0]
   );
+  const [deliveryTarget, setDeliveryTarget] = useState<MaintenanceReceipt | null>(null);
+  const [deliveryFinalCost, setDeliveryFinalCost] = useState(0);
+  const [deliveryCollectBalance, setDeliveryCollectBalance] = useState(true);
+  const [deliveryPayCommission, setDeliveryPayCommission] = useState(false);
+  const [deliveryPaymentMethod, setDeliveryPaymentMethod] = useState<PaymentMethod>('cash');
 
   const rawReceipts = state.data.maintenanceReceipts || [];
   const receipts = dateFrom && dateTo
@@ -76,9 +81,39 @@ export function MaintenanceView({ dateFrom, dateTo }: { dateFrom?: string; dateT
     setTechnicianCommission(0);
   };
 
-  const handleStatusChange = (id: string, status: MaintenanceStatus) => {
-    dispatch({ type: 'UPDATE_MAINTENANCE_STATUS', payload: { id, status } });
+  const handleStatusChange = (receipt: MaintenanceReceipt, status: MaintenanceStatus) => {
+    if (status === receipt.status) return;
+    if (status === 'delivered') {
+      setDeliveryTarget(receipt);
+      setDeliveryFinalCost(receipt.expectedCost || 0);
+      setDeliveryCollectBalance(true);
+      setDeliveryPayCommission(false);
+      setDeliveryPaymentMethod('cash');
+      return;
+    }
+    if (status === 'cancelled' && receipt.depositPaid > 0) {
+      if (!window.confirm(`هل تؤكد إلغاء الإيصال #${receipt.receiptNumber} وردّ العربون (${receipt.depositPaid} ج.م) من الخزينة؟`)) return;
+    }
+    dispatch({ type: 'UPDATE_MAINTENANCE_STATUS', payload: { id: receipt.id, status } });
     showToast('تم تحديث حالة الصيانة بنجاح', 'success');
+  };
+
+  const handleConfirmDelivery = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deliveryTarget) return;
+    dispatch({
+      type: 'UPDATE_MAINTENANCE_STATUS',
+      payload: {
+        id: deliveryTarget.id,
+        status: 'delivered',
+        finalCost: Math.max(0, Number(deliveryFinalCost) || 0),
+        collectBalance: deliveryCollectBalance,
+        payCommission: deliveryPayCommission,
+        paymentMethod: deliveryPaymentMethod,
+      },
+    });
+    showToast('تم تسليم الجهاز وإثبات التسوية المالية بنجاح', 'success');
+    setDeliveryTarget(null);
   };
 
 
@@ -185,8 +220,9 @@ export function MaintenanceView({ dateFrom, dateTo }: { dateFrom?: string; dateT
                         <td className="p-4">
                           <select
                             value={r.status}
-                            onChange={e => handleStatusChange(r.id, e.target.value as MaintenanceStatus)}
-                            className="bg-gray-50 border border-gray-200 rounded-lg px-2.5 py-1 text-xs focus:outline-none"
+                            disabled={r.status === 'delivered' || r.status === 'cancelled'}
+                            onChange={e => handleStatusChange(r, e.target.value as MaintenanceStatus)}
+                            className="bg-gray-50 border border-gray-200 rounded-lg px-2.5 py-1 text-xs focus:outline-none disabled:opacity-60"
                           >
                             <option value="received">مستلم</option>
                             <option value="under_inspection">قيد الفحص</option>
@@ -339,6 +375,57 @@ export function MaintenanceView({ dateFrom, dateTo }: { dateFrom?: string; dateT
                 <button type="submit" className="px-4 py-2 text-white bg-blue-600 rounded-lg">
                   حفظ الفاتورة
                 </button>
+              </div>
+            </form>
+          </div>
+        </div>
+        </FocusTrap>
+      )}
+
+      {deliveryTarget && (
+        <FocusTrap>
+        <div role="dialog" aria-modal="true" className="fixed inset-0 bg-black/40 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-xl space-y-4">
+            <h3 className="text-lg font-bold text-gray-900">تسوية تسليم الصيانة #{deliveryTarget.receiptNumber}</h3>
+            <form onSubmit={handleConfirmDelivery} className="space-y-3 text-sm">
+              <div>
+                <label className="block text-gray-700 font-medium mb-1">التكلفة النهائية للصيانة</label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  value={deliveryFinalCost}
+                  onChange={e => setDeliveryFinalCost(parseFloat(e.target.value) || 0)}
+                  className="w-full border rounded-lg p-2 font-mono"
+                />
+              </div>
+              <div className="bg-gray-50 rounded-lg p-3 text-xs space-y-1">
+                <div className="flex justify-between"><span>العربون المدفوع مسبقاً:</span><span className="font-mono">{deliveryTarget.depositPaid} ج.م</span></div>
+                <div className="flex justify-between font-bold text-blue-700"><span>المتبقي / المرتجع عند التسليم:</span><span className="font-mono">{Math.round((deliveryFinalCost - deliveryTarget.depositPaid) * 100) / 100} ج.م</span></div>
+              </div>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" checked={deliveryCollectBalance} onChange={e => setDeliveryCollectBalance(e.target.checked)} />
+                <span>تحصيل المبلغ المتبقي فوراً عند التسليم</span>
+              </label>
+              {deliveryCollectBalance && deliveryFinalCost > deliveryTarget.depositPaid && (
+                <div>
+                  <label className="block text-gray-700 font-medium mb-1">وسيلة التحصيل</label>
+                  <select value={deliveryPaymentMethod} onChange={e => setDeliveryPaymentMethod(e.target.value as PaymentMethod)} className="w-full border rounded-lg p-2">
+                    <option value="cash">نقدي (الخزينة)</option>
+                    <option value="card">بطاقة / بنك</option>
+                    <option value="wallet">محفظة إلكترونية</option>
+                  </select>
+                </div>
+              )}
+              {(deliveryTarget.technicianCommission || 0) > 0 && (
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" checked={deliveryPayCommission} onChange={e => setDeliveryPayCommission(e.target.checked)} />
+                  <span>صرف عمولة الفني ({deliveryTarget.technicianCommission} ج.م) من الخزينة الآن</span>
+                </label>
+              )}
+              <div className="flex justify-end gap-2 pt-3 border-t">
+                <button type="button" onClick={() => setDeliveryTarget(null)} className="px-4 py-2 text-gray-600 bg-gray-100 rounded-lg">إلغاء</button>
+                <button type="submit" className="px-4 py-2 text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg font-bold">تأكيد التسليم والترحيل</button>
               </div>
             </form>
           </div>

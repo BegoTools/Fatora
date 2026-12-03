@@ -2,6 +2,7 @@
 // posting a count alter stock.  This prevents accidental negative balances.
 import type { AppState, AuditLogEntry, Item } from '@/types';
 import { generateId } from '@/db';
+import { postJournalEntry } from '@/services/journal';
 
 export interface Warehouse { id: string; name: string; nameAr: string; code: string; address?: string; isMain: boolean; isActive: boolean; createdAt: string; }
 export interface StockByWarehouse { warehouseId: string; quantity: number; }
@@ -117,8 +118,39 @@ export function approveStockCount(state: AppState, countId: string, approvedBy: 
 }
 export function postStockCount(state: AppState, countId: string, postedBy: string) {
   const data = state as WarehouseState; const count = (data.stockCounts ?? []).find(x => x.id === countId); if (!count || count.status !== 'approved') throw new Error('Only approved counts can be posted.');
-  const items = state.items.map(item => { const line = count.lines.find(x => x.itemId === item.id); if (!line) return item; const delta = line.countedQuantity - quantity(item, count.warehouseId); const global = item.stockQuantity + delta; if (!negativeAllowed(state) && global < 0) throw new Error(`Count would make ${item.name} negative.`); return { ...setQuantity(item, count.warehouseId, line.countedQuantity), stockQuantity: global }; });
-  const countRecord = { ...count, status: 'posted' as const, postedAt: stamp(), postedBy }; const next = { ...data, items, stockCounts: (data.stockCounts ?? []).map(x => x.id === countId ? countRecord : x) };
+  let totalVarianceValue = 0;
+  const items = state.items.map(item => {
+    const line = count.lines.find(x => x.itemId === item.id);
+    if (!line) return item;
+    const delta = line.countedQuantity - quantity(item, count.warehouseId);
+    const global = item.stockQuantity + delta;
+    if (!negativeAllowed(state) && global < 0) throw new Error(`Count would make ${item.name} negative.`);
+    const unitCost = Number.isFinite(Number(item.averageCost)) ? Number(item.averageCost) : Math.max(0, Number(item.purchasePrice) || 0);
+    totalVarianceValue = Math.round((totalVarianceValue + delta * unitCost) * 100) / 100;
+    return { ...setQuantity(item, count.warehouseId, line.countedQuantity), stockQuantity: global };
+  });
+  const countRecord = { ...count, status: 'posted' as const, postedAt: stamp(), postedBy };
+  let next: AppState = { ...data, items };
+  (next as WarehouseState).stockCounts = (data.stockCounts ?? []).map(x => x.id === countId ? countRecord : x);
+  if (totalVarianceValue !== 0) {
+    const absVal = Math.abs(totalVarianceValue);
+    next = postJournalEntry(next, {
+      sourceType: 'adjustment',
+      sourceId: `stock-count:${count.id}`,
+      description: `Stock Count Variance — ${count.countNumber}`,
+      date: stamp().slice(0, 10),
+      createdBy: postedBy,
+      lines: totalVarianceValue > 0
+        ? [
+            { accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: absVal, credit: 0, memo: count.countNumber },
+            { accountId: 'acc-inventory-adjustment', accountName: 'Inventory Adjustment', accountNameAr: 'تسويات جردية', debit: 0, credit: absVal, memo: count.countNumber },
+          ]
+        : [
+            { accountId: 'acc-inventory-adjustment', accountName: 'Inventory Adjustment', accountNameAr: 'تسويات جردية', debit: absVal, credit: 0, memo: count.countNumber },
+            { accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: 0, credit: absVal, memo: count.countNumber },
+          ],
+    }).updatedState;
+  }
   return { updatedState: audit(next, 'POST', 'stock_count', countId, `Posted ${count.countNumber}.`, postedBy), countRecord };
 }
 export function getReplenishmentRequests(state: AppState, warehouseId = MAIN_WAREHOUSE_ID): ReplenishmentRequest[] {

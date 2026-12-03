@@ -7,7 +7,7 @@ import { printDocument } from '@/services/printDocument';
 import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { generateId, generateInvoiceNumber } from '@/db';
-import { round2 } from '@/services/tax';
+import { round2, computeInvoiceTax } from '@/services/tax';
 import { getInvoiceEffectiveRemaining, isTreasuryAccountLocked } from '@/services/treasuryControls';
 import type { Item, SaleInvoice, ExtraCharge, Customer, AuditLogEntry, TenderAllocation } from '@/types';
 import { InvoiceView } from '@/components/invoice/InvoiceView';
@@ -40,6 +40,8 @@ interface CartItem {
   quantity: number;
   unitPrice: number;
   discount: number;
+  unitFactor?: number;
+  unitName?: string;
 }
 
 export function Sales() {
@@ -56,6 +58,7 @@ export function Sales() {
   const [selectedCustomer, setSelectedCustomer] = useState<string>('');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
   const [amountPaid, setAmountPaid] = useState('');
+  const [amountPaidManuallyEdited, setAmountPaidManuallyEdited] = useState(false);
   const [showReceipt, setShowReceipt] = useState(false);
   const [lastInvoice, setLastInvoice] = useState<SaleInvoice | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
@@ -101,14 +104,34 @@ export function Sales() {
   const productPages = Math.ceil(filteredProducts.length / itemsPerPage);
   const paginatedProducts = filteredProducts.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
 
+  const defaultTaxRate = state.data.company?.vatRate ?? 0.14;
+  const defaultPricesIncludeVat = Boolean(state.data.company?.pricesIncludeVat);
+
+  const taxResult = useMemo(
+    () =>
+      computeInvoiceTax({
+        lines: cart.map(ci => ({
+          itemId: ci.item.id,
+          quantity: ci.quantity,
+          unitPrice: ci.unitPrice,
+          discount: ci.discount ?? 0,
+        })),
+        items,
+        defaultTaxRate,
+        pricesIncludeVat: defaultPricesIncludeVat,
+        invoiceDiscount: 0,
+      }),
+    [cart, items, defaultTaxRate, defaultPricesIncludeVat],
+  );
+
   const cartSubtotal = round2(cart.reduce((sum, ci) => sum + (ci.unitPrice * ci.quantity), 0));
   const cartDiscount = round2(cart.reduce((sum, ci) => sum + (ci.discount ?? 0), 0));
-  const cartTotal = round2(cartSubtotal - cartDiscount + extraCharges.reduce((sum, ec) => sum + (ec.amount ?? 0), 0));
+  const extraChargesSum = round2(extraCharges.reduce((sum, ec) => sum + (ec.amount ?? 0), 0));
+  const cartTaxableAmount = taxResult.taxableAmount;
+  const cartTaxAmount = taxResult.taxAmount;
+  const cartTotal = round2(taxResult.totalInclTax + extraChargesSum);
 
-
-
-
-  // الحساب السابق = رصيد العميل الحالي قبل أثر هذه الفاتورة (يُستثنى أثر الفاتورة عند التعديل)
+  // الحساب السابق = رصيد العميل الحالي قبل أثر هذه الفاتورة (للعرض الإرشادي فقط ولا يدخل في صافي الفاتورة)
   const previousBalance = useMemo(() => {
     const cust = customers.find(c => c.id === selectedCustomer);
     let bal = cust?.balance ?? 0;
@@ -125,8 +148,23 @@ export function Sales() {
       (item.unit || '').trim().toLowerCase(),
     );
 
-  // إجمالي المطلوب = الحساب السابق + إجمالي الفاتورة الحالية
-  const grandTotalDue = Math.round((previousBalance + cartTotal) * 100) / 100;
+  // المستحق على الفاتورة الحالية فقط (معزول عن الحساب السابق)
+  const grandTotalDue = cartTotal;
+
+  useEffect(() => {
+    if (editingInvoiceId || amountPaidManuallyEdited) return;
+    if (paymentMethod === 'credit' && selectedCustomer) {
+      setAmountPaid('0');
+      setSplitTenders(prev => prev.map(t => ({ ...t, amount: t.method === 'credit' ? grandTotalDue : 0 })));
+      return;
+    }
+    if (!selectedCustomer && paymentMethod === 'credit') {
+      setPaymentMethod('cash');
+    }
+    const activeMethod = !selectedCustomer && paymentMethod === 'credit' ? 'cash' : paymentMethod;
+    setAmountPaid(grandTotalDue > 0 ? String(grandTotalDue) : '');
+    setSplitTenders(prev => prev.map(t => ({ ...t, amount: t.method === activeMethod ? grandTotalDue : 0 })));
+  }, [grandTotalDue, selectedCustomer, paymentMethod, editingInvoiceId, amountPaidManuallyEdited]);
 
   const paidAmount = Number(amountPaid) || 0;
   const checkoutPayment = paidAmount;
@@ -190,6 +228,7 @@ export function Sales() {
     beginCheckout(checkoutGuard.current);
     setCart([]);
     setAmountPaid('');
+    setAmountPaidManuallyEdited(false);
     setExtraCharges([]);
     setSplitTenders([{ method: 'cash', amount: 0 }, { method: 'card', amount: 0 }, { method: 'wallet', amount: 0 }, { method: 'credit', amount: 0 }]);
   };
@@ -202,7 +241,7 @@ export function Sales() {
     setPaymentMethod('cash');
   };
 
-  const handleCheckout = () => {
+  const handleCheckout = (targetStatus: 'posted' | 'draft' = 'posted') => {
     if (cart.length === 0) return;
     if (!beginCheckout(checkoutGuard.current)) return;
 
@@ -240,17 +279,29 @@ export function Sales() {
       }
     }
 
-    // المدفوع يُطبَّق على إجمالي المطلوب (الحساب السابق + الفاتورة الحالية)
     const fallbackPaid = round2(Math.max(0, Math.min(paidAmount, grandTotalDue)));
-    const paid = splitValidation.tendered > 0 ? splitValidation.paid : fallbackPaid;
-    const remaining = Math.round((grandTotalDue - paid) * 100) / 100;
+    const paid = paymentMethod === 'credit' && splitValidation.tendered === 0
+      ? 0
+      : (splitValidation.tendered > 0 ? splitValidation.paid : fallbackPaid);
+    const remaining = round2(grandTotalDue - paid);
     const paymentStatus: 'paid' | 'partial' | 'unpaid' | 'credit' =
       remaining <= 0 ? 'paid' : paid > 0 ? 'partial' : 'credit';
 
-    if (remaining > 0 && cust && cust.creditLimit > 0 && remaining > cust.creditLimit) {
-      toast.error(t('sales.creditLimitExceeded') || 'الرصيد المتبقي يتجاوز الحد الائتماني للعميل!');
+    if (!selectedCustomer && remaining > 0) {
+      toast.error(isRTL ? 'العميل النقدي يجب أن يسدد كامل الفاتورة — اختر عميلاً مسجلاً للبيع الآجل.' : 'Walk-in customers must pay in full. Select a customer for credit sales.');
       endCheckout(checkoutGuard.current);
       return;
+    }
+
+    if (remaining > 0 && cust && cust.creditLimit > 0) {
+      const openDraftDebt = salesInvoices
+        .filter(inv => inv.customerId === cust.id && inv.id !== editingInvoiceId && (inv.lifecycleStatus === 'draft' || inv.lifecycleStatus === 'approved'))
+        .reduce((s, inv) => s + Math.max(0, round2(inv.total - inv.paid)), 0);
+      if (round2(previousBalance + openDraftDebt + remaining) > cust.creditLimit) {
+        toast.error(t('sales.creditLimitExceeded') || 'الرصيد المتبقي يتجاوز الحد الائتماني للعميل!');
+        endCheckout(checkoutGuard.current);
+        return;
+      }
     }
 
     const lineItems = cart.map(ci => ({
@@ -302,6 +353,10 @@ export function Sales() {
         items: lineItems,
         subtotal: cartSubtotal,
         discount: cartDiscount,
+        taxRate: defaultTaxRate,
+        taxableAmount: cartTaxableAmount,
+        taxAmount: cartTaxAmount,
+        pricesIncludeVat: defaultPricesIncludeVat,
         total: cartTotal,
         extraCharges,
         paid,
@@ -343,6 +398,10 @@ export function Sales() {
       items: lineItems,
       subtotal: cartSubtotal,
       discount: cartDiscount,
+      taxRate: defaultTaxRate,
+      taxableAmount: cartTaxableAmount,
+      taxAmount: cartTaxAmount,
+      pricesIncludeVat: defaultPricesIncludeVat,
       total: cartTotal,
       extraCharges,
       paid,
@@ -355,17 +414,22 @@ export function Sales() {
       tenders,
       branchId: activeBranchId,
       paymentStatus,
-      lifecycleStatus: 'draft',
+      lifecycleStatus: targetStatus,
+      ...(targetStatus === 'posted' ? { postedAt: now, postedBy: user?.name || 'System' } : {}),
       notes: '',
-      createdAt: new Date().toISOString(),
+      createdAt: now,
       createdBy: user?.name || 'System',
       createdById: user?.id,
     };
 
     dispatch({ type: 'ADD_SALE', payload: newInvoice });
-    toast.info(isRTL ? 'حُفظت الفاتورة كمسودة. اعتمدها ثم رحّلها من قائمة الفواتير لتحديث الأرصدة والمخزون.' : 'Invoice saved as a draft. Approve and post it from the invoice list to update balances and stock.');
-    setLastInvoice(newInvoice);
-    setShowReceipt(true);
+    if (targetStatus === 'posted') {
+      toast.success(isRTL ? 'تم ترحيل الفاتورة وتحديث المخزون والخزينة بنجاح.' : 'Invoice posted and stock/treasury updated.');
+      setLastInvoice(newInvoice);
+      setShowReceipt(true);
+    } else {
+      toast.info(isRTL ? 'حُفظت الفاتورة كمسودة دون أثر مالي حتى يتم اعتمادها وترحيلها.' : 'Invoice saved as a draft with no financial impact until approved and posted.');
+    }
     clearCart();
   };
 
@@ -661,7 +725,7 @@ export function Sales() {
       return;
     }
     const cappedCollect = round2(Math.min(collectValue, effectiveRemaining));
-    const dueTotal = (collectTargetInvoice.previousBalance || 0) + collectTargetInvoice.total;
+    const dueTotal = collectTargetInvoice.total;
     const newPaid = round2(Math.min(collectTargetInvoice.paid + cappedCollect, dueTotal));
     const newRemaining = round2(Math.max(0, dueTotal - newPaid));
     const newPaymentStatus = newRemaining <= 0 ? 'paid' : 'partial';
@@ -886,7 +950,7 @@ export function Sales() {
                     )}
                     <div className="flex-1 min-w-0">
                       <p className="text-sm font-medium text-foreground truncate">{isRTL ? ci.item.nameAr : ci.item.name}</p>
-                      <div className={`flex items-center gap-1 mt-0.5 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                      <div className={`flex flex-wrap items-center gap-1 mt-0.5 ${isRTL ? 'flex-row-reverse' : ''}`}>
                         <input
                           type="number"
                           min={0}
@@ -897,7 +961,7 @@ export function Sales() {
                           title={t('sales.editPriceHint')}
                           className="w-16 text-xs font-mono text-primary bg-card border border-border rounded px-1.5 py-0.5 focus:ring-2 focus:ring-primary focus:outline-none"
                         />
-                        <span className="text-[10px] text-muted-foreground/60 mx-1">-</span>
+                        <span className="text-[10px] text-muted-foreground/60 mx-0.5">-</span>
                         <input
                           type="number"
                           min={0}
@@ -909,10 +973,28 @@ export function Sales() {
                           className="w-16 text-xs font-mono text-destructive bg-card border border-border rounded px-1.5 py-0.5 focus:ring-2 focus:ring-destructive focus:outline-none"
                         />
                         <span className="text-[10px] text-muted-foreground/60">{state.data.company.currencySymbol}</span>
+                        {ci.item.subUnits && ci.item.subUnits.length > 0 && (
+                          <select
+                            value={ci.unitFactor || 1}
+                            onChange={e => {
+                              const newFactor = Math.max(1, Number(e.target.value) || 1);
+                              const oldFactor = ci.unitFactor || 1;
+                              const unitQty = Math.max(1, Math.round(ci.quantity / oldFactor));
+                              setCart(cart.map(row => row.item.id === ci.item.id ? { ...row, unitFactor: newFactor, quantity: round2(unitQty * newFactor) } : row));
+                            }}
+                            title={isRTL ? 'وحدة التعبئة' : 'Pack Unit'}
+                            className="text-[10px] bg-card border border-border rounded px-1 py-0.5 text-muted-foreground"
+                          >
+                            <option value={1}>{ci.item.unit}</option>
+                            {ci.item.subUnits.map(su => (
+                              <option key={su.name} value={su.factor}>{su.name} (×{su.factor})</option>
+                            ))}
+                          </select>
+                        )}
                       </div>
                     </div>
                     <div className={`flex items-center gap-1 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                      <button onClick={() => updateQuantity(ci.item.id, -1)} className="w-6 h-6 rounded-full bg-card border border-border flex items-center justify-center hover:bg-accent">
+                      <button onClick={() => updateQuantity(ci.item.id, -(ci.unitFactor || 1))} className="w-6 h-6 rounded-full bg-card border border-border flex items-center justify-center hover:bg-accent">
                         <Minus size={12} />
                       </button>
                       <input
@@ -924,12 +1006,12 @@ export function Sales() {
                         onFocus={e => e.target.select()}
                         className="w-14 text-center text-sm font-mono font-medium bg-card border border-border rounded-md py-1 focus:ring-2 focus:ring-primary focus:outline-none"
                       />
-                      <button onClick={() => updateQuantity(ci.item.id, 1)} className="w-6 h-6 rounded-full bg-card border border-border flex items-center justify-center hover:bg-accent">
+                      <button onClick={() => updateQuantity(ci.item.id, ci.unitFactor || 1)} className="w-6 h-6 rounded-full bg-card border border-border flex items-center justify-center hover:bg-accent">
                         <Plus size={12} />
                       </button>
                     </div>
                     <div className={`text-right ${isRTL ? 'text-left' : 'text-right'}`}>
-                      <p className="text-sm font-mono font-medium">{formatCurrency(ci.unitPrice * ci.quantity)}</p>
+                      <p className="text-sm font-mono font-medium">{formatCurrency(round2(ci.unitPrice * ci.quantity - (ci.discount || 0)))}</p>
                     </div>
                     <button onClick={() => removeFromCart(ci.item.id)} className="p-1 text-muted-foreground/60 hover:text-destructive">
                       <Trash2 size={14} />
@@ -963,29 +1045,28 @@ export function Sales() {
                   <span className="font-mono text-destructive">-{formatCurrency(cartDiscount)}</span>
                 </div>
               )}
-              <div className={`flex justify-between text-sm ${isRTL ? 'flex-row-reverse' : ''}`}>
-                <span className="text-foreground font-medium">{t('sales.total')}</span>
-                <span className="font-mono font-medium">{formatCurrency(cartTotal)}</span>
-              </div>
-              {selectedCustomer && previousBalance !== 0 && (
+              {cartTaxAmount > 0 && (
                 <>
-                  <div className={`flex justify-between text-sm ${isRTL ? 'flex-row-reverse' : ''}`}>
-                    <span className="text-muted-foreground">{t('invoice.previousBalance')}</span>
-                    <span className={`font-mono ${previousBalance > 0 ? 'text-destructive' : 'text-emerald-600'}`}>{formatCurrency(previousBalance)}</span>
+                  <div className={`flex justify-between text-xs text-muted-foreground ${isRTL ? 'flex-row-reverse' : ''}`}>
+                    <span>{isRTL ? 'الصافي الخاضع للضريبة' : 'Taxable Amount'}</span>
+                    <span className="font-mono">{formatCurrency(cartTaxableAmount)}</span>
                   </div>
-                  <div className={`flex justify-between text-base font-bold border-t border-border pt-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                    <span className="text-foreground">{t('invoice.totalDue')}</span>
-                    <span className="font-mono text-primary">{formatCurrency(grandTotalDue)}</span>
+                  <div className={`flex justify-between text-xs text-muted-foreground ${isRTL ? 'flex-row-reverse' : ''}`}>
+                    <span>{isRTL ? `ضريبة القيمة المضافة (${Math.round(defaultTaxRate * 100)}%)` : `VAT (${Math.round(defaultTaxRate * 100)}%)`}</span>
+                    <span className="font-mono">{formatCurrency(cartTaxAmount)}</span>
                   </div>
                 </>
               )}
-              {(!selectedCustomer || previousBalance === 0) && (
-                <div className={`flex justify-between text-base font-bold border-t border-border pt-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                  <span className="text-foreground">{t('invoice.totalDue')}</span>
-                  <span className="font-mono text-primary">{formatCurrency(grandTotalDue)}</span>
+              <div className={`flex justify-between text-base font-bold border-t border-border pt-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                <span className="text-foreground">{t('invoice.totalDue')}</span>
+                <span className="font-mono text-primary">{formatCurrency(grandTotalDue)}</span>
+              </div>
+              {selectedCustomer && previousBalance !== 0 && (
+                <div className={`flex justify-between text-xs pt-1 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                  <span className="text-muted-foreground">{t('invoice.previousBalance')} ({isRTL ? 'للعلم فقط' : 'Info'})</span>
+                  <span className={`font-mono ${previousBalance > 0 ? 'text-destructive' : 'text-emerald-600'}`}>{formatCurrency(previousBalance)}</span>
                 </div>
               )}
-              <p className="pt-1 text-[11px] text-muted-foreground">{isRTL ? 'الإجمالي + الحساب السابق − تحت الحساب = صافي المستحق' : 'Invoice total + previous balance − amount paid = net due'}</p>
             </div>
 
             <div className="px-4 py-2 border-t border-border space-y-2">
@@ -1033,7 +1114,12 @@ export function Sales() {
                   <button
                     key={pm}
                     onClick={() => {
+                      if (pm === 'credit' && !selectedCustomer) {
+                        toast.error(isRTL ? 'اختر عميلاً مسجلاً للبيع الآجل' : 'Select a registered customer for credit sales');
+                        return;
+                      }
                       setPaymentMethod(pm);
+                      setAmountPaidManuallyEdited(false);
                       const next = splitTenders.map(tender => ({ ...tender, amount: tender.method === pm && pm !== 'credit' ? cartTotal : 0 }));
                       setSplitTenderAmounts(next);
                     }}
@@ -1065,6 +1151,7 @@ export function Sales() {
                   value={amountPaid}
                   onChange={e => {
                     const nextValue = e.target.value;
+                    setAmountPaidManuallyEdited(true);
                     setSplitTenderAmounts(splitTenders.map(tender => ({ ...tender, amount: tender.method === paymentMethod ? Math.max(0, Number(nextValue) || 0) : 0 })));
                   }}
                   placeholder={formatCurrency(grandTotalDue)}
@@ -1083,13 +1170,32 @@ export function Sales() {
               {editingInvoiceId && (
                 <p className="text-xs text-amber-600 dark:text-amber-400 mb-2 text-center font-medium">{t('sales.editingInvoice')}</p>
               )}
-              <button
-                onClick={handleCheckout}
-                disabled={(editingInvoiceId ? !can('sales', 'edit') : !can('sales', 'create')) || cart.length === 0}
-                className="w-full py-3 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
-              >
-                <Receipt size={18} /> {editingInvoiceId ? t('sales.saveInvoice') : t('sales.checkout')}
-              </button>
+              {editingInvoiceId ? (
+                <button
+                  onClick={() => handleCheckout('draft')}
+                  disabled={!can('sales', 'edit') || cart.length === 0}
+                  className="w-full py-3 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+                >
+                  <Receipt size={18} /> {t('sales.saveInvoice')}
+                </button>
+              ) : (
+                <div className="space-y-2">
+                  <button
+                    onClick={() => handleCheckout('posted')}
+                    disabled={!can('sales', 'create') || cart.length === 0}
+                    className="w-full py-3 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+                  >
+                    <Receipt size={18} /> {isRTL ? 'ترحيل فوري وطباعة (F9)' : 'Post & Checkout (F9)'}
+                  </button>
+                  <button
+                    onClick={() => handleCheckout('draft')}
+                    disabled={!can('sales', 'create') || cart.length === 0}
+                    className="w-full py-2 border border-border text-foreground rounded-lg text-sm font-medium hover:bg-accent transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {isRTL ? 'حفظ كمسودة بدون ترحيل' : 'Save as Draft'}
+                  </button>
+                </div>
+              )}
               {editingInvoiceId ? (
                 <button onClick={cancelEdit} className="w-full mt-2 py-2 text-sm text-muted-foreground hover:bg-accent rounded-lg transition-colors">
                   {t('sales.cancelEdit')}
@@ -1345,7 +1451,7 @@ export function Sales() {
             )}
             <div className="flex justify-between text-sm mb-1">
               <span className="text-muted-foreground">{t('invoice.totalDue')}</span>
-              <span className="font-mono font-medium text-foreground">{formatCurrency((collectTargetInvoice.previousBalance || 0) + collectTargetInvoice.total)}</span>
+              <span className="font-mono font-medium text-foreground">{formatCurrency(collectTargetInvoice.total)}</span>
             </div>
             <div className="flex justify-between text-sm mb-1">
               <span className="text-muted-foreground">{t('common.paid')}</span>

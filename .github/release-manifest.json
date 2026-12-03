@@ -1,15 +1,15 @@
 {
-  "version": "1.0.2",
+  "version": "1.0.3",
   "channel": "stable",
   "update_type": "normal",
   "min_compatible_version": "",
   "deadline_utc": "",
-  "title_ar": "تحديث دردشة الدعم الفني، المساعد الذكي متعدد النماذج، والنسخ الاحتياطي عند الإغلاق",
-  "title_en": "Live Support Chat, Multi-Provider AI Assistant & Close Backup Reminder",
-  "features_ar": "إضافة محادثة دعم فني مباشرة داخل التطبيق مع مزامنة البريد وحدود استخدام آمنة | دعم أكثر من مزود ذكاء اصطناعي وإضافة رفع الصور ولقطات الشاشة للمساعد الذكي | تفعيل إنشاء وتصدير التقارير وإضافة الأصناف عبر المساعد الذكي مع تدريب شامل على نظام Fatora | إضافة نافذة تذكير بالنسخ الاحتياطي المحلي لمدة 60 ثانية قبل إغلاق التطبيق",
-  "features_en": "Added live in-app Technical Support chat with email sync and rate limits | Multi-provider AI Assistant with screenshot/image upload support | Live Excel report generation, smart item creation, and full Fatora knowledge base | Added 60-second local database backup reminder modal on app close",
-  "fixes_ar": "استبدال جميع عبارات صاحب/مالك التطبيق بعبارة الدعم الفني في كامل الواجهة | إخفاء إعدادات مفاتيح الذكاء الاصطناعي عن المستخدمين وتعزيز أمان المساعد الذكي لمنع تعديل السجلات الموجودة",
-  "fixes_en": "Unified all support labels to Technical Support across the application | Restricted AI provider settings to platform administration and hardened AI actions against modifying existing records",
+  "title_ar": "تحديث المحاسبة المتقدمة، ضريبة القيمة المضافة، كشف حساب الموردين، والترخيص",
+  "title_en": "Advanced Accounting, Full VAT Engine, Supplier Statements & Licensing",
+  "features_ar": "تفعيل منظومة ضريبة القيمة المضافة الكاملة (المدخلات والمخرجات) في المبيعات والمشتريات والمرتجعات والاستبدال مع إعدادات النسبة والأسعار الشاملة للضريبة | إضافة التقارير المالية الكاملة: ميزان المراجعة، الميزانية العمومية، دفتر اليومية مع البحث، وملخص ضريبة القيمة المضافة | إضافة كشف حساب الموردين التفصيلي ودعم وحدات التعبئة المتعددة في فواتير المبيعات والمشتريات | إضافة تبويب الترخيص والتفعيل داخل الإعدادات وتوحيد هوية Fatora ERP مع نافذة سطح مكتب أوسع",
+  "features_en": "Full Input & Output VAT engine across Sales, Purchases, Returns, and Exchanges with configurable VAT rate and tax-inclusive pricing | Added comprehensive Financial Reports: Trial Balance, Balance Sheet, searchable Journal Entries ledger, and VAT Summary | Added detailed Supplier Account Statement and multi-unit pack support in Sales & Purchases | Added License & Activation settings tab and unified Fatora ERP branding with improved desktop window dimensions",
+  "fixes_ar": "تشديد دقة المحاسبة والخزينة: توحيد إشارات المصروفات ومنع السحب على المكشوف وعزل الرصيد السابق للعميل عن متبقي الفاتورة ومنع الآجل للعميل النقدي | تحسين معالجة الرواتب والسلف وتسوية الصيانة وفروق الجرد وإغلاق الفترة المالية مع تغطية اختبارات شاملة",
+  "fixes_en": "Hardened accounting & treasury controls: symmetric rounding, unified outflow signs, overdraft protection, isolated previous customer balance, walk-in credit blocking, and credit limit enforcement | Improved payroll/advance FIFO deductions, maintenance commission accounting, stock count variance posting, and period rollover with full audit regression tests",
   "support_url": "https://t.me/ahmed_mabrouk10",
   "support_contact": "ahmed.mabrouk.dev@gmail.com | Telegram: @ahmed_mabrouk10"
 }

@@ -1,5 +1,5 @@
 // ============================================================
-// Easy Store ERP - نظام الترخيص المحلي (Local Licensing)
+// Fatora ERP - نظام الترخيص المحلي (Local Licensing)
 // ------------------------------------------------------------
 // - بصمة جهاز (device fingerprint) من معطيات التشغيل.
 // - مفتاح ترخيص موقّع HMAC محليًا (offline، لا سيرفر).
@@ -25,8 +25,10 @@ export interface LicenseInfo {
 }
 
 const TRIAL_DAYS = 14;
-const TRIAL_STORAGE_KEY = 'easy_store_trial_start';
-const LICENSE_STORAGE_KEY = 'easy_store_active_license';
+const TRIAL_STORAGE_KEY = 'fatora_trial_start';
+const LICENSE_STORAGE_KEY = 'fatora_active_license';
+const LEGACY_TRIAL_STORAGE_KEY = 'easy_store_trial_start';
+const LEGACY_LICENSE_STORAGE_KEY = 'easy_store_active_license';
 
 const memStorage: Record<string, string> = {};
 
@@ -56,7 +58,8 @@ function safeRemoveItem(key: string): void {
 // مفتاح توقيع HMAC للترخيص (سر التحقق). يُستخدم للتحقق من أن المفتاح
 // صدر بواسطة أداة المولّد لديك (تقييد النسخ). ليس سريًا مشفرًا قويًا
 // لكنه كافٍ للحد من التفعيل العشوائي.
-const LICENSE_SIGNING_SECRET = 'easy_store_license_signing_v1';
+const LICENSE_SIGNING_SECRET = 'fatora_erp_license_signing_v1';
+const LEGACY_LICENSE_SIGNING_SECRET = 'easy_store_license_signing_v1';
 
 // ============================================================
 // بصمة الجهاز: تجميع معطيات البيئة في hash مستقر.
@@ -114,10 +117,10 @@ export async function getDeviceFingerprint(): Promise<string> {
 // ============================================================
 // توقيع HMAC للترخيص (التحقق من صحة المفتاح)
 // ============================================================
-async function signLicense(message: string): Promise<string> {
+async function signLicense(message: string, secret: string = LICENSE_SIGNING_SECRET): Promise<string> {
   try {
     if (typeof crypto !== 'undefined' && crypto.subtle) {
-      const enc = new TextEncoder().encode(LICENSE_SIGNING_SECRET);
+      const enc = new TextEncoder().encode(secret);
       const key = await crypto.subtle.importKey(
         'raw', enc, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
       );
@@ -125,7 +128,7 @@ async function signLicense(message: string): Promise<string> {
       return Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, '0')).join('');
     }
   } catch { /* fallback */ }
-  return sha256(LICENSE_SIGNING_SECRET + message);
+  return sha256(secret + message);
 }
 
 // ============================================================
@@ -160,14 +163,18 @@ export async function validateLicenseKey(key: string, expectedDevice: string): P
   } catch {
     return { ok: false, error: 'تعذّر فك ترميز المفتاح' };
   }
-  const expectedSig = await signLicense(payloadStr);
   const sigLower = signature.toLowerCase();
-  const isValid = expectedSig.length === sigLower.length;
-  let mismatch = 0;
-  for (let i = 0; i < expectedSig.length; i++) {
-    mismatch |= expectedSig.charCodeAt(i) ^ sigLower.charCodeAt(i % sigLower.length);
-  }
-  if (!isValid || mismatch !== 0) {
+  const matchesSig = (expectedSig: string) => {
+    if (expectedSig.length !== sigLower.length) return false;
+    let mismatch = 0;
+    for (let i = 0; i < expectedSig.length; i++) {
+      mismatch |= expectedSig.charCodeAt(i) ^ sigLower.charCodeAt(i % sigLower.length);
+    }
+    return mismatch === 0;
+  };
+  const expectedNew = await signLicense(payloadStr, LICENSE_SIGNING_SECRET);
+  const expectedLegacy = await signLicense(payloadStr, LEGACY_LICENSE_SIGNING_SECRET);
+  if (!matchesSig(expectedNew) && !matchesSig(expectedLegacy)) {
     return { ok: false, error: 'التوقيع غير صالح — مفتاح مزيف أو معبث' };
   }
   let payload: LicensePayload;
@@ -215,7 +222,7 @@ export async function activateLicense(key: string): Promise<{ ok: true; info: Li
 // فترة التجربة (14 يومًا) — تبدأ تلقائيًا عند أول إقلاع
 // ============================================================
 function startTrialIfNeeded(): string {
-  let start = safeGetItem(TRIAL_STORAGE_KEY);
+  let start = safeGetItem(TRIAL_STORAGE_KEY) || safeGetItem(LEGACY_TRIAL_STORAGE_KEY);
   if (!start) {
     start = new Date().toISOString();
     safeSetItem(TRIAL_STORAGE_KEY, start);
@@ -234,6 +241,7 @@ function trialEndsAt(startISO: string): string {
 // ============================================================
 export function deactivateLicense(): void {
   safeRemoveItem(LICENSE_STORAGE_KEY);
+  safeRemoveItem(LEGACY_LICENSE_STORAGE_KEY);
 }
 
 // ============================================================
@@ -243,7 +251,7 @@ export async function getLicenseInfo(): Promise<LicenseInfo> {
   const device = await getDeviceFingerprint();
 
   // 1. تحقق من الترخيص المفعّل وإعادة التحقق من التوقيع وبصمة الجهاز
-  const stored = safeGetItem(LICENSE_STORAGE_KEY);
+  const stored = safeGetItem(LICENSE_STORAGE_KEY) || safeGetItem(LEGACY_LICENSE_STORAGE_KEY);
   if (stored) {
     try {
       const info = JSON.parse(stored) as LicenseInfo;

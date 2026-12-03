@@ -1,5 +1,5 @@
 // ============================================================
-// Easy Store ERP - تعريفات الأنواع (Type Definitions)
+// Fatora ERP - تعريفات الأنواع (Type Definitions)
 // ============================================================
 
 // --- دعم التوسع المستقبلي: إضافة roles/new types هنا ---
@@ -287,6 +287,7 @@ export interface ReturnInvoice {
   customerName: string;
   items: SaleItem[];
   total: number;
+  taxAmount?: number;
   refund: number;
   notes: string;
   createdAt: string;
@@ -308,8 +309,11 @@ export interface ExchangeInvoice {
   newItems: SaleItem[];
   returnedTotal: number;
   newTotal: number;
+  returnedTaxAmount?: number;
+  newTaxAmount?: number;
   priceDifference: number;
   paid: number;
+  paymentMethod?: PaymentMethod;
   notes: string;
   createdAt: string;
   createdBy: string;
@@ -350,6 +354,8 @@ export interface CreditDebitNote {
   taxRate?: number;
   taxAmount?: number;
   totalInclTax?: number;
+  settlementMode?: 'account' | 'cash';
+  treasuryAccountId?: string;
   createdAt: string;
   createdBy: string;
   createdById?: string;
@@ -439,6 +445,7 @@ export interface PayrollRecord {
   commission: number;
   bonus: number;
   deductions: number;
+  advanceDeduction?: number;
   socialInsurance: number;
   netSalary: number;
   status: 'draft' | 'approved' | 'paid';
@@ -787,7 +794,7 @@ export interface JournalLine {
 export interface JournalEntry {
   id: string;
   entryNumber: string;
-  sourceType: 'sale' | 'purchase' | 'return' | 'payment' | 'payroll' | 'cash_audit' | 'manual' | 'maintenance';
+  sourceType: 'sale' | 'purchase' | 'return' | 'payment' | 'payroll' | 'cash_audit' | 'manual' | 'maintenance' | 'opening' | 'adjustment';
   sourceId: string;
   date: string;
   description: string;
@@ -834,13 +841,17 @@ export interface MaintenanceReceipt {
   serialNumber?: string;
   reportedFault: string;
   expectedCost: number;
+  finalCost?: number;
   depositPaid: number;
+  balanceCollected?: number;
   technicianName: string;
   technicianCommission: number; // عمولة أو أجر الفني
+  commissionPaid?: boolean;
   status: MaintenanceStatus;
   receivedDate: string;
   expectedDeliveryDate: string;
   deliveredDate?: string;
+  settledAt?: string;
   notes?: string;
   footerTerms?: string;
   createdAt: string;

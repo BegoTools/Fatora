@@ -1,5 +1,5 @@
 // ============================================================
-// Easy Store ERP - موديول الورش والصيانة (Workshops & Maintenance Module - Section 8)
+// Fatora ERP - موديول الورش والصيانة (Workshops & Maintenance Module - Section 8)
 // ------------------------------------------------------------
 // - إيقاف وفواتير استلام الصيانة.
 // - تتبع حالات الجهاز (مستلم / قيد الفحص / جاهز للتسليم / تم التسليم).
@@ -107,7 +107,7 @@ export function getTechnicianLedger(state: AppState): TechnicianSummary[] {
     };
 
     entry.totalJobs += 1;
-    if (r.status === 'delivered' || r.status === 'ready') {
+    if (r.status === 'delivered') {
       entry.completedJobs += 1;
       entry.totalCommissions += r.technicianCommission || 0;
     }

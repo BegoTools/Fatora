@@ -10,15 +10,15 @@
 
 import { idbGet, idbSet } from '@/db/idb';
 
-export const SYNC_ENVELOPE_FILE = 'easystore_sync_operations.json';
-export const SYNC_QUEUE_KEY = 'easystore_sync_operation_queue_v1';
-export const SYNC_STATE_KEY = 'easystore_sync_operation_state_v1';
+export const SYNC_ENVELOPE_FILE = 'fatora_sync_operations.json';
+export const SYNC_QUEUE_KEY = 'fatora_sync_operation_queue_v1';
+export const SYNC_STATE_KEY = 'fatora_sync_operation_state_v1';
 /**
  * Payloads live in the application's durable database, never in browser
  * localStorage.  The latter contains diagnostics only and is deliberately
  * safe to inspect or copy into a support report.
  */
-export const SYNC_SECURE_QUEUE_KEY = 'easystore_sync_operation_queue_v2';
+export const SYNC_SECURE_QUEUE_KEY = 'fatora_sync_operation_queue_v2';
 const MAX_APPLIED_KEYS = 500;
 
 export interface SyncOperation<T = unknown> {
@@ -373,8 +373,8 @@ export function emptyEnvelope<T>(): SyncEnvelope<T> {
 }
 
 function getOrCreateDeviceId(storage: SyncStorage): string {
-  const key = 'easystore_sync_device_id_v1';
-  const current = storage.getItem(key);
+  const key = 'fatora_sync_device_id_v1';
+  const current = storage.getItem(key) || storage.getItem('easystore_sync_device_id_v1');
   if (current) return current;
   const next = createId();
   storage.setItem(key, next);

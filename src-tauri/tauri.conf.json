@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Fatora",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "identifier": "com.fatora.app",
   "build": {
     "frontendDist": "../dist",
@@ -12,9 +12,11 @@
   "app": {
     "windows": [
       {
-        "title": "Fatora",
-        "width": 800,
-        "height": 600,
+        "title": "Fatora ERP",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 1024,
+        "minHeight": 680,
         "resizable": true,
         "fullscreen": false
       }
@@ -27,7 +29,7 @@
     "active": true,
     "createUpdaterArtifacts": true,
     "targets": ["nsis"],
-    "publisher": "Fatora",
+    "publisher": "Fatora ERP",
     "windows": {
       "nsis": {
         "installMode": "currentUser"

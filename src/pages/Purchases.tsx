@@ -1,7 +1,7 @@
 import { useState, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
-import { Plus, Search, Trash2, Edit2, X, ChevronLeft, ChevronRight, Download, DollarSign, Eye } from 'lucide-react';
+import { Plus, Search, Trash2, Edit2, X, ChevronLeft, ChevronRight, Download, DollarSign, Eye, FileText } from 'lucide-react';
 import { hasSupplierReferences, useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { generateId, generateInvoiceNumber } from '@/db';
@@ -9,6 +9,8 @@ import type { PurchaseInvoice, Supplier, ExtraCharge } from '@/types';
 import { InvoiceView } from '@/components/invoice/InvoiceView';
 import { exportTableReport } from '@/services/exportReports';
 import { getInvoiceEffectiveRemaining, isTreasuryAccountLocked } from '@/services/treasuryControls';
+import { computeInvoiceTax, round2 } from '@/services/tax';
+import { buildSupplierStatement } from '@/services/supplierStatement';
 
 export function Purchases() {
   const { t, i18n } = useTranslation();
@@ -34,11 +36,15 @@ export function Purchases() {
   const [editingOrder, setEditingOrder] = useState<PurchaseInvoice | null>(null);
 
   const [selectedSupplier, setSelectedSupplier] = useState('');
-  const [orderItems, setOrderItems] = useState<{ itemId: string; quantity: number; unitPrice: number }[]>([]);
+  const [orderItems, setOrderItems] = useState<{ itemId: string; quantity: number; unitPrice: number; unitFactor?: number }[]>([]);
   const [shippingCost, setShippingCost] = useState(0);
   const [extraCharges, setExtraCharges] = useState<ExtraCharge[]>([]);
   const [newExtraDesc, setNewExtraDesc] = useState('');
   const [newExtraAmount, setNewExtraAmount] = useState(0);
+  const [applyVat, setApplyVat] = useState(() => (state.data.company?.vatRate ?? 0.14) > 0);
+  const [statementSupplier, setStatementSupplier] = useState<Supplier | null>(null);
+  const [stmtFrom, setStmtFrom] = useState('');
+  const [stmtTo, setStmtTo] = useState('');
 
   const [supplierForm, setSupplierForm] = useState<Partial<Supplier>>({
     name: '', nameAr: '', phone: '', email: '', address: '', balance: 0, isActive: true,
@@ -62,31 +68,49 @@ export function Purchases() {
     const supplier = suppliers.find(s => s.id === selectedSupplier);
     if (!supplier) return;
 
-    const subtotal = orderItems.reduce((sum, oi) => sum + (oi.unitPrice * oi.quantity), 0);
-    const total = subtotal + shippingCost + extraCharges.reduce((sum, ec) => sum + ec.amount, 0);
+    const mappedItems = orderItems.map(oi => {
+      const item = items.find(i => i.id === oi.itemId);
+      const factor = Math.max(1, oi.unitFactor || 1);
+      const baseQty = round2(oi.quantity * factor);
+      const basePrice = factor > 1 ? round2(oi.unitPrice / factor) : round2(oi.unitPrice);
+      return {
+        itemId: oi.itemId,
+        itemName: item?.name || '',
+        quantity: baseQty,
+        unitPrice: basePrice,
+        discount: 0,
+        total: round2(baseQty * basePrice),
+      };
+    });
+    const subtotal = round2(mappedItems.reduce((sum, l) => sum + l.total, 0));
+    const vatRate = applyVat ? (state.data.company?.vatRate ?? 0.14) : 0;
+    const pricesIncludeVat = Boolean(state.data.company?.pricesIncludeVat);
+    const taxRes = computeInvoiceTax({
+      lines: mappedItems.map(l => ({ itemId: l.itemId, quantity: l.quantity, unitPrice: l.unitPrice, discount: l.discount })),
+      items,
+      defaultTaxRate: vatRate,
+      pricesIncludeVat,
+      invoiceDiscount: 0,
+    });
+    const extraChargesSum = round2(extraCharges.reduce((sum, ec) => sum + ec.amount, 0));
+    const total = round2(taxRes.totalInclTax + shippingCost + extraChargesSum);
 
     if (editingOrder) {
       const updated: PurchaseInvoice = {
         ...editingOrder,
         supplierId: supplier.id,
         supplierName: supplier.name,
-        items: orderItems.map(oi => {
-          const item = items.find(i => i.id === oi.itemId);
-          return {
-            itemId: oi.itemId,
-            itemName: item?.name || '',
-            quantity: oi.quantity,
-            unitPrice: oi.unitPrice,
-            discount: 0,
-            total: oi.unitPrice * oi.quantity,
-          };
-        }),
+        items: mappedItems,
         subtotal,
         discount: 0,
         extraCharges,
         shippingCost,
+        taxRate: vatRate,
+        taxableAmount: taxRes.taxableAmount,
+        taxAmount: taxRes.taxAmount,
+        pricesIncludeVat,
         total,
-        remaining: Math.max(0, total - editingOrder.paid),
+        remaining: Math.max(0, round2(total - editingOrder.paid)),
         createdById: editingOrder.createdById || user?.id,
       };
       dispatch({ type: 'UPDATE_PURCHASE', payload: updated });
@@ -97,21 +121,15 @@ export function Purchases() {
         invoiceNumber: generateInvoiceNumber('PO', purchaseInvoices.map(i => i.invoiceNumber)),
         supplierId: supplier.id,
         supplierName: supplier.name,
-        items: orderItems.map(oi => {
-          const item = items.find(i => i.id === oi.itemId);
-          return {
-            itemId: oi.itemId,
-            itemName: item?.name || '',
-            quantity: oi.quantity,
-            unitPrice: oi.unitPrice,
-            discount: 0,
-            total: (oi.unitPrice * oi.quantity),
-          };
-        }),
+        items: mappedItems,
         subtotal,
         discount: 0,
         extraCharges,
         shippingCost,
+        taxRate: vatRate,
+        taxableAmount: taxRes.taxableAmount,
+        taxAmount: taxRes.taxAmount,
+        pricesIncludeVat,
         total,
         paid: 0,
         remaining: total,
@@ -185,6 +203,7 @@ export function Purchases() {
       const account = branchTreasuryAccounts.find(candidate => candidate.id === paymentAccountId && candidate.isActive && (!payingInvoice.branchId || !candidate.branchId || candidate.branchId === payingInvoice.branchId));
       if (!account) throw new Error('Choose an active treasury account in the purchase branch.');
       if (isTreasuryAccountLocked(state.data, account.id)) throw new Error('The selected treasury account is locked for this closed shift.');
+      if (account.balance < amount) throw new Error(isRTL ? 'رصيد الحساب المختار غير كافٍ لتغطية الدفعة.' : 'Insufficient balance in the selected treasury account.');
       const newPaid = payingInvoice.paid + amount;
       const newRemaining = payingInvoice.total - newPaid;
       const method = account.type === 'safe' ? 'cash' : account.type === 'bank' ? 'card' : 'wallet';
@@ -236,8 +255,33 @@ export function Purchases() {
     }));
   };
 
-  const orderTotal = orderItems.reduce((sum, oi) => sum + (oi.unitPrice * oi.quantity), 0);
-  const grandTotal = orderTotal + shippingCost + extraCharges.reduce((sum, ec) => sum + ec.amount, 0);
+  const companyVatRate = state.data.company?.vatRate ?? 0.14;
+  const companyPricesIncludeVat = Boolean(state.data.company?.pricesIncludeVat);
+
+  const orderTaxResult = useMemo(() => {
+    const vatRate = applyVat ? companyVatRate : 0;
+    return computeInvoiceTax({
+      lines: orderItems.map(oi => {
+        const factor = Math.max(1, oi.unitFactor || 1);
+        const baseQty = round2(oi.quantity * factor);
+        const basePrice = factor > 1 ? round2(oi.unitPrice / factor) : round2(oi.unitPrice);
+        return { itemId: oi.itemId, quantity: baseQty, unitPrice: basePrice, discount: 0 };
+      }),
+      items,
+      defaultTaxRate: vatRate,
+      pricesIncludeVat: companyPricesIncludeVat,
+      invoiceDiscount: 0,
+    });
+  }, [orderItems, items, applyVat, companyVatRate, companyPricesIncludeVat]);
+
+  const orderTotal = orderTaxResult.subtotal;
+  const orderTaxAmount = orderTaxResult.taxAmount;
+  const grandTotal = round2(orderTaxResult.totalInclTax + shippingCost + extraCharges.reduce((sum, ec) => sum + ec.amount, 0));
+
+  const supplierStatementData = useMemo(
+    () => (statementSupplier ? buildSupplierStatement(state.data, statementSupplier.id, stmtFrom || undefined, stmtTo || undefined) : null),
+    [state.data, statementSupplier, stmtFrom, stmtTo],
+  );
 
   const supplierUnpaidCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -398,6 +442,13 @@ export function Purchases() {
                     <p className="text-xs text-muted-foreground">{sup.phone}</p>
                   </div>
                   <div className={`flex gap-1 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                    <button
+                      onClick={() => { setStatementSupplier(sup); setStmtFrom(''); setStmtTo(''); }}
+                      title={isRTL ? 'كشف حساب المورد' : 'Supplier Statement'}
+                      className="p-1.5 rounded hover:bg-primary/10 text-primary"
+                    >
+                      <FileText size={14} />
+                    </button>
                     {can('purchases', 'edit') && (
                       <button onClick={() => { setEditingSupplier(sup); setSupplierForm({ ...sup }); setShowSupplierModal(true); }} className="p-1.5 rounded hover:bg-primary/10 text-primary"><Edit2 size={14} /></button>
                     )}
@@ -455,18 +506,38 @@ export function Purchases() {
                   <label className="text-xs font-medium text-muted-foreground">{t('common.items')}</label>
                   <button onClick={addOrderItem} className="text-xs text-primary hover:underline">+ {t('common.add')}</button>
                 </div>
-                {orderItems.map((oi, idx) => (
+                {orderItems.map((oi, idx) => {
+                  const selectedItem = items.find(it => it.id === oi.itemId);
+                  return (
                   <div key={idx} className="grid grid-cols-12 gap-2 items-end">
-                    <div className="col-span-5">
+                    <div className={selectedItem?.subUnits?.length ? 'col-span-4' : 'col-span-5'}>
                       <select value={oi.itemId} onChange={e => updateOrderItem(idx, 'itemId', e.target.value)} className="w-full px-2 py-2 border border-border rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-primary bg-card">
                         {items.map(it => <option key={it.id} value={it.id}>{isRTL ? it.nameAr : it.name}</option>)}
                       </select>
                     </div>
-                    <div className="col-span-3"><input type="number" value={oi.quantity} onChange={e => updateOrderItem(idx, 'quantity', Number(e.target.value))} min={1} className="w-full px-2 py-2 border border-border rounded-lg text-xs font-mono" /></div>
+                    {selectedItem?.subUnits?.length ? (
+                      <div className="col-span-2">
+                        <select
+                          value={oi.unitFactor || 1}
+                          onChange={e => {
+                            const nextFactor = Math.max(1, Number(e.target.value) || 1);
+                            const prevFactor = oi.unitFactor || 1;
+                            const basePrice = prevFactor > 1 ? oi.unitPrice / prevFactor : oi.unitPrice;
+                            setOrderItems(orderItems.map((row, i) => i === idx ? { ...row, unitFactor: nextFactor, unitPrice: round2(basePrice * nextFactor) } : row));
+                          }}
+                          className="w-full px-1.5 py-2 border border-border rounded-lg text-xs bg-card"
+                        >
+                          <option value={1}>{selectedItem.unit}</option>
+                          {selectedItem.subUnits.map(su => <option key={su.name} value={su.factor}>{su.name} (×{su.factor})</option>)}
+                        </select>
+                      </div>
+                    ) : null}
+                    <div className={selectedItem?.subUnits?.length ? 'col-span-2' : 'col-span-3'}><input type="number" value={oi.quantity} onChange={e => updateOrderItem(idx, 'quantity', Number(e.target.value))} min={1} className="w-full px-2 py-2 border border-border rounded-lg text-xs font-mono" /></div>
                     <div className="col-span-3"><input type="number" value={oi.unitPrice} onChange={e => updateOrderItem(idx, 'unitPrice', Number(e.target.value))} min={0} step={0.01} className="w-full px-2 py-2 border border-border rounded-lg text-xs font-mono" /></div>
                     <div className="col-span-1"><button onClick={() => setOrderItems(orderItems.filter((_, i) => i !== idx))} className="p-2 text-red-600 dark:text-red-400 hover:bg-destructive/10 rounded"><Trash2 size={14} /></button></div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
               <div>
                 <label className="block text-xs font-medium text-muted-foreground mb-1">{t('purchases.shippingCost')}</label>
@@ -489,8 +560,15 @@ export function Purchases() {
                   </div>
                 ))}
               </div>
+              <label className={`flex items-center gap-2 text-xs text-foreground cursor-pointer ${isRTL ? 'flex-row-reverse' : ''}`}>
+                <input type="checkbox" checked={applyVat} onChange={e => setApplyVat(e.target.checked)} className="rounded border-border" />
+                <span>{isRTL ? `تطبيق ضريبة القيمة المضافة (${Math.round((state.data.company?.vatRate ?? 0.14) * 100)}%) — مورد مسجل ضريبياً` : `Apply Input VAT (${Math.round((state.data.company?.vatRate ?? 0.14) * 100)}%)`}</span>
+              </label>
               <div className="bg-muted/50 rounded-lg p-3 space-y-1 text-sm">
                 <div className={`flex justify-between ${isRTL ? 'flex-row-reverse' : ''}`}><span className="text-muted-foreground">{t('common.subtotal')}</span><span className="font-mono">{formatCurrency(orderTotal)}</span></div>
+                {orderTaxAmount > 0 && (
+                  <div className={`flex justify-between ${isRTL ? 'flex-row-reverse' : ''}`}><span className="text-muted-foreground">{isRTL ? 'ضريبة المدخلات (VAT)' : 'Input VAT'}</span><span className="font-mono">{formatCurrency(orderTaxAmount)}</span></div>
+                )}
                 <div className={`flex justify-between ${isRTL ? 'flex-row-reverse' : ''}`}><span className="text-muted-foreground">{t('purchases.shippingCost')}</span><span className="font-mono">{formatCurrency(shippingCost)}</span></div>
                 {extraCharges.length > 0 && (
                   <div className={`flex justify-between ${isRTL ? 'flex-row-reverse' : ''}`}><span className="text-muted-foreground">{t('common.extraCharges')}</span><span className="font-mono">{formatCurrency(extraCharges.reduce((s, ec) => s + ec.amount, 0))}</span></div>
@@ -533,6 +611,68 @@ export function Purchases() {
               <div className={`flex justify-end gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
                 <button onClick={() => setShowSupplierModal(false)} className="px-4 py-2 border border-border rounded-lg text-sm text-muted-foreground">{t('common.cancel')}</button>
                 <button onClick={handleAddSupplier} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90">{t('common.save')}</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {statementSupplier && supplierStatementData && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 overflow-y-auto">
+          <div className="bg-card rounded-xl shadow-xl w-full max-w-3xl my-8 overflow-hidden">
+            <div className={`p-5 border-b border-border flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
+              <div>
+                <h3 className="text-lg font-semibold text-foreground">{isRTL ? 'كشف حساب المورد' : 'Supplier Account Statement'}: {isRTL ? statementSupplier.nameAr : statementSupplier.name}</h3>
+                <p className="text-xs text-muted-foreground">{statementSupplier.phone}</p>
+              </div>
+              <button onClick={() => setStatementSupplier(null)} className="p-1.5 rounded hover:bg-accent"><X size={18} /></button>
+            </div>
+            <div className="p-5 space-y-4">
+              <div className={`flex flex-wrap gap-3 items-end ${isRTL ? 'flex-row-reverse' : ''}`}>
+                <div>
+                  <label className="block text-xs text-muted-foreground mb-1">{isRTL ? 'من تاريخ' : 'From'}</label>
+                  <input type="date" value={stmtFrom} onChange={e => setStmtFrom(e.target.value)} className="px-3 py-1.5 border border-border rounded-lg text-xs bg-background" />
+                </div>
+                <div>
+                  <label className="block text-xs text-muted-foreground mb-1">{isRTL ? 'إلى تاريخ' : 'To'}</label>
+                  <input type="date" value={stmtTo} onChange={e => setStmtTo(e.target.value)} className="px-3 py-1.5 border border-border rounded-lg text-xs bg-background" />
+                </div>
+                <div className={`grid grid-cols-2 sm:grid-cols-4 gap-2 flex-1 text-xs ${isRTL ? 'text-right' : 'text-left'}`}>
+                  <div className="p-2 rounded-lg bg-muted/50"><span className="text-muted-foreground block">{isRTL ? 'أول المدة' : 'Opening'}</span><strong className="font-mono">{formatCurrency(supplierStatementData.openingBalance)}</strong></div>
+                  <div className="p-2 rounded-lg bg-muted/50"><span className="text-muted-foreground block">{isRTL ? 'فواتير/دائن' : 'Credit'}</span><strong className="font-mono">{formatCurrency(supplierStatementData.totalCredit)}</strong></div>
+                  <div className="p-2 rounded-lg bg-muted/50"><span className="text-muted-foreground block">{isRTL ? 'مدفوعات/مدين' : 'Debit'}</span><strong className="font-mono text-emerald-600">{formatCurrency(supplierStatementData.totalDebit)}</strong></div>
+                  <div className="p-2 rounded-lg bg-primary/10"><span className="text-muted-foreground block">{isRTL ? 'الرصيد المستحق' : 'Closing'}</span><strong className="font-mono text-primary">{formatCurrency(supplierStatementData.closingBalance)}</strong></div>
+                </div>
+              </div>
+              <div className="max-h-80 overflow-y-auto border border-border rounded-lg">
+                <table className="w-full text-xs">
+                  <thead className="bg-muted/50 sticky top-0">
+                    <tr>
+                      <th className={`px-3 py-2 ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.date')}</th>
+                      <th className={`px-3 py-2 ${isRTL ? 'text-right' : 'text-left'}`}>{t('treasury.reference')}</th>
+                      <th className={`px-3 py-2 ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.description')}</th>
+                      <th className="px-3 py-2 text-center">{isRTL ? 'دائن (للمورد)' : 'Credit'}</th>
+                      <th className="px-3 py-2 text-center">{isRTL ? 'مدين (سداد)' : 'Debit'}</th>
+                      <th className="px-3 py-2 text-center">{t('treasury.balance')}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {supplierStatementData.entries.length === 0 ? (
+                      <tr><td colSpan={6} className="px-3 py-6 text-center text-muted-foreground">{isRTL ? 'لا توجد حركات في هذه الفترة' : 'No entries in range'}</td></tr>
+                    ) : (
+                      supplierStatementData.entries.map(row => (
+                        <tr key={row.id}>
+                          <td className="px-3 py-2 text-muted-foreground">{row.date}</td>
+                          <td className="px-3 py-2 font-mono">{row.reference}</td>
+                          <td className="px-3 py-2">{row.description}</td>
+                          <td className="px-3 py-2 text-center font-mono text-amber-600">{row.credit > 0 ? formatCurrency(row.credit) : '—'}</td>
+                          <td className="px-3 py-2 text-center font-mono text-emerald-600">{row.debit > 0 ? formatCurrency(row.debit) : '—'}</td>
+                          <td className="px-3 py-2 text-center font-mono font-semibold">{formatCurrency(row.runningBalance)}</td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
               </div>
             </div>
           </div>

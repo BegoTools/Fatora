@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // ============================================================
-// Easy Store ERP - مولّد مفاتيح الترخيص (License Key Generator)
+// Fatora ERP - مولّد مفاتيح الترخيص (License Key Generator)
 // ------------------------------------------------------------
 // أداة جانبية تُستخدم بواسطة المطوّر/البائع لتوليد مفاتيح ترخيص
 // للعملاء. تعمل offline بالكامل (لا سيرفر) وتُنتج مفتاحًا موقّعًا
@@ -18,7 +18,7 @@
 
 import { webcrypto } from 'node:crypto';
 
-const LICENSE_SIGNING_SECRET = 'easy_store_license_signing_v1';
+const LICENSE_SIGNING_SECRET = 'fatora_erp_license_signing_v1';
 
 async function sha256(input) {
   const buf = await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
@@ -73,7 +73,7 @@ async function main() {
   const licenseKey = `${b64}.${sig}`;
 
   console.log('========================================');
-  console.log('  Easy Store ERP — مفتاح الترخيص');
+  console.log('  Fatora ERP — مفتاح الترخيص');
   console.log('========================================');
   console.log(`العميل:    ${customerName}`);
   console.log(`بصمة الجهاز: ${device}`);

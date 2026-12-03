@@ -20,7 +20,7 @@ export const authSupabase = createClient(supabaseUrl, supabaseAnonKey, {
     // This client is deliberately isolated from the signed-in owner's session.
     // Without a separate storage key Supabase creates two clients that compete
     // for the same session and startup can become non-deterministic.
-    storageKey: 'easy-store-employee-provisioning',
+    storageKey: 'fatora-erp-employee-provisioning',
     persistSession: false,
     autoRefreshToken: false,
     detectSessionInUrl: false,

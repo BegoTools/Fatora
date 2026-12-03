@@ -12,6 +12,7 @@ export function DatabaseMaintenanceModal({ isOpen, onClose }: { isOpen: boolean;
   const { t, i18n } = useTranslation();
   const [confirmText, setConfirmText] = useState('');
   const [mode, setMode] = useState<'transactions' | 'entire' | null>(null);
+  const [preserveBalances, setPreserveBalances] = useState(true);
 
   if (!isOpen) return null;
 
@@ -32,7 +33,7 @@ export function DatabaseMaintenanceModal({ isOpen, onClose }: { isOpen: boolean;
     try {
       const actor = { isOwner, readOnly, actorName: user?.name || 'Owner' };
       if (mode === 'transactions') {
-        const cleaned = clearTransactionsOnly(state.data, actor);
+        const cleaned = clearTransactionsOnly(state.data, actor, { preserveBalances });
         dispatch({ type: 'SET_STATE', payload: cleaned });
         showToast(t('database.transactionsCleared'), 'success');
       } else if (mode === 'entire') {
@@ -102,6 +103,18 @@ export function DatabaseMaintenanceModal({ isOpen, onClose }: { isOpen: boolean;
                 {t('database.warningIrreversible')}
               </span>
             </div>
+
+            {mode === 'transactions' && (
+              <label className="flex items-center gap-2 p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={preserveBalances}
+                  onChange={e => setPreserveBalances(e.target.checked)}
+                  className="rounded border-amber-400"
+                />
+                <span>ترحيل أرصدة العملاء والموردين والخزينة كأرصدة افتتاحية للسنة الجديدة</span>
+              </label>
+            )}
 
             <div>
               <label className="block text-gray-700 font-medium mb-1">

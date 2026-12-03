@@ -1,10 +1,9 @@
 // ============================================================
-// Easy Store ERP - إدارة البيانات المحلية (Local Data Management)
+// Fatora ERP - إدارة البيانات المحلية (Local Data Management)
 // ------------------------------------------------------------
-// التخزين الأساسي أصبح ملف JSON حقيقي على القرص عبر Tauri fs في
-// الإنتاج (كتابة ذرية + نسخ احتياطي) مع fallback إلى IndexedDB في
-// وضع التطوير بالمتصفح. نحتفظ بنسخة في الذاكرة لتوفير واجهة
-// متزامنة (sync) للأجزاء التي تحتاجها.
+// التخزين الأساسي ملف JSON ذري على القرص عبر Tauri fs في سطح المكتب
+// (مع نسخ احتياطي يومي)، أو عبر IndexedDB مع مزامنة Supabase في الويب.
+// نحتفظ بنسخة في الذاكرة لتوفير واجهة متزامنة (sync) للمكوّنات.
 // ============================================================
 
 import type { AppState, CompanySettings, TreasuryAccount, InvoiceDesign } from '@/types';
@@ -169,7 +168,8 @@ export { flushDurableLocalState };
 // عند أول إقلاع تحت Tauri (1.3): قراءة من IndexedDB → كتابة للملف
 // → تعليم الترحيل تمّ.
 // ============================================================
-const MIGRATION_FLAG = 'easy_store_migrated_to_file';
+const MIGRATION_FLAG = 'fatora_migrated_to_file';
+const LEGACY_MIGRATION_FLAG = 'easy_store_migrated_to_file';
 
 export async function loadStateAsync(expectedTeamId?: string | null): Promise<AppState> {
   if (expectedTeamId !== undefined) {
@@ -189,14 +189,14 @@ export async function loadStateAsync(expectedTeamId?: string | null): Promise<Ap
   // 2. ترحيل من IndexedDB القديم عند أول إقلاع تحت Tauri (للمثبّت الفردي فقط)
   if (isTauri() && !resolvedTeamId) {
     try {
-      const migratedFlag = localStorage.getItem(MIGRATION_FLAG);
+      const migratedFlag = localStorage.getItem(MIGRATION_FLAG) || localStorage.getItem(LEGACY_MIGRATION_FLAG);
       const stored = (await idbGet<AppState>(scopedKey)) ?? (await idbGet<AppState>('state'));
       if (stored && !migratedFlag) {
         const migrated = migrate(stored);
         setFileCache(migrated);
         await saveToFile(migrated, resolvedTeamId);
         localStorage.setItem(MIGRATION_FLAG, new Date().toISOString());
-        console.info('EasyStore: تم ترحيل البيانات من IndexedDB إلى ملف القرص بنجاح.');
+        console.info('Fatora ERP: تم ترحيل البيانات من IndexedDB إلى ملف القرص بنجاح.');
         return migrated;
       }
     } catch {

@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { PageAIInput } from '@/components/ai/PageAIInput';
+import { toLocalDateKey } from '@/services/reporting';
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
   PieChart, Pie, Cell
@@ -29,14 +30,14 @@ export function Dashboard() {
   const outOfStockItems = items.filter(i => i.stockQuantity === 0).length;
   const activeItems = items.filter(i => i.isActive).length;
 
-  const today = new Date().toISOString().split('T')[0];
-  const todaySales = postedSales.filter(s => s.createdAt.startsWith(today));
+  const today = toLocalDateKey();
+  const todaySales = postedSales.filter(s => (s.postedAt || s.createdAt).startsWith(today));
   const todayRevenue = todaySales.reduce((sum, s) => sum + s.total, 0);
 
   const yesterdayDate = new Date();
   yesterdayDate.setDate(yesterdayDate.getDate() - 1);
-  const yesterday = yesterdayDate.toISOString().split('T')[0];
-  const yesterdaySales = postedSales.filter(s => s.createdAt.startsWith(yesterday));
+  const yesterday = toLocalDateKey(yesterdayDate);
+  const yesterdaySales = postedSales.filter(s => (s.postedAt || s.createdAt).startsWith(yesterday));
   const yesterdayRevenue = yesterdaySales.reduce((sum, s) => sum + s.total, 0);
   
   const revenueChangePct = yesterdayRevenue === 0 
@@ -56,7 +57,7 @@ export function Dashboard() {
       const last7Days = Array.from({ length: 7 }, (_, i) => {
         const d = new Date();
         d.setDate(d.getDate() - (6 - i));
-        return d.toISOString().split('T')[0];
+        return toLocalDateKey(d);
       });
       return last7Days.map(date => {
         const daySales = postedSales.filter(s => s.createdAt.startsWith(date));

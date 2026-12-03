@@ -38,12 +38,13 @@ function purchase(id: string, itemId: string, supplierId: string, paid = 0): Pur
   };
 }
 
-function sale(id: string, itemId: string, customerId: string | null, paid = 0): SaleInvoice {
+function sale(id: string, itemId: string, customerId: string | null, paid = customerId ? 0 : 120): SaleInvoice {
   return {
     id, invoiceNumber: id, customerId, customerName: customerId || 'Walk-in',
     items: [{ itemId, itemName: itemId, quantity: 4, unitPrice: 30, discount: 0, total: 120 }],
-    subtotal: 120, discount: 0, total: 120, paid, remaining: 120 - paid, paymentMethod: 'credit',
-    paymentStatus: paid ? 'partial' : 'credit', notes: '', extraCharges: [], createdAt: timestamp, createdBy: 'test',
+    subtotal: 120, discount: 0, total: 120, paid, remaining: 120 - paid,
+    paymentMethod: paid >= 120 ? 'cash' : 'credit',
+    paymentStatus: paid >= 120 ? 'paid' : (paid > 0 ? 'partial' : 'credit'), notes: '', extraCharges: [], createdAt: timestamp, createdBy: 'test',
   };
 }
 
@@ -130,7 +131,7 @@ describe('P0 cash and inventory integration flows', () => {
   });
 
   it('does not let a closed treasury shift accept a sale or a later collection', () => {
-    const base = { ...getDefaultState(), items: [item('item-1', 8, 15)] };
+    const base = { ...getDefaultState(), items: [item('item-1', 8, 15)], customers: [customer('c-lock')] };
     const lockedData = closeTreasuryShift(
       base,
       { accountId: base.treasuryAccounts[0].id, countedBalance: 0, referenceNumber: 'SHIFT-CLOSE-1', createdBy: 'manager' },
@@ -141,7 +142,7 @@ describe('P0 cash and inventory integration flows', () => {
 
     // A credit sale has no treasury effect, so it may post while the shift is
     // closed. Its later collection, however, must be rejected atomically.
-    state = appReducer(state, { type: 'ADD_SALE', payload: { ...sale('LOCKED-CREDIT', 'item-1', null), paymentMethod: 'cash' as const } });
+    state = appReducer(state, { type: 'ADD_SALE', payload: sale('LOCKED-CREDIT', 'item-1', 'c-lock', 0) });
     const beforeCollection = state;
     const attempt = appReducer(state, { type: 'UPDATE_SALE', payload: { ...state.data.salesInvoices[0], paid: 120, remaining: 0, paymentStatus: 'paid' } });
     expect(attempt).toBe(beforeCollection);
@@ -150,8 +151,8 @@ describe('P0 cash and inventory integration flows', () => {
   });
 
   it('keeps a draft sale inert until it is approved and posted, and deletes drafts without reversal effects', () => {
-    let state = context({ ...getDefaultState(), items: [item('item-1', 10, 15)] });
-    const draft = { ...sale('DRAFT-1', 'item-1', null, 30), paymentMethod: 'cash' as const, lifecycleStatus: 'draft' as const };
+    let state = context({ ...getDefaultState(), items: [item('item-1', 10, 15)], customers: [customer('c-draft')] });
+    const draft = { ...sale('DRAFT-1', 'item-1', 'c-draft', 30), lifecycleStatus: 'draft' as const };
     state = appReducer(state, { type: 'ADD_SALE', payload: draft });
     expect(state.data.items[0].stockQuantity).toBe(10);
     expect(state.data.treasuryAccounts[0].balance).toBe(0);
@@ -272,12 +273,18 @@ describe('P0 cash and inventory integration flows', () => {
   });
 
   it('keeps supplier liability, cash, and immutable payment rows synchronized for partial then full payment', () => {
-    let state = context({ ...getDefaultState(), items: [item('item-1')], suppliers: [supplier('supplier-1')] });
+    const baseData = getDefaultState();
+    let state = context({
+      ...baseData,
+      items: [item('item-1')],
+      suppliers: [supplier('supplier-1')],
+      treasuryAccounts: baseData.treasuryAccounts.map(a => a.type === 'safe' ? { ...a, balance: 500 } : a),
+    });
     state = appReducer(state, { type: 'ADD_PURCHASE', payload: purchase('PO-2', 'item-1', 'supplier-1', 50) });
 
     expect(state.data.purchaseInvoices[0]).toMatchObject({ paid: 50, remaining: 150, paymentStatus: 'partial' });
     expect(state.data.suppliers[0].balance).toBe(150);
-    expect(state.data.treasuryAccounts[0].balance).toBe(-50);
+    expect(state.data.treasuryAccounts[0].balance).toBe(450);
     expect(state.data.transactions).toHaveLength(1);
     expect(state.data.transactions[0]).toMatchObject({ type: 'expense', amount: 50, category: 'Purchases', referenceNumber: 'PO-2' });
 
@@ -285,7 +292,7 @@ describe('P0 cash and inventory integration flows', () => {
 
     expect(state.data.purchaseInvoices[0]).toMatchObject({ paid: 200, remaining: 0, paymentStatus: 'paid' });
     expect(state.data.suppliers[0].balance).toBe(0);
-    expect(state.data.treasuryAccounts[0].balance).toBe(-200);
+    expect(state.data.treasuryAccounts[0].balance).toBe(300);
     expect(state.data.transactions).toHaveLength(2);
     expect(state.data.transactions.reduce((sum, transaction) => sum + transaction.amount, 0)).toBe(200);
   });

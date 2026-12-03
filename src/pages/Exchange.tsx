@@ -1,10 +1,11 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Plus, X, ArrowLeftRight, Trash2 } from 'lucide-react';
-import { useApp } from '@/context/AppContext';
+import { cashAvailableForSale, useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { generateId, generateInvoiceNumber } from '@/db';
-import type { ExchangeInvoice, SaleItem, AuditLogEntry } from '@/types';
+import { round2 } from '@/lib/money';
+import type { ExchangeInvoice, SaleItem, AuditLogEntry, PaymentMethod } from '@/types';
 
 const inp = 'w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary bg-card text-foreground';
 
@@ -24,6 +25,7 @@ export function Exchange() {
   const [newRows, setNewRows] = useState<SaleItem[]>([]);
   const [addItemId, setAddItemId] = useState('');
   const [paid, setPaid] = useState('');
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
   const [notes, setNotes] = useState('');
 
   const formatCurrency = (v: number) => `${(v || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
@@ -54,9 +56,12 @@ export function Exchange() {
   const returnedTotal = Math.round(returnedItems.reduce((s, li) => s + li.total, 0) * 100) / 100;
   const newTotal = newRows.reduce((s, li) => s + li.unitPrice * li.quantity, 0);
   const priceDifference = Math.round((newTotal - returnedTotal) * 100) / 100;
+  const maxRefundAvailable = priceDifference < 0
+    ? round2(Math.min(Math.abs(priceDifference), selectedInvoice ? cashAvailableForSale(state.data, selectedInvoice) : 0))
+    : 0;
 
   const openNew = () => {
-    setInvoiceId(''); setReturnedQtys({}); setNewRows([]); setAddItemId(''); setPaid(''); setNotes(''); setShowModal(true);
+    setInvoiceId(''); setReturnedQtys({}); setNewRows([]); setAddItemId(''); setPaid(''); setPaymentMethod('cash'); setNotes(''); setShowModal(true);
   };
 
   const addNewRow = (itemId: string) => {
@@ -76,6 +81,10 @@ export function Exchange() {
   const save = () => {
     if (returnedItems.length === 0 && newRows.length === 0) return;
     const cust = selectedInvoice?.customerId ? customers.find(c => c.id === selectedInvoice.customerId) : undefined;
+    const rawPaid = paid === '' ? 0 : Math.max(0, Math.abs(Number(paid) || 0));
+    const effectivePaid = priceDifference < 0
+      ? -round2(Math.min(maxRefundAvailable, rawPaid))
+      : round2(Math.min(Math.max(0, priceDifference), rawPaid));
     const ex: ExchangeInvoice = {
       id: generateId('exch'),
       exchangeNumber: generateInvoiceNumber('EXC', exchanges.map(i => i.exchangeNumber)),
@@ -88,7 +97,8 @@ export function Exchange() {
       returnedTotal,
       newTotal,
       priceDifference,
-      paid: paid === '' ? 0 : Number(paid),
+      paid: effectivePaid,
+      paymentMethod: priceDifference > 0 ? paymentMethod : undefined,
       notes: notes.trim(),
       createdAt: new Date().toISOString(),
       createdBy: user?.name || 'System',
@@ -225,10 +235,39 @@ export function Exchange() {
                 <div className={`flex justify-between font-bold ${isRTL ? 'flex-row-reverse' : ''}`}><span className="text-foreground">{t('exchange.priceDifference')}</span><span className={`font-mono ${priceDifference >= 0 ? 'text-primary' : 'text-emerald-600'}`}>{formatCurrency(priceDifference)}</span></div>
               </div>
 
-              <div>
-                <label className="block text-xs text-muted-foreground mb-1">{t('exchange.paid')}</label>
-                <input type="number" value={paid} onChange={e => setPaid(e.target.value)} placeholder={String(Math.max(0, priceDifference))} className={`${inp} font-mono`} />
-                <p className="text-[11px] text-muted-foreground mt-1">{t('exchange.paidHint')}</p>
+              <div className="space-y-2">
+                <div className={`flex justify-between text-xs text-muted-foreground ${isRTL ? 'flex-row-reverse' : ''}`}>
+                  <label>
+                    {priceDifference < 0
+                      ? (isRTL ? 'المبلغ المسترد للعميل من الفارق' : 'Cash Refunded to Customer')
+                      : t('exchange.paid')}
+                  </label>
+                  {priceDifference < 0 && (
+                    <span>{isRTL ? `الحد المتاح: ${formatCurrency(maxRefundAvailable)}` : `Max refundable: ${formatCurrency(maxRefundAvailable)}`}</span>
+                  )}
+                </div>
+                <input
+                  type="number"
+                  min={0}
+                  max={priceDifference < 0 ? maxRefundAvailable : Math.max(0, priceDifference)}
+                  disabled={priceDifference < 0 && maxRefundAvailable <= 0}
+                  value={priceDifference < 0 && maxRefundAvailable <= 0 ? '0' : paid}
+                  onChange={e => setPaid(e.target.value)}
+                  placeholder={priceDifference < 0 ? String(maxRefundAvailable) : String(Math.max(0, priceDifference))}
+                  className={`${inp} font-mono disabled:opacity-50`}
+                />
+                {priceDifference > 0 && (
+                  <select value={paymentMethod} onChange={e => setPaymentMethod(e.target.value as PaymentMethod)} className={inp}>
+                    <option value="cash">{t('common.cash')}</option>
+                    <option value="card">{t('common.card')}</option>
+                    <option value="wallet">{t('common.wallet')}</option>
+                  </select>
+                )}
+                <p className="text-[11px] text-muted-foreground mt-1">
+                  {priceDifference < 0
+                    ? (isRTL ? 'عند وجود فارق لصالح العميل يُخصم تلقائياً من رصيده أو يُرد من أصل المدفوع.' : 'Positive value here represents the cash refund issued back to the customer.')
+                    : t('exchange.paidHint')}
+                </p>
               </div>
 
               <div>

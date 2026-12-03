@@ -107,9 +107,13 @@ describe('Workshops & Maintenance Module', () => {
     expect(created.receipt.status).toBe('received');
 
     state = updateMaintenanceStatus(state, created.receipt.id, 'ready');
-    const ledger = getTechnicianLedger(state);
-    expect(ledger[0].technicianName).toBe('Eng Hassan');
-    expect(ledger[0].totalCommissions).toBe(150);
+    const readyLedger = getTechnicianLedger(state);
+    expect(readyLedger[0].technicianName).toBe('Eng Hassan');
+    expect(readyLedger[0].totalCommissions).toBe(0);
+
+    state = updateMaintenanceStatus(state, created.receipt.id, 'delivered');
+    const deliveredLedger = getTechnicianLedger(state);
+    expect(deliveredLedger[0].totalCommissions).toBe(150);
   });
 });
 

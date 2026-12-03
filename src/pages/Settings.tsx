@@ -2,7 +2,8 @@ import { saveFile } from '@/services/saveFile';
 import { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
-import { Save, Upload, Download, RotateCcw, Building2, Globe, Database, Users, Shield, X, Plus, Trash2, Sparkles, Lock, Pencil, ReceiptText, Image as ImageIcon, Store, DollarSign, RefreshCw, GripVertical, Cloud } from 'lucide-react';
+import { Save, Upload, Download, RotateCcw, Building2, Globe, Database, Users, Shield, X, Plus, Trash2, Sparkles, Lock, Pencil, ReceiptText, Image as ImageIcon, Store, DollarSign, RefreshCw, GripVertical, Cloud, KeyRound } from 'lucide-react';
+import { LicenseSettings } from '@/components/settings/LicenseSettings';
 import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { resetToZero, exportState, importState } from '@/db';
@@ -34,7 +35,7 @@ export function Settings() {
   const canEditSettings = isOwner || can('settings', 'edit');
   const canDesignInvoice = canEditSettings;
 
-  const [tab, setTab] = useState<'company' | 'invoice' | 'users' | 'roles' | 'backup' | 'language' | 'ai' | 'sync' | 'account'>('company');
+  const [tab, setTab] = useState<'company' | 'license' | 'invoice' | 'users' | 'roles' | 'backup' | 'language' | 'ai' | 'sync' | 'account'>('company');
   const [oldPassword, setOldPassword] = useState('');
   const [newAccountPassword, setNewAccountPassword] = useState('');
   const [confirmAccountPassword, setConfirmAccountPassword] = useState('');
@@ -211,7 +212,7 @@ export function Settings() {
     try {
       const parsed = JSON.parse(importText);
       // دعم ملفات .esbak الموقعة (غلاف يحتوي state) — تحقق من التوقيع ثم فك الغلاف
-      if (parsed && typeof parsed === 'object' && (parsed.app === 'easy-store-erp' || parsed.app === 'fatora') && parsed.signature && parsed.state) {
+      if (parsed && typeof parsed === 'object' && (parsed.app === 'fatora-erp' || parsed.app === 'fatora' || parsed.app === 'easy-store-erp') && parsed.signature && parsed.state) {
         const restored = await restoreSignedBackup(importText);
         if (!restored.ok) { toast.error(restored.error); return; }
         payload = JSON.stringify(restored.state);
@@ -385,6 +386,7 @@ export function Settings() {
 
   const tabs = [
     { id: 'company', label: t('settings.company'), icon: <Building2 size={16} /> },
+    { id: 'license', label: isRTL ? 'الترخيص والتفعيل' : 'License & Activation', icon: <KeyRound size={16} /> },
     { id: 'account', label: isRTL ? 'أمان الحساب' : 'Account Security', icon: <Lock size={16} /> },
     ...(canDesignInvoice ? [{ id: 'invoice', label: t('settings.invoiceDesigner'), icon: <ReceiptText size={16} /> }] : []),
     ...(canManageUsers ? [{ id: 'users', label: t('settings.users'), icon: <Users size={16} /> }] : []),
@@ -428,10 +430,37 @@ export function Settings() {
               </div>
               <div>
                 <label className="block text-xs font-medium text-muted-foreground mb-1">{isRTL ? 'أساس احتساب العمولة' : 'Commission Calculation Basis'}</label>
-                <select value={companyForm.commissionBasis ?? 'salary'} onChange={e => setCompanyForm({ ...companyForm, commissionBasis: e.target.value as 'salary' | 'sales' })} className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-card focus:ring-2 focus:ring-primary">
-                  <option value="salary">{isRTL ? 'نسبة من الراتب الأساسي' : 'Percentage of Base Salary'}</option>
+                <select value={companyForm.commissionBasis ?? 'sales'} onChange={e => setCompanyForm({ ...companyForm, commissionBasis: e.target.value as 'salary' | 'sales' })} className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-card focus:ring-2 focus:ring-primary">
                   <option value="sales">{isRTL ? 'نسبة من مبيعات الموظف المرحّلة' : 'Percentage of Employee Posted Sales'}</option>
+                  <option value="salary">{isRTL ? 'نسبة من الراتب الأساسي' : 'Percentage of Base Salary'}</option>
                 </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-muted-foreground mb-1">{isRTL ? 'الرقم الضريبي (VAT ID)' : 'Tax Registration Number'}</label>
+                <input value={companyForm.taxId || ''} onChange={e => setCompanyForm({ ...companyForm, taxId: e.target.value })} dir="ltr" placeholder="e.g. 123-456-789" className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono focus:ring-2 focus:ring-primary" />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-muted-foreground mb-1">{isRTL ? 'نسبة ضريبة القيمة المضافة (%)' : 'Default VAT Rate (%)'}</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  step={0.5}
+                  value={Math.round(((companyForm.vatRate ?? 0.14) * 100) * 100) / 100}
+                  onChange={e => setCompanyForm({ ...companyForm, vatRate: Math.max(0, Math.min(1, (Number(e.target.value) || 0) / 100)) })}
+                  className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono focus:ring-2 focus:ring-primary"
+                />
+              </div>
+              <div className="flex items-center pt-5">
+                <label className="flex items-center gap-2 text-sm text-foreground cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(companyForm.pricesIncludeVat)}
+                    onChange={e => setCompanyForm({ ...companyForm, pricesIncludeVat: e.target.checked })}
+                    className="rounded border-border"
+                  />
+                  <span>{isRTL ? 'أسعار الأصناف شاملة لضريبة القيمة المضافة' : 'Catalog Prices Include VAT'}</span>
+                </label>
               </div>
             </div>
             <button onClick={handleSaveCompany} className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90">
@@ -936,6 +965,13 @@ export function Settings() {
               </button>
             </div>
           )}
+        </div>
+      )}
+
+      {/* License Settings */}
+      {tab === 'license' && (
+        <div className="max-w-2xl">
+          <LicenseSettings />
         </div>
       )}
 

@@ -51,6 +51,7 @@ export function Inventory() {
   // stock operations
   const [stockModal, setStockModal] = useState<{ action: StockAction; item: Item | null }>({ action: 'receipt', item: null });
   const [stockQty, setStockQty] = useState('');
+  const [stockUnitCost, setStockUnitCost] = useState('');
   const [stockNote, setStockNote] = useState('');
 
   // bulk variants
@@ -121,7 +122,7 @@ export function Inventory() {
   const totalItems = items.length;
   const lowStockCount = items.filter(i => i.stockQuantity > 0 && i.stockQuantity <= i.minStockLevel).length;
   const outOfStockCount = items.filter(i => i.stockQuantity === 0).length;
-  const inventoryValue = items.reduce((sum, i) => sum + (i.purchasePrice * i.stockQuantity), 0);
+  const inventoryValue = items.reduce((sum, i) => sum + ((i.averageCost ?? i.purchasePrice) * i.stockQuantity), 0);
 
   const formatMoney = (n: number) =>
     `${currency} ${n.toLocaleString(isRTL ? 'ar-EG' : 'en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -218,13 +219,15 @@ export function Inventory() {
   const openStock = (action: StockAction, item: Item) => {
     setStockModal({ action, item });
     setStockQty('');
+    setStockUnitCost(String(item.averageCost ?? item.purchasePrice ?? ''));
     setStockNote('');
   };
   const submitStock = () => {
     const qty = Number(stockQty);
     if (!stockModal.item || Number.isNaN(qty) || (stockModal.action === 'adjust' ? qty < 0 : qty <= 0)) return;
     const { action, item } = stockModal;
-    if (action === 'receipt') dispatch({ type: 'STOCK_RECEIPT', payload: { itemId: item!.id, quantity: qty, note: stockNote } });
+    const parsedCost = Number(stockUnitCost);
+    if (action === 'receipt') dispatch({ type: 'STOCK_RECEIPT', payload: { itemId: item!.id, quantity: qty, ...(stockUnitCost !== '' && Number.isFinite(parsedCost) && parsedCost >= 0 ? { unitCost: parsedCost } : {}), note: stockNote } });
     else if (action === 'issue') dispatch({ type: 'STOCK_ISSUE', payload: { itemId: item!.id, quantity: qty, note: stockNote } });
     else if (action === 'damage') dispatch({ type: 'STOCK_DAMAGE', payload: { itemId: item!.id, quantity: qty, note: stockNote } });
     else if (action === 'adjust') dispatch({ type: 'STOCK_ADJUST', payload: { itemId: item!.id, newQuantity: qty, note: stockNote } });
@@ -736,6 +739,12 @@ export function Inventory() {
             <p className="text-sm text-muted-foreground mb-4">{isRTL ? stockModal.item.nameAr : stockModal.item.name} — {t('common.stock')}: {stockModal.item.stockQuantity}</p>
             <label className="block text-xs text-muted-foreground mb-1">{t('inventory.quantity')}</label>
             <input type="number" value={stockQty} onChange={e => setStockQty(e.target.value)} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary font-numeric mb-3" min={0} />
+            {stockModal.action === 'receipt' && (
+              <>
+                <label className="block text-xs text-muted-foreground mb-1">{isRTL ? 'سعر التكلفة للوحدة (المتوسط المرجح)' : 'Unit Receipt Cost (Weighted Avg)'}</label>
+                <input type="number" value={stockUnitCost} onChange={e => setStockUnitCost(e.target.value)} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary font-numeric mb-3" min={0} step={0.01} />
+              </>
+            )}
             <label className="block text-xs text-muted-foreground mb-1">{t('inventory.note')}</label>
             <input value={stockNote} onChange={e => setStockNote(e.target.value)} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary mb-4" />
             <div className={`flex gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>

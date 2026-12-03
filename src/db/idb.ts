@@ -1,11 +1,12 @@
 // ============================================================
-// Easy Store ERP - طبقة قاعدة البيانات المحلية (IndexedDB)
+// Fatora ERP - طبقة قاعدة البيانات المحلية (IndexedDB)
 // ------------------------------------------------------------
 // غلاف بسيط بدون مكتبات خارجية حول IndexedDB يوفّر تخزينًا
 // محليًا احترافيًا (key/value) داخل المتصفح.
 // ============================================================
 
-const DB_NAME = 'easy_store_erp';
+const DB_NAME = 'fatora_erp';
+const LEGACY_DB_NAME = 'easy_store_erp';
 const DB_VERSION = 1;
 const STORE = 'kv';
 
@@ -54,12 +55,36 @@ function openDB(): Promise<IDBDatabase> {
 export async function idbGet<T>(key: string, strict = false): Promise<T | null> {
   try {
     const db = await openDB();
-    return new Promise((resolve, reject) => {
+    const val = await new Promise<T | null>((resolve, reject) => {
       const tx = db.transaction(STORE, 'readonly');
       const req = tx.objectStore(STORE).get(key);
       req.onsuccess = () => resolve((req.result ?? null) as T | null);
       req.onerror = () => reject(req.error);
     });
+    if (val !== null) return val;
+    if (typeof indexedDB !== 'undefined') {
+      const legacyVal = await new Promise<T | null>(resolve => {
+        try {
+          const req = indexedDB.open(LEGACY_DB_NAME, DB_VERSION);
+          req.onupgradeneeded = () => {
+            if (!req.result.objectStoreNames.contains(STORE)) req.result.createObjectStore(STORE);
+          };
+          req.onsuccess = () => {
+            try {
+              const ldb = req.result;
+              if (!ldb.objectStoreNames.contains(STORE)) { resolve(null); return; }
+              const tx = ldb.transaction(STORE, 'readonly');
+              const getReq = tx.objectStore(STORE).get(key);
+              getReq.onsuccess = () => resolve((getReq.result ?? null) as T | null);
+              getReq.onerror = () => resolve(null);
+            } catch { resolve(null); }
+          };
+          req.onerror = () => resolve(null);
+        } catch { resolve(null); }
+      });
+      if (legacyVal !== null) return legacyVal;
+    }
+    return null;
   } catch (err) {
     if (strict) throw new Error('Durable storage could not be read', { cause: err });
     console.warn('idbGet fallback:', err);

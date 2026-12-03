@@ -5,10 +5,11 @@ import {
   BarChart3, Users, Settings, ChevronLeft, ChevronRight, Bell,
   Search, Menu, X, LogOut, Globe, Moon, Sun, HelpCircle,
   UserSquare2, RotateCcw, ArrowLeftRight, PlusCircle, Wallet,
-  LifeBuoy, Download
+  LifeBuoy, Download, KeyRound
 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
+import { useLicense } from '@/context/LicenseContext';
 import { useUpdates } from '@/context/UpdateContext';
 import type { ModuleId } from '@/types';
 import { Toaster } from './ui/sonner';
@@ -52,6 +53,7 @@ const moduleOrder: Exclude<ModuleId, 'support'>[] = [
 export function Layout({ children }: { children: React.ReactNode }) {
   const { state, setModule, dispatch } = useApp();
   const { user, logout, currentRole, can } = useAuth();
+  const { info: licenseInfo, trialDaysLeft } = useLicense();
   const { availableRelease, snoozedVersion, recoveryState, openWhatsNew } = useUpdates();
   const { t, i18n } = useTranslation();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -98,7 +100,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
-  }, []);
+  }, [isRTL]);
 
   useEffect(() => {
     function handleClickOutside(e: MouseEvent) {
@@ -355,6 +357,24 @@ export function Layout({ children }: { children: React.ReactNode }) {
             </div>
 
             <div className={`flex items-center gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+              {licenseInfo && licenseInfo.status !== 'active' && (
+                <button
+                  type="button"
+                  onClick={() => setModule('settings')}
+                  className={`hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium transition-colors ${
+                    licenseInfo.status === 'expired' || licenseInfo.isReadOnly
+                      ? 'bg-destructive/15 text-destructive hover:bg-destructive/25'
+                      : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25'
+                  }`}
+                >
+                  <KeyRound size={13} />
+                  <span>
+                    {licenseInfo.status === 'expired' || licenseInfo.isReadOnly
+                      ? (isRTL ? 'منتهي — فعّل الآن' : 'Expired — Activate')
+                      : (isRTL ? `تجريبي: ${trialDaysLeft} يوم` : `Trial: ${trialDaysLeft}d left`)}
+                  </span>
+                </button>
+              )}
               {availableRelease && snoozedVersion !== availableRelease.version && (
                 <button
                   type="button"
@@ -510,6 +530,25 @@ export function Layout({ children }: { children: React.ReactNode }) {
         </header>
 
         <main className="p-4 md:p-6 min-h-[calc(100vh-64px)]">
+          {licenseInfo && (licenseInfo.status === 'expired' || licenseInfo.isReadOnly) && (
+            <div className={`mb-4 p-3 rounded-xl border border-destructive/40 bg-destructive/10 text-destructive flex items-center justify-between gap-3 flex-wrap ${isRTL ? 'flex-row-reverse' : ''}`}>
+              <div className="flex items-center gap-2 text-sm font-medium">
+                <KeyRound size={16} />
+                <span>
+                  {isRTL
+                    ? 'انتهت الفترة التجريبية — التطبيق في وضع القراءة فقط. أدخل مفتاح التفعيل في الإعدادات للاستمرار في تعديل وحفظ العمليات.'
+                    : 'Trial expired — the app is in read-only mode. Enter a license key in Settings to resume editing and saving transactions.'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModule('settings')}
+                className="px-3 py-1.5 rounded-lg bg-destructive text-destructive-foreground text-xs font-bold hover:opacity-90 transition"
+              >
+                {isRTL ? 'تفعيل الترخيص' : 'Activate License'}
+              </button>
+            </div>
+          )}
           <UpdateModals currentModule={state.ui.currentModule} />
           {children}
         </main>

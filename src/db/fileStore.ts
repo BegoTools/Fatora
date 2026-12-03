@@ -439,7 +439,7 @@ export async function getDataDir(): Promise<string | null> {
     const { appLocalDataDir } = await import('@tauri-apps/api/path');
     const base = (await appLocalDataDir()).replace(/[\\/]+$/, '');
     const tenant = (activeTeamId || 'local').replace(/[^a-zA-Z0-9_-]/g, '_');
-    return `${base}/easy-store/${tenant}`;
+    return `${base}/fatora-erp/${tenant}`;
   } catch (err) {
     console.warn('getDataDir failed:', err);
     return null;

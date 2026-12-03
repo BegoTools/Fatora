@@ -9,7 +9,7 @@ import { generateId } from '@/db';
 import { round2 } from '@/services/tax';
 import { CashAuditModal } from '@/components/cashAudit/CashAuditModal';
 import type { TreasuryAccount } from '@/types';
-import { closeTreasuryShift, createTreasuryAccountWithOpeningBalance, isTreasuryAccountLocked, postPartyVoucher, reopenTreasuryShift, transferTreasuryFunds } from '@/services/treasuryControls';
+import { closeTreasuryShift, createTreasuryAccountWithOpeningBalance, isTreasuryAccountLocked, isTreasuryOutflow, postPartyVoucher, reopenTreasuryShift, transferTreasuryFunds, TREASURY_INFLOW_TYPES } from '@/services/treasuryControls';
 
 export function Treasury() {
   const { t, i18n } = useTranslation();
@@ -78,6 +78,9 @@ export function Treasury() {
     try {
       const account = branchAccounts.find(candidate => candidate.id === transactionForm.accountId);
       if (!account) throw new Error('Choose a treasury account in the active branch.');
+      if (transactionForm.type === 'expense' && account.balance < transactionForm.amount) {
+        throw new Error(isRTL ? 'رصيد الخزينة أو الحساب غير كافٍ لتنفيذ الصرف.' : 'Insufficient balance in the selected treasury account.');
+      }
       const result = postPartyVoucher(state.data, {
         kind: transactionForm.type === 'income' ? 'receipt' : 'payment', accountId: transactionForm.accountId,
         amount: transactionForm.amount, description: transactionForm.description,
@@ -98,7 +101,9 @@ export function Treasury() {
     if (transferForm.fromAccountId === transferForm.toAccountId) return;
 
     try {
-      if (!branchAccounts.some(account => account.id === transferForm.fromAccountId) || !branchAccounts.some(account => account.id === transferForm.toAccountId)) throw new Error('Transfers must use accounts in the active branch.');
+      const fromAccount = branchAccounts.find(account => account.id === transferForm.fromAccountId);
+      if (!fromAccount || !branchAccounts.some(account => account.id === transferForm.toAccountId)) throw new Error('Transfers must use accounts in the active branch.');
+      if (fromAccount.balance < transferForm.amount) throw new Error(isRTL ? 'رصيد الحساب المحوَّل منه غير كافٍ.' : 'Insufficient balance in the source account.');
       const result = transferTreasuryFunds(state.data, { ...transferForm, referenceNumber: generateId('TV'), createdBy: user?.name || 'System' });
       dispatch({ type: 'SET_STATE', payload: result.updatedState });
       setShowTransferModal(false);
@@ -142,8 +147,8 @@ export function Treasury() {
     } catch (error) { toast.error(error instanceof Error ? error.message : 'Shift could not be reopened.'); }
   };
 
-  const totalIncome = round2(filteredTransactions.filter(t => t.type === 'income').reduce((sum, t) => sum + (t.amount ?? 0), 0));
-  const totalExpense = round2(filteredTransactions.filter(t => t.type === 'expense').reduce((sum, t) => sum + (t.amount ?? 0), 0));
+  const totalIncome = round2(filteredTransactions.filter(t => TREASURY_INFLOW_TYPES.has(t.type)).reduce((sum, t) => sum + (t.amount ?? 0), 0));
+  const totalExpense = round2(filteredTransactions.filter(t => isTreasuryOutflow(t.type)).reduce((sum, t) => sum + (t.amount ?? 0), 0));
   const totalTxPages = Math.max(1, Math.ceil(filteredTransactions.length / itemsPerPage));
   const safeTxPage = Math.min(currentPage, totalTxPages);
   const paginatedTransactions = filteredTransactions.slice((safeTxPage - 1) * itemsPerPage, safeTxPage * itemsPerPage);
@@ -295,9 +300,9 @@ export function Treasury() {
                     <td className="px-4 py-3 font-mono text-xs text-primary">{tr.referenceNumber}</td>
                     <td className="px-4 py-3">{tr.description}</td>
                     <td className="px-4 py-3 text-muted-foreground">{tr.accountName}</td>
-                    <td className="px-4 py-3"><span className={`text-xs px-2 py-0.5 rounded-full ${tr.type === 'income' || tr.type === 'transfer_in' ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400' : 'bg-red-50 dark:bg-red-950/50 text-red-600 dark:text-red-400'}`}>{t(`treasury.${tr.type}`)}</span></td>
-                    <td className={`px-4 py-3 font-mono font-medium ${tr.type === 'income' || tr.type === 'transfer_in' ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`}>
-                      {tr.type === 'income' || tr.type === 'transfer_in' ? '+' : '-'}{formatCurrency(tr.amount)}
+                    <td className="px-4 py-3"><span className={`text-xs px-2 py-0.5 rounded-full ${TREASURY_INFLOW_TYPES.has(tr.type) ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400' : isTreasuryOutflow(tr.type) ? 'bg-red-50 dark:bg-red-950/50 text-red-600 dark:text-red-400' : 'bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400'}`}>{t(`treasury.${tr.type}`)}</span></td>
+                    <td className={`px-4 py-3 font-mono font-medium ${TREASURY_INFLOW_TYPES.has(tr.type) ? 'text-emerald-600 dark:text-emerald-400' : isTreasuryOutflow(tr.type) ? 'text-red-600 dark:text-red-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                      {TREASURY_INFLOW_TYPES.has(tr.type) ? '+' : isTreasuryOutflow(tr.type) ? '-' : ''}{formatCurrency(tr.amount)}
                     </td>
                   </tr>
                 ))}

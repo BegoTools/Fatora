@@ -66,7 +66,7 @@ export function CloudSyncSettings() {
                 className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-background text-foreground font-mono focus:outline-none focus:ring-2 focus:ring-primary"
               />
               <p className="text-xs text-muted-foreground mt-1">
-                {isRTL ? 'قم بإنشاء Gist سري يحتوي على ملف easystore_data.json والصق الـ ID هنا.' : 'Create a secret Gist with an easystore_data.json file and paste the ID here.'}
+                {isRTL ? 'قم بإنشاء Gist سري يحتوي على ملف fatora_data.json والصق الـ ID هنا.' : 'Create a secret Gist with a fatora_data.json file and paste the ID here.'}
               </p>
             </div>
 

@@ -5,9 +5,9 @@ import type { AppState, ModuleId, Item, Category, Supplier, Customer, SaleInvoic
 import { getDefaultState, loadStateAsync, saveState, generateId } from '@/db';
 import { applyRemoteStateToCache } from '@/db/fileStore';
 import { runDailyBackupIfNeeded } from '@/db/backup';
-import { round2 } from '@/services/tax';
+import { round2, computeInvoiceTax } from '@/services/tax';
 import { customerLedger } from '@/services/customerStatement';
-import { isTreasuryAccountLocked, getInvoiceEffectiveRemaining } from '@/services/treasuryControls';
+import { isTreasuryAccountLocked, getInvoiceEffectiveRemaining, getTreasurySignedDelta, isTreasuryOutflow } from '@/services/treasuryControls';
 import { postJournalEntry, type JournalPostingInput } from '@/services/journal';
 import { MAIN_WAREHOUSE_ID } from '@/services/warehouse';
 import { useAuth } from '@/context/AuthContext';
@@ -22,7 +22,7 @@ type Action =
   | { type: 'ADD_ITEM'; payload: Item }
   | { type: 'UPDATE_ITEM'; payload: Item }
   | { type: 'DELETE_ITEM'; payload: string }
-  | { type: 'STOCK_RECEIPT'; payload: { itemId: string; quantity: number; note?: string } }
+  | { type: 'STOCK_RECEIPT'; payload: { itemId: string; quantity: number; unitCost?: number; note?: string } }
   | { type: 'STOCK_ISSUE'; payload: { itemId: string; quantity: number; note?: string } }
   | { type: 'STOCK_DAMAGE'; payload: { itemId: string; quantity: number; note?: string } }
   | { type: 'STOCK_ADJUST'; payload: { itemId: string; newQuantity: number; note?: string } }
@@ -78,7 +78,7 @@ type Action =
   | { type: 'SET_SECTOR_PROFILE'; payload: SectorProfile }
   | { type: 'ADD_JOURNAL_ENTRY'; payload: JournalEntry }
   | { type: 'ADD_MAINTENANCE_RECEIPT'; payload: MaintenanceReceipt }
-  | { type: 'UPDATE_MAINTENANCE_STATUS'; payload: { id: string; status: MaintenanceStatus } }
+  | { type: 'UPDATE_MAINTENANCE_STATUS'; payload: { id: string; status: MaintenanceStatus; finalCost?: number; collectBalance?: boolean; payCommission?: boolean; paymentMethod?: PaymentMethod } }
   | { type: 'ADD_CUSTOMER_TRANSACTION'; payload: CustomerTransaction }
   | { type: 'RESET_DEMO' };
 
@@ -262,18 +262,24 @@ function safePostJournal(data: AppState, input: JournalPostingInput): AppState {
   }
 }
 
-/** Allocate freight and other invoice-level costs across received lines by value. */
+/** Allocate freight and other invoice-level costs across received lines by value, net of recoverable input VAT. */
 export function purchaseLandedUnitCosts(invoice: PurchaseInvoice): Map<string, number> {
   const merchandiseTotal = invoice.items.reduce((sum, item) => sum + Math.max(0, item.total), 0);
   const invoiceLevelCost = Math.max(0, invoice.shippingCost)
     + (invoice.extraCharges || []).reduce((sum, charge) => sum + Math.max(0, Number(charge.amount) || 0), 0);
+  const recoverableVat = Math.max(0, Number(invoice.taxAmount) || 0);
+  const netMerchandiseTotal = recoverableVat > 0 && invoice.pricesIncludeVat
+    ? Math.max(0, round2(invoice.total - recoverableVat - invoiceLevelCost))
+    : merchandiseTotal;
+  const merchScale = merchandiseTotal > 0 ? netMerchandiseTotal / merchandiseTotal : 1;
   const costs = new Map<string, { quantity: number; value: number }>();
   invoice.items.forEach(item => {
     const current = costs.get(item.itemId) || { quantity: 0, value: 0 };
+    const netItemTotal = round2(Math.max(0, item.total) * merchScale);
     const share = merchandiseTotal > 0 ? invoiceLevelCost * (Math.max(0, item.total) / merchandiseTotal) : 0;
     costs.set(item.itemId, {
       quantity: current.quantity + item.quantity,
-      value: current.value + Math.max(0, item.total) + share,
+      value: current.value + netItemTotal + share,
     });
   });
   return new Map([...costs].map(([itemId, value]) => [itemId, value.quantity > 0 ? round2(value.value / value.quantity) : 0]));
@@ -383,10 +389,18 @@ export function normalizeReturnInvoice(data: AppState, input: ReturnInvoice): Re
       unitCost: source.unitCost,
     });
   });
-  const total = round2(items.reduce((sum, item) => sum + item.total, 0));
+  const merchandiseTotal = round2(items.reduce((sum, item) => sum + item.total, 0));
+  const origMerchTotal = round2(Math.max(0, original.items.reduce((sum, item) => sum + item.total, 0) - ((original.loyaltyDiscount || 0) + (original.couponDiscount || 0))));
+  const origTax = round2(Math.max(0, Number(original.taxAmount) || 0));
+  const taxAmount = origTax > 0 && origMerchTotal > 0
+    ? round2(Math.min(origTax, origTax * (merchandiseTotal / origMerchTotal)))
+    : 0;
+  const total = origTax > 0 && !original.pricesIncludeVat
+    ? round2(merchandiseTotal + taxAmount)
+    : merchandiseTotal;
   const availableCash = cashAvailableForSale(data, original);
   const refund = round2(Math.max(0, Math.min(total, availableCash, input.refund || 0)));
-  return { ...input, customerId: original.customerId, customerName: original.customerName, items, total, refund, refundTenders: allocateSaleRefundTenders(data, original, refund) };
+  return { ...input, customerId: original.customerId, customerName: original.customerName, items, total, taxAmount, refund, refundTenders: allocateSaleRefundTenders(data, original, refund) };
 }
 
 /** Applies the same inventory and money invariants to exchanges before posting them. */
@@ -441,16 +455,49 @@ export function normalizeExchangeInvoice(data: AppState, input: ExchangeInvoice)
     newItems.push({ ...requested, quantity, unitPrice, unitCost: getInventoryUnitCost(data.items.find(item => item.id === requested.itemId)!), discount: round2(discount), total: round2(unitPrice * quantity - discount) });
   });
 
-  const returnedTotal = round2(returnedItems.reduce((sum, item) => sum + item.total, 0));
-  const newTotal = round2(newItems.reduce((sum, item) => sum + item.total, 0));
+  const returnedMerchTotal = round2(returnedItems.reduce((sum, item) => sum + item.total, 0));
+  const origMerchTotal = original
+    ? round2(Math.max(0, original.items.reduce((sum, item) => sum + item.total, 0) - ((original.loyaltyDiscount || 0) + (original.couponDiscount || 0))))
+    : 0;
+  const origTax = round2(Math.max(0, Number(original?.taxAmount) || 0));
+  const returnedTaxAmount = origTax > 0 && origMerchTotal > 0
+    ? round2(Math.min(origTax, origTax * (returnedMerchTotal / origMerchTotal)))
+    : 0;
+  const returnedTotal = origTax > 0 && !original?.pricesIncludeVat
+    ? round2(returnedMerchTotal + returnedTaxAmount)
+    : returnedMerchTotal;
+
+  let newTotal = round2(newItems.reduce((sum, item) => sum + item.total, 0));
+  let newTaxAmount = 0;
+  const shouldTaxNew = Boolean(
+    input.newTaxAmount !== undefined
+    || (original && (original.taxRate !== undefined || (original.taxAmount || 0) > 0)),
+  );
+  if (shouldTaxNew && newItems.length > 0) {
+    const taxRes = computeInvoiceTax({
+      lines: newItems.map(it => ({ itemId: it.itemId, quantity: it.quantity, unitPrice: it.unitPrice, discount: it.discount })),
+      items: data.items,
+      defaultTaxRate: original?.taxRate !== undefined ? Math.max(0, Number(original.taxRate) || 0) : (data.company?.vatRate ?? 0.14),
+      pricesIncludeVat: original?.pricesIncludeVat ?? data.company?.pricesIncludeVat ?? false,
+      invoiceDiscount: 0,
+    });
+    newTaxAmount = taxRes.taxAmount;
+    newTotal = taxRes.totalInclTax;
+  }
+
   const priceDifference = round2(newTotal - returnedTotal);
+  const rawPaidInput = Number(input.paid) || 0;
   const paid = priceDifference < 0
-    ? round2(Math.max(-Math.min(Math.abs(priceDifference), original ? cashAvailableForSale(data, original) : 0), Math.min(0, input.paid || 0)))
-    : round2(Math.min(Math.max(0, input.paid || 0), priceDifference));
+    ? round2(Math.max(-Math.min(Math.abs(priceDifference), original ? cashAvailableForSale(data, original) : 0), Math.min(0, rawPaidInput)))
+    : round2(Math.min(Math.max(0, rawPaidInput), priceDifference));
+  const branchId = resolveDocumentBranch(data, input.branchId, input.createdById);
   const refundTenders = paid < 0 && original
     ? allocateSaleRefundTenders(data, original, Math.abs(paid))
-    : [];
-  return { ...input, ...(original ? { customerId: original.customerId, customerName: original.customerName } : {}), returnedItems, newItems, returnedTotal, newTotal, priceDifference, paid, tenders: refundTenders };
+    : paid > 0
+      ? (normalizeTenders(data, input.tenders, paid, input.paymentMethod || 'cash', branchId || undefined, input.createdBy) || [])
+      : [];
+  const effectivePaid = paid > 0 && refundTenders.length === 0 ? 0 : paid;
+  return { ...input, ...(original ? { customerId: original.customerId, customerName: original.customerName } : {}), returnedItems, newItems, returnedTotal, newTotal, returnedTaxAmount, newTaxAmount, priceDifference, paid: effectivePaid, tenders: refundTenders };
 }
 
 function allocatePromotionToReturnSources(sale: SaleInvoice, sources: Map<string, { total: number; discount: number }>): void {
@@ -600,11 +647,40 @@ function financialAccountsAreOpen(data: AppState, tenders: TenderAllocation[] | 
   return (tenders || []).every(tender => treasuryAccountIsOpen(data, data.treasuryAccounts.find(account => account.id === tender.accountId)));
 }
 
-function cashAvailableForSale(data: AppState, original: SaleInvoice): number {
+export function cashAvailableForSale(data: AppState, original: SaleInvoice): number {
   if (documentStatus(original) === 'reversed') return 0;
   const source = saleCollectionTenders(data, original);
   const refunded = refundedBySourceTender(data, original);
   return round2(source.reduce((sum, tender) => sum + Math.max(0, tender.amount - (refunded.get(tender.id) || 0)), 0));
+}
+
+function hasSufficientTreasuryBalance(accounts: TreasuryAccount[], deltas: Map<string, number>): boolean {
+  for (const [accountId, delta] of deltas.entries()) {
+    if (round2(delta) >= 0) continue;
+    const acc = accounts.find(a => a.id === accountId);
+    if (!acc || round2(acc.balance + delta) < 0) return false;
+  }
+  return true;
+}
+
+function tenderDeltasMap(tenders: TenderAllocation[] | undefined, sign: 1 | -1): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const t of tenders || []) {
+    if (!t.accountId) continue;
+    map.set(t.accountId, round2((map.get(t.accountId) || 0) + sign * round2(t.amount)));
+  }
+  return map;
+}
+
+function counterAccountForTransaction(tr: Pick<Transaction, 'type'>): { id: string; name: string; nameAr: string; isOutflow: boolean } {
+  const outflow = isTreasuryOutflow(tr.type);
+  if (tr.type === 'opening_balance') return { id: 'acc-capital-equity', name: 'Owner Equity', nameAr: 'رأس المال', isOutflow: outflow };
+  if (tr.type === 'loan') return { id: 'acc-loans-payable', name: 'Loans Payable', nameAr: 'قروض مستحقة', isOutflow: outflow };
+  if (tr.type === 'drawing') return { id: 'acc-drawings-equity', name: 'Owner Drawings', nameAr: 'مسحوبات الشركاء', isOutflow: outflow };
+  if (tr.type === 'transfer_in' || tr.type === 'transfer_out') return { id: 'acc-transfers', name: 'Inter-Account Transfers', nameAr: 'تحويلات بين الخزائن', isOutflow: outflow };
+  if (tr.type === 'tax') return { id: 'acc-tax-expense', name: 'Tax Expense', nameAr: 'مصروفات ضريبية', isOutflow: outflow };
+  if (outflow) return { id: 'acc-operating-expense', name: 'Operating Expenses', nameAr: 'مصروفات تشغيلية', isOutflow: outflow };
+  return { id: 'acc-other-income', name: 'Other Operating Income', nameAr: 'إيرادات أخرى', isOutflow: outflow };
 }
 
 function hasPostedSaleDescendants(data: AppState, saleId: string): boolean {
@@ -734,7 +810,26 @@ function normalizePurchaseInvoice(data: AppState, input: PurchaseInvoice): Purch
   });
   const subtotal = round2(items.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0));
   const discount = round2(items.reduce((sum, item) => sum + item.discount, 0));
-  const total = round2(subtotal - discount + shippingCost + extraCharges.reduce((sum, charge) => sum + charge.amount, 0));
+  const extraChargesSum = round2(extraCharges.reduce((sum, charge) => sum + charge.amount, 0));
+  const hasTaxInput = input.taxRate !== undefined || input.pricesIncludeVat !== undefined || (input.taxAmount !== undefined && Number(input.taxAmount) > 0);
+  const taxRate = hasTaxInput
+    ? Math.max(0, Number(input.taxRate ?? data.company?.vatRate ?? 0.14) || 0)
+    : 0;
+  const pricesIncludeVat = Boolean(input.pricesIncludeVat ?? data.company?.pricesIncludeVat ?? false);
+  const taxResult = hasTaxInput
+    ? computeInvoiceTax({
+        lines: items.map(item => ({ itemId: item.itemId, quantity: item.quantity, unitPrice: item.unitPrice, discount: item.discount })),
+        items: data.items,
+        defaultTaxRate: taxRate,
+        pricesIncludeVat,
+        invoiceDiscount: 0,
+      })
+    : null;
+  const taxableAmount = taxResult ? taxResult.taxableAmount : round2(subtotal - discount);
+  const taxAmount = taxResult ? taxResult.taxAmount : 0;
+  const total = taxResult
+    ? round2(taxResult.totalInclTax + shippingCost + extraChargesSum)
+    : round2(subtotal - discount + shippingCost + extraChargesSum);
   const requestedPaid = round2(Math.min(total, Math.max(0, Number(input.paid) || 0)));
   const branchId = resolveDocumentBranch(data, input.branchId, input.createdById);
   const previous = data.purchaseInvoices.find(invoice => invoice.id === input.id);
@@ -746,7 +841,7 @@ function normalizePurchaseInvoice(data: AppState, input: PurchaseInvoice): Purch
   const paid = tenders ? requestedPaid : 0;
   const remaining = round2(total - paid);
   const paymentStatus: PurchaseInvoice['paymentStatus'] = remaining <= 0 ? 'paid' : paid > 0 ? 'partial' : 'unpaid';
-  return { ...input, lifecycleStatus: documentStatus(input), supplierId: supplier?.id || '', supplierName: supplier?.name || input.supplierName, items, subtotal, discount, shippingCost, extraCharges, total, paid, remaining, paymentStatus, ...(branchId ? { branchId } : {}), tenders: tenders || [] };
+  return { ...input, lifecycleStatus: documentStatus(input), supplierId: supplier?.id || '', supplierName: supplier?.name || input.supplierName, items, subtotal, discount, shippingCost, extraCharges, ...(hasTaxInput ? { taxRate, taxableAmount, taxAmount, pricesIncludeVat } : {}), total, paid, remaining, paymentStatus, ...(branchId ? { branchId } : {}), tenders: tenders || [] };
 }
 
 function normalizeSaleInvoice(data: AppState, input: SaleInvoice, previous?: SaleInvoice): SaleInvoice | null {
@@ -803,9 +898,29 @@ function normalizeSaleInvoice(data: AppState, input: SaleInvoice, previous?: Sal
   }
   const promotionDiscount = round2(loyaltyDiscount + couponDiscount);
   const discount = hadItemLines ? round2(Math.min(subtotal, lineDiscount + promotionDiscount)) : round2(Math.min(subtotal, Math.max(0, Number(input.discount) || 0)));
-  const total = hadItemLines ? round2(subtotal - discount + extraCharges.reduce((sum, charge) => sum + charge.amount, 0)) : round2(Math.max(0, Number(input.total) || 0));
+  const extraChargesSum = round2(extraCharges.reduce((sum, charge) => sum + charge.amount, 0));
+  const hasTaxInput = input.taxRate !== undefined || input.pricesIncludeVat !== undefined || (input.taxAmount !== undefined && Number(input.taxAmount) > 0);
+  const taxRate = hasTaxInput
+    ? Math.max(0, Number(input.taxRate ?? data.company?.vatRate ?? 0.14) || 0)
+    : 0;
+  const pricesIncludeVat = Boolean(input.pricesIncludeVat ?? data.company?.pricesIncludeVat ?? false);
+  const taxResult = hadItemLines && hasTaxInput
+    ? computeInvoiceTax({
+        lines: items.map(item => ({ itemId: item.itemId, quantity: item.quantity, unitPrice: item.unitPrice, discount: item.discount })),
+        items: data.items,
+        defaultTaxRate: taxRate,
+        pricesIncludeVat,
+        invoiceDiscount: promotionDiscount,
+      })
+    : null;
+  const total = hadItemLines
+    ? (taxResult ? round2(taxResult.totalInclTax + extraChargesSum) : round2(subtotal - discount + extraChargesSum))
+    : round2(Math.max(0, Number(input.total) || 0));
+  const taxableAmount = taxResult ? taxResult.taxableAmount : round2(Math.max(0, Number(input.taxableAmount ?? (total - (Number(input.taxAmount) || 0)))));
+  const taxAmount = taxResult ? taxResult.taxAmount : round2(Math.max(0, Number(input.taxAmount) || 0));
+  // previousBalance is strictly an informational customer balance snapshot and never alters invoice total or remaining.
   const previousBalance = round2(Number(input.previousBalance) || 0);
-  const amountDue = round2(Math.max(0, total + previousBalance));
+  const amountDue = round2(Math.max(0, total));
   const requestedPaid = round2(Math.min(amountDue, Math.max(0, Number(input.paid) || 0)));
   const branchId = resolveDocumentBranch(data, input.branchId, input.createdById);
   const tenderInput = previous && documentStatus(previous) === 'posted' && !previous.tenders?.length
@@ -815,7 +930,7 @@ function normalizeSaleInvoice(data: AppState, input: SaleInvoice, previous?: Sal
   const paid = tenders ? requestedPaid : 0;
   const remaining = round2(amountDue - paid);
   const paymentStatus: SaleInvoice['paymentStatus'] = remaining <= 0 ? 'paid' : paid > 0 ? 'partial' : 'credit';
-  return { ...input, loyaltyDiscount, couponDiscount, promotionOperationId: previous?.promotionOperationId, lifecycleStatus: documentStatus(input), customerId: customer ? customer.id : null, customerName: customer?.name || input.customerName, items, subtotal, discount, extraCharges, total, previousBalance, paid, remaining, paymentStatus, downPayment: paid, netAmount: remaining, ...(branchId ? { branchId } : {}), tenders: tenders || [] };
+  return { ...input, loyaltyDiscount, couponDiscount, promotionOperationId: previous?.promotionOperationId, lifecycleStatus: documentStatus(input), customerId: customer ? customer.id : null, customerName: customer?.name || input.customerName, items, subtotal, discount, extraCharges, ...(hasTaxInput ? { taxRate, taxableAmount, taxAmount, pricesIncludeVat } : {}), total, previousBalance, paid, remaining, paymentStatus, downPayment: paid, netAmount: remaining, ...(branchId ? { branchId } : {}), tenders: tenders || [] };
 }
 
 const defaultLoyaltyTiers: LoyaltyTier[] = [{ id: 'standard', name: 'Standard', minimumLifetimePoints: 0, earnPointsPerCurrency: 0.1, redeemCurrencyPerPoint: 1, maximumRedemptionPercent: 25 }];
@@ -940,48 +1055,115 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
       return { ...state, data: newData };
     }
 
-    case 'ADD_ITEM':
+    case 'ADD_ITEM': {
+      const openingValue = round2(Math.max(0, Number(action.payload.stockQuantity) || 0) * getInventoryUnitCost(action.payload));
       newData = { ...state.data, items: [...state.data.items, action.payload] };
+      if (openingValue > 0) {
+        newData = safePostJournal(newData, {
+          sourceType: 'opening',
+          sourceId: `open-item:${action.payload.id}`,
+          description: `Opening Inventory — ${action.payload.name}`,
+          date: (action.payload.createdAt || new Date().toISOString()).slice(0, 10),
+          createdBy: 'System',
+          lines: [
+            { accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: openingValue, credit: 0, memo: `Opening Stock — ${action.payload.name}` },
+            { accountId: 'acc-capital-equity', accountName: 'Owner Equity', accountNameAr: 'رأس المال', debit: 0, credit: openingValue, memo: `Opening Stock — ${action.payload.name}` },
+          ],
+        });
+      }
       saveState(newData);
       return { ...state, data: newData };
+    }
 
     case 'UPDATE_ITEM':
       newData = { ...state.data, items: state.data.items.map(i => i.id === action.payload.id ? action.payload : i) };
       saveState(newData);
       return { ...state, data: newData };
 
-    case 'STOCK_RECEIPT':
-      newData = { ...state.data, items: adjustItemStock(state.data.items, action.payload.itemId, action.payload.quantity, false, MAIN_WAREHOUSE_ID) };
+    case 'STOCK_RECEIPT': {
+      const targetItem = state.data.items.find(i => i.id === action.payload.itemId);
+      if (!targetItem || !(action.payload.quantity > 0)) return state;
+      const unitCost = action.payload.unitCost !== undefined && Number.isFinite(action.payload.unitCost) && action.payload.unitCost >= 0
+        ? round2(action.payload.unitCost)
+        : getInventoryUnitCost(targetItem);
+      const nextItems = action.payload.unitCost !== undefined
+        ? applyWeightedAverageReceipt(state.data.items, action.payload.itemId, action.payload.quantity, unitCost, MAIN_WAREHOUSE_ID)
+        : adjustItemStock(state.data.items, action.payload.itemId, action.payload.quantity, false, MAIN_WAREHOUSE_ID);
+      const rcptVal = round2(action.payload.quantity * unitCost);
+      const seq = (state.data.journalEntries || []).filter(j => j.sourceId.startsWith(`stock-rcpt:${targetItem.id}:`)).length + 1;
+      newData = { ...state.data, items: nextItems };
+      if (rcptVal > 0) {
+        newData = safePostJournal(newData, {
+          sourceType: 'adjustment',
+          sourceId: `stock-rcpt:${targetItem.id}:${seq}`,
+          description: `Stock Receipt — ${targetItem.name}${action.payload.note ? ` (${action.payload.note})` : ''}`,
+          date: new Date().toISOString().slice(0, 10),
+          createdBy: 'System',
+          lines: [
+            { accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: rcptVal, credit: 0, memo: targetItem.name },
+            { accountId: 'acc-inventory-adjustment', accountName: 'Inventory Adjustment', accountNameAr: 'تسويات جردية', debit: 0, credit: rcptVal, memo: targetItem.name },
+          ],
+        });
+      }
       saveState(newData);
       return { ...state, data: newData };
+    }
 
-    case 'STOCK_ISSUE':
-      newData = {
-        ...state.data,
-        items: adjustItemStock(
-          state.data.items,
-          action.payload.itemId,
-          -action.payload.quantity,
-          state.data.sectorProfile?.allowNegativeStock === true,
-          MAIN_WAREHOUSE_ID,
-        ),
-      };
+    case 'STOCK_ISSUE': {
+      const targetItem = state.data.items.find(i => i.id === action.payload.itemId);
+      if (!targetItem || !(action.payload.quantity > 0)) return state;
+      const allowNegative = state.data.sectorProfile?.allowNegativeStock === true;
+      const prevQty = Number(targetItem.stockQuantity) || 0;
+      const nextItems = adjustItemStock(state.data.items, action.payload.itemId, -action.payload.quantity, allowNegative, MAIN_WAREHOUSE_ID);
+      const updated = nextItems.find(i => i.id === action.payload.itemId);
+      const actualIssued = round2(Math.max(0, prevQty - (Number(updated?.stockQuantity) || 0)));
+      const issueVal = round2(actualIssued * getInventoryUnitCost(targetItem));
+      const seq = (state.data.journalEntries || []).filter(j => j.sourceId.startsWith(`stock-issue:${targetItem.id}:`)).length + 1;
+      newData = { ...state.data, items: nextItems };
+      if (issueVal > 0) {
+        newData = safePostJournal(newData, {
+          sourceType: 'adjustment',
+          sourceId: `stock-issue:${targetItem.id}:${seq}`,
+          description: `Stock Issue — ${targetItem.name}${action.payload.note ? ` (${action.payload.note})` : ''}`,
+          date: new Date().toISOString().slice(0, 10),
+          createdBy: 'System',
+          lines: [
+            { accountId: 'acc-inventory-adjustment', accountName: 'Inventory Adjustment', accountNameAr: 'تسويات جردية', debit: issueVal, credit: 0, memo: targetItem.name },
+            { accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: 0, credit: issueVal, memo: targetItem.name },
+          ],
+        });
+      }
       saveState(newData);
       return { ...state, data: newData };
+    }
 
-    case 'STOCK_DAMAGE':
-      newData = {
-        ...state.data,
-        items: adjustItemStock(
-          state.data.items,
-          action.payload.itemId,
-          -action.payload.quantity,
-          state.data.sectorProfile?.allowNegativeStock === true,
-          MAIN_WAREHOUSE_ID,
-        ),
-      };
+    case 'STOCK_DAMAGE': {
+      const targetItem = state.data.items.find(i => i.id === action.payload.itemId);
+      if (!targetItem || !(action.payload.quantity > 0)) return state;
+      const allowNegative = state.data.sectorProfile?.allowNegativeStock === true;
+      const prevQty = Number(targetItem.stockQuantity) || 0;
+      const nextItems = adjustItemStock(state.data.items, action.payload.itemId, -action.payload.quantity, allowNegative, MAIN_WAREHOUSE_ID);
+      const updated = nextItems.find(i => i.id === action.payload.itemId);
+      const actualDamaged = round2(Math.max(0, prevQty - (Number(updated?.stockQuantity) || 0)));
+      const dmgVal = round2(actualDamaged * getInventoryUnitCost(targetItem));
+      const seq = (state.data.journalEntries || []).filter(j => j.sourceId.startsWith(`stock-dmg:${targetItem.id}:`)).length + 1;
+      newData = { ...state.data, items: nextItems };
+      if (dmgVal > 0) {
+        newData = safePostJournal(newData, {
+          sourceType: 'adjustment',
+          sourceId: `stock-dmg:${targetItem.id}:${seq}`,
+          description: `Stock Damage — ${targetItem.name}${action.payload.note ? ` (${action.payload.note})` : ''}`,
+          date: new Date().toISOString().slice(0, 10),
+          createdBy: 'System',
+          lines: [
+            { accountId: 'acc-inventory-damage-expense', accountName: 'Inventory Damage Expense', accountNameAr: 'مصروف تلف وهالك المخزون', debit: dmgVal, credit: 0, memo: targetItem.name },
+            { accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: 0, credit: dmgVal, memo: targetItem.name },
+          ],
+        });
+      }
       saveState(newData);
       return { ...state, data: newData };
+    }
 
     case 'STOCK_ADJUST': {
       const target = state.data.items.find(i => i.id === action.payload.itemId);
@@ -990,6 +1172,8 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
         ? round2(action.payload.newQuantity)
         : Math.max(0, round2(action.payload.newQuantity));
       const delta = round2(newQty - (Number(target.stockQuantity) || 0));
+      const adjVal = round2(Math.abs(delta) * getInventoryUnitCost(target));
+      const seq = (state.data.journalEntries || []).filter(j => j.sourceId.startsWith(`stock-adj:${target.id}:`)).length + 1;
       newData = {
         ...state.data,
         items: state.data.items.map(i =>
@@ -998,6 +1182,24 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
             : i,
         ),
       };
+      if (delta !== 0 && adjVal > 0) {
+        newData = safePostJournal(newData, {
+          sourceType: 'adjustment',
+          sourceId: `stock-adj:${target.id}:${seq}`,
+          description: `Stock Adjustment — ${target.name}${action.payload.note ? ` (${action.payload.note})` : ''}`,
+          date: new Date().toISOString().slice(0, 10),
+          createdBy: 'System',
+          lines: delta > 0
+            ? [
+                { accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: adjVal, credit: 0, memo: target.name },
+                { accountId: 'acc-inventory-adjustment', accountName: 'Inventory Adjustment', accountNameAr: 'تسويات جردية', debit: 0, credit: adjVal, memo: target.name },
+              ]
+            : [
+                { accountId: 'acc-inventory-adjustment', accountName: 'Inventory Adjustment', accountNameAr: 'تسويات جردية', debit: adjVal, credit: 0, memo: target.name },
+                { accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: 0, credit: adjVal, memo: target.name },
+              ],
+        });
+      }
       saveState(newData);
       return { ...state, data: newData };
     }
@@ -1069,13 +1271,21 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
       if (action.payload.items.length > 0 && normalized.items.length === 0) return state;
       const sale = snapshotSaleCosts(state.data, normalized);
       if (sale.lifecycleStatus === 'reversed') return state;
-      const submittedSalePaid = round2(Math.min(Math.max(0, Number(action.payload.paid) || 0), sale.total + (sale.previousBalance || 0)));
+      const submittedSalePaid = round2(Math.min(Math.max(0, Number(action.payload.paid) || 0), sale.total));
       if (sale.paid !== submittedSalePaid || (sale.paid > 0 && !financialAccountsAreOpen(state.data, sale.tenders))) return state;
       if (sale.lifecycleStatus !== 'posted') {
         newData = { ...state.data, salesInvoices: [...state.data.salesInvoices, sale] };
         newData = appendDocumentAudit(newData, sale.lifecycleStatus === 'approved' ? 'APPROVE' : 'CREATE_DRAFT', 'sale_invoice', sale.id, `Sale ${sale.invoiceNumber} ${sale.lifecycleStatus}`, sale.createdBy);
         saveState(newData);
         return { ...state, data: newData };
+      }
+      // Walk-in customers cannot hold unpaid credit balances; credit customers must stay within creditLimit if configured.
+      if (!sale.customerId && sale.remaining > 0) return state;
+      if (sale.customerId && sale.remaining > 0) {
+        const customer = state.data.customers.find(candidate => candidate.id === sale.customerId);
+        if (customer && Number(customer.creditLimit) > 0 && round2((Number(customer.balance) || 0) + sale.remaining) > customer.creditLimit) {
+          return state;
+        }
       }
       newData = { ...state.data, salesInvoices: [...state.data.salesInvoices, sale] };
       const promotedData = applyPostedSalePromotions(newData, sale, trustedActor);
@@ -1136,7 +1346,7 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
         const sale = snapshotSaleCosts(state.data, normalized, oldInv);
         const difference = round2(sale.paid - oldInv.paid);
         const effectiveRemaining = getInvoiceEffectiveRemaining(state.data, oldInv);
-        const submittedSalePaid = round2(Math.min(Math.max(0, Number(action.payload.paid) || 0), sale.total + (sale.previousBalance || 0)));
+        const submittedSalePaid = round2(Math.min(Math.max(0, Number(action.payload.paid) || 0), sale.total));
         if (sale.paid !== submittedSalePaid || difference < 0 || difference > effectiveRemaining || !financialAccountsAreOpen(state.data, sale.tenders)) return state;
         const oldTenderIds = new Set(saleCollectionTenders(state.data, oldInv).map(tender => tender.id));
         const addedTenders = (sale.tenders || []).filter(tender => !oldTenderIds.has(tender.id));
@@ -1185,9 +1395,9 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
       // A reversal keeps the original document and its posting evidence, then applies its exact inverse.
       if (hasPostedSaleDescendants(state.data, oldInv.id)) return state;
       const reversalTenders = saleCollectionTenders(state.data, oldInv);
-      if (oldInv.paid > 0 && !financialAccountsAreOpen(state.data, reversalTenders)) return state;
+      if (oldInv.paid > 0 && (!financialAccountsAreOpen(state.data, reversalTenders) || !hasSufficientTreasuryBalance(state.data.treasuryAccounts, tenderDeltasMap(reversalTenders, -1)))) return state;
       const now = new Date().toISOString();
-      const reversed = { ...oldInv, lifecycleStatus: 'reversed' as const, reversedAt: now, reversedBy: normalized.reversedBy || normalized.createdBy || 'System', reversalReason: String(normalized.reversalReason || '').slice(0, 500), reversalOf: oldInv.id };
+      const reversed = { ...oldInv, postedAt: oldInv.postedAt || oldInv.createdAt, lifecycleStatus: 'reversed' as const, reversedAt: now, reversedBy: normalized.reversedBy || normalized.createdBy || 'System', reversalReason: String(normalized.reversalReason || '').slice(0, 500), reversalOf: oldInv.id };
       newData = { ...state.data, salesInvoices: state.data.salesInvoices.map(invoice => invoice.id === oldInv.id ? reversed : invoice) };
       newData = reverseSaleLoyalty(newData, oldInv, `sale-reversal:${oldInv.id}`, true);
       oldInv.items.forEach(item => {
@@ -1259,6 +1469,7 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
       // or wallet receipt must never drain the physical safe.
       if (r.refund > 0 && round2((r.refundTenders || []).reduce((sum, tender) => sum + tender.amount, 0)) !== r.refund) return state;
       if ((r.refundTenders || []).some(tender => !treasuryAccountIsOpen(state.data, state.data.treasuryAccounts.find(account => account.id === tender.accountId)))) return state;
+      if (r.refund > 0 && !hasSufficientTreasuryBalance(state.data.treasuryAccounts, tenderDeltasMap(r.refundTenders, -1))) return state;
       const returnStamp = r.createdAt || new Date().toISOString();
       for (const tender of r.refundTenders || []) {
         const account = newData.treasuryAccounts.find(candidate => candidate.id === tender.accountId);
@@ -1271,6 +1482,8 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
         }];
       }
       newData = recalcCustomerBalances(newData);
+      const returnTaxAmt = round2(Math.min(r.total, Math.max(0, Number(r.taxAmount) || 0)));
+      const netReturnAmount = round2(r.total - returnTaxAmt);
       const returnArCredit = round2(Math.max(0, r.total - r.refund));
       const returnCogs = round2(r.items.reduce((sum, it) => sum + it.quantity * (it.unitCost ?? 0), 0));
       newData = safePostJournal(newData, {
@@ -1280,7 +1493,8 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
         date: returnStamp.slice(0, 10),
         createdBy: r.createdBy || 'System',
         lines: [
-          ...(r.total > 0 ? [{ accountId: 'acc-sales-returns', accountName: 'Sales Returns', accountNameAr: 'مردودات المبيعات', debit: r.total, credit: 0, memo: `Return ${r.returnNumber}` }] : []),
+          ...(netReturnAmount > 0 ? [{ accountId: 'acc-sales-returns', accountName: 'Sales Returns', accountNameAr: 'مردودات المبيعات', debit: netReturnAmount, credit: 0, memo: `Return ${r.returnNumber}` }] : []),
+          ...(returnTaxAmt > 0 ? [{ accountId: 'acc-vat-output', accountName: 'VAT Output Liability', accountNameAr: 'ضريبة القيمة المضافة المستحقة', debit: returnTaxAmt, credit: 0, memo: `VAT Return — ${r.returnNumber}` }] : []),
           ...tenderJournalLines(r.refundTenders, 'credit', `Refund — Return ${r.returnNumber}`),
           ...(returnArCredit > 0 ? [{ accountId: 'acc-receivable', accountName: 'Accounts Receivable', accountNameAr: 'الذمم المدينة (العملاء)', debit: 0, credit: returnArCredit, memo: `Credit — Return ${r.returnNumber}` }] : []),
           ...(returnCogs > 0 ? [
@@ -1315,13 +1529,13 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
         return sum + it.quantity * (it.unitCost ?? (existingItem ? getInventoryUnitCost(existingItem) : 0));
       }, 0));
       ex.newItems.forEach(it => { newData.items = adjustItemStock(newData.items, it.itemId, -it.quantity, exchangeAllowNegative, MAIN_WAREHOUSE_ID); });
-      // A positive difference is a new cash collection. A negative difference
-      // is refunded only from the original collection account.
+      // A positive difference is a new collection into its tender account(s). A negative difference
+      // is refunded only from the original collection account(s).
       const exStamp = ex.createdAt || new Date().toISOString();
-      let exchangeInSafe: TreasuryAccount | undefined;
       if (ex.paid < 0) {
         if (round2((ex.tenders || []).reduce((sum, tender) => sum + tender.amount, 0)) !== Math.abs(ex.paid)) return state;
         if ((ex.tenders || []).some(tender => !treasuryAccountIsOpen(state.data, state.data.treasuryAccounts.find(account => account.id === tender.accountId)))) return state;
+        if (!hasSufficientTreasuryBalance(state.data.treasuryAccounts, tenderDeltasMap(ex.tenders, -1))) return state;
         for (const tender of ex.tenders || []) {
           const account = newData.treasuryAccounts.find(candidate => candidate.id === tender.accountId);
           if (!account) return state;
@@ -1329,13 +1543,20 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
           newData.transactions = [...newData.transactions, { id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'expense', amount: tender.amount, description: `Exchange ${ex.exchangeNumber}`, referenceNumber: ex.exchangeNumber, category: 'Exchange', date: exStamp.slice(0, 10), createdAt: exStamp, createdBy: ex.createdBy || 'System', branchId: ex.branchId, tenderId: tender.id }];
         }
       } else if (ex.paid > 0) {
-        const safe = newData.treasuryAccounts.find(account => account.type === 'safe' && account.isActive && (!ex.branchId || !account.branchId || account.branchId === ex.branchId));
-        if (!safe || isTreasuryAccountLocked(state.data, safe.id)) return state;
-        exchangeInSafe = safe;
-        newData.treasuryAccounts = newData.treasuryAccounts.map(account => account.id === safe.id ? { ...account, balance: round2(account.balance + ex.paid) } : account);
-        newData.transactions = [...newData.transactions, { id: generateId('tr'), accountId: safe.id, accountName: safe.name, type: 'income', amount: ex.paid, description: `Exchange ${ex.exchangeNumber}`, referenceNumber: ex.exchangeNumber, category: 'Exchange', date: exStamp.slice(0, 10), createdAt: exStamp, createdBy: ex.createdBy || 'System', branchId: ex.branchId }];
+        if (round2((ex.tenders || []).reduce((sum, tender) => sum + tender.amount, 0)) !== ex.paid) return state;
+        if (!financialAccountsAreOpen(state.data, ex.tenders)) return state;
+        for (const tender of ex.tenders || []) {
+          const account = newData.treasuryAccounts.find(candidate => candidate.id === tender.accountId);
+          if (!account) return state;
+          newData.treasuryAccounts = newData.treasuryAccounts.map(candidate => candidate.id === account.id ? { ...candidate, balance: round2(candidate.balance + tender.amount) } : candidate);
+          newData.transactions = [...newData.transactions, { id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'income', amount: tender.amount, description: `Exchange ${ex.exchangeNumber}`, referenceNumber: ex.exchangeNumber, category: 'Exchange', date: exStamp.slice(0, 10), createdAt: exStamp, createdBy: ex.createdBy || 'System', branchId: ex.branchId, tenderId: tender.id }];
+        }
       }
       newData = recalcCustomerBalances(newData);
+      const returnedExTax = round2(Math.min(ex.returnedTotal, Math.max(0, Number(ex.returnedTaxAmount) || 0)));
+      const netReturnedEx = round2(ex.returnedTotal - returnedExTax);
+      const newExTax = round2(Math.min(ex.newTotal, Math.max(0, Number(ex.newTaxAmount) || 0)));
+      const netNewEx = round2(ex.newTotal - newExTax);
       const netExRevenue = round2(ex.newTotal - ex.returnedTotal);
       const exArChange = round2(netExRevenue - ex.paid);
       const retExCogs = round2(ex.returnedItems.reduce((sum, it) => sum + it.quantity * (it.unitCost ?? 0), 0));
@@ -1347,9 +1568,11 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
         date: exStamp.slice(0, 10),
         createdBy: ex.createdBy || 'System',
         lines: [
-          ...(ex.returnedTotal > 0 ? [{ accountId: 'acc-sales-returns', accountName: 'Sales Returns', accountNameAr: 'مردودات المبيعات', debit: ex.returnedTotal, credit: 0, memo: `Returned — Exchange ${ex.exchangeNumber}` }] : []),
-          ...(ex.newTotal > 0 ? [{ accountId: 'acc-sales-revenue', accountName: 'Sales Revenue', accountNameAr: 'إيرادات المبيعات', debit: 0, credit: ex.newTotal, memo: `New Items — Exchange ${ex.exchangeNumber}` }] : []),
-          ...(ex.paid > 0 && exchangeInSafe ? [{ accountId: exchangeInSafe.id, accountName: exchangeInSafe.name, debit: ex.paid, credit: 0, memo: `Cash In — Exchange ${ex.exchangeNumber}` }] : []),
+          ...(netReturnedEx > 0 ? [{ accountId: 'acc-sales-returns', accountName: 'Sales Returns', accountNameAr: 'مردودات المبيعات', debit: netReturnedEx, credit: 0, memo: `Returned — Exchange ${ex.exchangeNumber}` }] : []),
+          ...(returnedExTax > 0 ? [{ accountId: 'acc-vat-output', accountName: 'VAT Output Liability', accountNameAr: 'ضريبة القيمة المضافة المستحقة', debit: returnedExTax, credit: 0, memo: `VAT Return — Exchange ${ex.exchangeNumber}` }] : []),
+          ...(netNewEx > 0 ? [{ accountId: 'acc-sales-revenue', accountName: 'Sales Revenue', accountNameAr: 'إيرادات المبيعات', debit: 0, credit: netNewEx, memo: `New Items — Exchange ${ex.exchangeNumber}` }] : []),
+          ...(newExTax > 0 ? [{ accountId: 'acc-vat-output', accountName: 'VAT Output Liability', accountNameAr: 'ضريبة القيمة المضافة المستحقة', debit: 0, credit: newExTax, memo: `VAT Output — Exchange ${ex.exchangeNumber}` }] : []),
+          ...(ex.paid > 0 ? tenderJournalLines(ex.tenders, 'debit', `Collection — Exchange ${ex.exchangeNumber}`) : []),
           ...(ex.paid < 0 ? tenderJournalLines(ex.tenders, 'credit', `Refund — Exchange ${ex.exchangeNumber}`) : []),
           ...(exArChange > 0 ? [{ accountId: 'acc-receivable', accountName: 'Accounts Receivable', accountNameAr: 'الذمم المدينة (العملاء)', debit: exArChange, credit: 0, memo: `AR Debit — Exchange ${ex.exchangeNumber}` }] : []),
           ...(exArChange < 0 ? [{ accountId: 'acc-receivable', accountName: 'Accounts Receivable', accountNameAr: 'الذمم المدينة (العملاء)', debit: 0, credit: Math.abs(exArChange), memo: `AR Credit — Exchange ${ex.exchangeNumber}` }] : []),
@@ -1370,6 +1593,26 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
     case 'ADD_CUSTOMER_ADJUSTMENT': {
       newData = { ...state.data, customerAdjustments: [...(state.data.customerAdjustments || []), action.payload] };
       newData = recalcCustomerBalances(newData);
+      const adjAmt = round2(Number(action.payload.amount) || 0);
+      if (adjAmt !== 0) {
+        const absAdj = Math.abs(adjAmt);
+        newData = safePostJournal(newData, {
+          sourceType: 'adjustment',
+          sourceId: `cust-adj:${action.payload.id}`,
+          description: `Customer Adjustment — ${action.payload.reason || action.payload.customerId}`,
+          date: (action.payload.createdAt || new Date().toISOString()).slice(0, 10),
+          createdBy: action.payload.createdBy || 'System',
+          lines: adjAmt > 0
+            ? [
+                { accountId: 'acc-receivable', accountName: 'Accounts Receivable', accountNameAr: 'الذمم المدينة (العملاء)', debit: absAdj, credit: 0, memo: action.payload.reason },
+                { accountId: 'acc-other-income', accountName: 'Other Operating Income', accountNameAr: 'إيرادات تشغيلية أخرى', debit: 0, credit: absAdj, memo: action.payload.reason },
+              ]
+            : [
+                { accountId: 'acc-sales-returns', accountName: 'Sales Returns', accountNameAr: 'مردودات المبيعات', debit: absAdj, credit: 0, memo: action.payload.reason },
+                { accountId: 'acc-receivable', accountName: 'Accounts Receivable', accountNameAr: 'الذمم المدينة (العملاء)', debit: 0, credit: absAdj, memo: action.payload.reason },
+              ],
+        });
+      }
       saveState(newData);
       return { ...state, data: newData };
     }
@@ -1379,31 +1622,45 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
       if ((state.data.creditDebitNotes || []).some(existing => existing.id === rawNote.id || existing.number === rawNote.number)) return state;
       const noteBranchId = resolveDocumentBranch(state.data, rawNote.branchId, trustedActor?.id || rawNote.createdById);
       if (noteBranchId === null) return state;
-      const total = round2(Math.max(0, Number(rawNote.totalInclTax ?? rawNote.amount) || 0));
+      const netAmount = round2(Math.max(0, Number(rawNote.amount) || 0));
+      const taxAmount = round2(Math.max(0, Number(rawNote.taxAmount) || 0));
+      const total = round2(Math.max(0, Number(rawNote.totalInclTax ?? (netAmount + taxAmount)) || 0));
+      const settlementMode: 'account' | 'cash' = rawNote.settlementMode === 'cash' ? 'cash' : 'account';
       const note: CreditDebitNote = {
         ...rawNote,
-        amount: round2(Math.max(0, Number(rawNote.amount) || 0)),
+        amount: netAmount,
+        taxAmount,
         totalInclTax: total,
+        settlementMode,
         ...(noteBranchId ? { branchId: noteBranchId } : {}),
       };
-      const safe = state.data.treasuryAccounts.find(a => a.type === 'safe' && a.isActive && (!noteBranchId || !a.branchId || a.branchId === noteBranchId));
-      if (total > 0 && (!safe || isTreasuryAccountLocked(state.data, safe.id))) return state;
+      const isCredit = note.direction === 'credit';
+      const targetSafe = settlementMode === 'cash' && total > 0
+        ? (rawNote.treasuryAccountId
+            ? state.data.treasuryAccounts.find(a => a.id === rawNote.treasuryAccountId && a.isActive && (!noteBranchId || !a.branchId || a.branchId === noteBranchId))
+            : state.data.treasuryAccounts.find(a => a.type === 'safe' && a.isActive && (!noteBranchId || !a.branchId || a.branchId === noteBranchId)))
+        : undefined;
+      if (settlementMode === 'cash' && total > 0) {
+        if (!targetSafe || isTreasuryAccountLocked(state.data, targetSafe.id)) return state;
+        const cashOutflow = (note.partyType === 'customer' && isCredit) || (note.partyType === 'supplier' && !isCredit);
+        if (cashOutflow && round2(targetSafe.balance - total) < 0) return state;
+      }
 
       newData = { ...state.data, creditDebitNotes: [...(state.data.creditDebitNotes || []), note] };
-      const isCredit = note.direction === 'credit';
       const noteDate = (note.createdAt || new Date().toISOString()).slice(0, 10);
       const noteStamp = note.createdAt || new Date().toISOString();
+      const baseNet = round2(Math.max(0, total - taxAmount));
 
-      // إشعار دائن (credit) للعميل = استرداد نقدي من الخزينة؛ إشعار مدين (debit) للعميل = تحصيل نقدي للخزينة
-      if (note.partyType === 'customer' && safe && total > 0) {
+      if (settlementMode === 'cash' && targetSafe && total > 0) {
+        const cashDelta = note.partyType === 'customer' ? (isCredit ? -total : total) : (isCredit ? total : -total);
         newData.treasuryAccounts = newData.treasuryAccounts.map(a =>
-          a.id === safe.id ? { ...a, balance: round2(a.balance + (isCredit ? -total : total)) } : a,
+          a.id === targetSafe.id ? { ...a, balance: round2(a.balance + cashDelta) } : a,
         );
         newData.transactions = [...newData.transactions, {
           id: generateId('tr'),
-          accountId: safe.id,
-          accountName: safe.name,
-          type: isCredit ? 'expense' : 'income',
+          accountId: targetSafe.id,
+          accountName: targetSafe.name,
+          type: cashDelta >= 0 ? 'income' : 'expense',
           amount: total,
           description: `${isCredit ? 'Credit Note' : 'Debit Note'} ${note.number}`,
           referenceNumber: note.number,
@@ -1413,57 +1670,90 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
           createdBy: note.createdBy || 'System',
           branchId: note.branchId,
         }];
-        newData = safePostJournal(newData, {
-          sourceType: 'payment',
-          sourceId: note.id,
-          description: `Customer ${isCredit ? 'Credit Note' : 'Debit Note'} ${note.number}`,
-          date: noteDate,
-          createdBy: note.createdBy || 'System',
-          lines: isCredit
-            ? [
-                { accountId: 'acc-sales-returns', accountName: 'Sales Returns', accountNameAr: 'مردودات المبيعات', debit: total, credit: 0, memo: `Credit Note ${note.number}` },
-                { accountId: safe.id, accountName: safe.name, debit: 0, credit: total, memo: `Credit Note ${note.number}` },
-              ]
-            : [
-                { accountId: safe.id, accountName: safe.name, debit: total, credit: 0, memo: `Debit Note ${note.number}` },
-                { accountId: 'acc-other-income', accountName: 'Other Operating Income', accountNameAr: 'إيرادات تشغيلية أخرى', debit: 0, credit: total, memo: `Debit Note ${note.number}` },
-              ],
-        });
-      } else if (note.partyType === 'supplier' && safe && total > 0) {
-        const cashDelta = isCredit ? total : -total;
-        newData.treasuryAccounts = newData.treasuryAccounts.map(a =>
-          a.id === safe.id ? { ...a, balance: round2(a.balance + cashDelta) } : a,
-        );
-        newData.transactions = [...newData.transactions, {
-          id: generateId('tr'),
-          accountId: safe.id,
-          accountName: safe.name,
-          type: isCredit ? 'income' : 'expense',
-          amount: total,
-          description: `${isCredit ? 'Credit Note' : 'Debit Note'} ${note.number}`,
-          referenceNumber: note.number,
-          category: 'Notes',
-          date: noteDate,
-          createdAt: noteStamp,
-          createdBy: note.createdBy || 'System',
-          branchId: note.branchId,
-        }];
-        newData = safePostJournal(newData, {
-          sourceType: 'payment',
-          sourceId: note.id,
-          description: `Supplier ${isCredit ? 'Credit Note' : 'Debit Note'} ${note.number}`,
-          date: noteDate,
-          createdBy: note.createdBy || 'System',
-          lines: isCredit
-            ? [
-                { accountId: safe.id, accountName: safe.name, debit: total, credit: 0, memo: `Supplier Credit Note ${note.number}` },
-                { accountId: 'acc-other-income', accountName: 'Other Operating Income', accountNameAr: 'إيرادات تشغيلية أخرى', debit: 0, credit: total, memo: `Supplier Credit Note ${note.number}` },
-              ]
-            : [
-                { accountId: 'acc-operating-expense', accountName: 'Operating Expense', accountNameAr: 'مصروفات تشغيلية', debit: total, credit: 0, memo: `Supplier Debit Note ${note.number}` },
-                { accountId: safe.id, accountName: safe.name, debit: 0, credit: total, memo: `Supplier Debit Note ${note.number}` },
-              ],
-        });
+        if (note.partyType === 'customer') {
+          newData = safePostJournal(newData, {
+            sourceType: 'payment',
+            sourceId: note.id,
+            description: `Customer ${isCredit ? 'Credit Note' : 'Debit Note'} (Cash) ${note.number}`,
+            date: noteDate,
+            createdBy: note.createdBy || 'System',
+            lines: isCredit
+              ? [
+                  ...(baseNet > 0 ? [{ accountId: 'acc-sales-returns', accountName: 'Sales Returns', accountNameAr: 'مردودات المبيعات', debit: baseNet, credit: 0, memo: `Credit Note ${note.number}` }] : []),
+                  ...(taxAmount > 0 ? [{ accountId: 'acc-vat-output', accountName: 'VAT Output Liability', accountNameAr: 'ضريبة القيمة المضافة المستحقة', debit: taxAmount, credit: 0, memo: `VAT — Credit Note ${note.number}` }] : []),
+                  { accountId: targetSafe.id, accountName: targetSafe.name, debit: 0, credit: total, memo: `Credit Note ${note.number}` },
+                ]
+              : [
+                  { accountId: targetSafe.id, accountName: targetSafe.name, debit: total, credit: 0, memo: `Debit Note ${note.number}` },
+                  ...(baseNet > 0 ? [{ accountId: 'acc-other-income', accountName: 'Other Operating Income', accountNameAr: 'إيرادات تشغيلية أخرى', debit: 0, credit: baseNet, memo: `Debit Note ${note.number}` }] : []),
+                  ...(taxAmount > 0 ? [{ accountId: 'acc-vat-output', accountName: 'VAT Output Liability', accountNameAr: 'ضريبة القيمة المضافة المستحقة', debit: 0, credit: taxAmount, memo: `VAT — Debit Note ${note.number}` }] : []),
+                ],
+          });
+        } else {
+          newData = safePostJournal(newData, {
+            sourceType: 'payment',
+            sourceId: note.id,
+            description: `Supplier ${isCredit ? 'Credit Note' : 'Debit Note'} (Cash) ${note.number}`,
+            date: noteDate,
+            createdBy: note.createdBy || 'System',
+            lines: isCredit
+              ? [
+                  { accountId: targetSafe.id, accountName: targetSafe.name, debit: total, credit: 0, memo: `Supplier Credit Note ${note.number}` },
+                  ...(baseNet > 0 ? [{ accountId: 'acc-other-income', accountName: 'Other Operating Income', accountNameAr: 'إيرادات تشغيلية أخرى', debit: 0, credit: baseNet, memo: `Supplier Credit Note ${note.number}` }] : []),
+                  ...(taxAmount > 0 ? [{ accountId: 'acc-vat-input', accountName: 'VAT Input Recoverable', accountNameAr: 'ضريبة القيمة المضافة (مدخلات)', debit: 0, credit: taxAmount, memo: `VAT — Supplier Credit Note ${note.number}` }] : []),
+                ]
+              : [
+                  ...(baseNet > 0 ? [{ accountId: 'acc-operating-expense', accountName: 'Operating Expense', accountNameAr: 'مصروفات تشغيلية', debit: baseNet, credit: 0, memo: `Supplier Debit Note ${note.number}` }] : []),
+                  ...(taxAmount > 0 ? [{ accountId: 'acc-vat-input', accountName: 'VAT Input Recoverable', accountNameAr: 'ضريبة القيمة المضافة (مدخلات)', debit: taxAmount, credit: 0, memo: `VAT — Supplier Debit Note ${note.number}` }] : []),
+                  { accountId: targetSafe.id, accountName: targetSafe.name, debit: 0, credit: total, memo: `Supplier Debit Note ${note.number}` },
+                ],
+          });
+        }
+      } else if (total > 0) {
+        if (note.partyType === 'customer') {
+          newData = safePostJournal(newData, {
+            sourceType: 'adjustment',
+            sourceId: note.id,
+            description: `Customer ${isCredit ? 'Credit Note' : 'Debit Note'} ${note.number}`,
+            date: noteDate,
+            createdBy: note.createdBy || 'System',
+            lines: isCredit
+              ? [
+                  ...(baseNet > 0 ? [{ accountId: 'acc-sales-returns', accountName: 'Sales Returns', accountNameAr: 'مردودات المبيعات', debit: baseNet, credit: 0, memo: `Credit Note ${note.number}` }] : []),
+                  ...(taxAmount > 0 ? [{ accountId: 'acc-vat-output', accountName: 'VAT Output Liability', accountNameAr: 'ضريبة القيمة المضافة المستحقة', debit: taxAmount, credit: 0, memo: `VAT — Credit Note ${note.number}` }] : []),
+                  { accountId: 'acc-receivable', accountName: 'Accounts Receivable', accountNameAr: 'الذمم المدينة (العملاء)', debit: 0, credit: total, memo: `Credit Note ${note.number}` },
+                ]
+              : [
+                  { accountId: 'acc-receivable', accountName: 'Accounts Receivable', accountNameAr: 'الذمم المدينة (العملاء)', debit: total, credit: 0, memo: `Debit Note ${note.number}` },
+                  ...(baseNet > 0 ? [{ accountId: 'acc-other-income', accountName: 'Other Operating Income', accountNameAr: 'إيرادات تشغيلية أخرى', debit: 0, credit: baseNet, memo: `Debit Note ${note.number}` }] : []),
+                  ...(taxAmount > 0 ? [{ accountId: 'acc-vat-output', accountName: 'VAT Output Liability', accountNameAr: 'ضريبة القيمة المضافة المستحقة', debit: 0, credit: taxAmount, memo: `VAT — Debit Note ${note.number}` }] : []),
+                ],
+          });
+        } else {
+          // Account-mode supplier credit reduces AP; supplier debit increases AP.
+          const apDelta = isCredit ? -total : total;
+          newData.suppliers = newData.suppliers.map(supplier =>
+            supplier.id === note.partyId ? { ...supplier, balance: round2(supplier.balance + apDelta) } : supplier,
+          );
+          newData = safePostJournal(newData, {
+            sourceType: 'adjustment',
+            sourceId: note.id,
+            description: `Supplier ${isCredit ? 'Credit Note' : 'Debit Note'} ${note.number}`,
+            date: noteDate,
+            createdBy: note.createdBy || 'System',
+            lines: isCredit
+              ? [
+                  { accountId: 'acc-payable', accountName: 'Accounts Payable', accountNameAr: 'الذمم الدائنة (الموردون)', debit: total, credit: 0, memo: `Supplier Credit Note ${note.number}` },
+                  ...(baseNet > 0 ? [{ accountId: 'acc-other-income', accountName: 'Other Operating Income', accountNameAr: 'إيرادات تشغيلية أخرى', debit: 0, credit: baseNet, memo: `Supplier Credit Note ${note.number}` }] : []),
+                  ...(taxAmount > 0 ? [{ accountId: 'acc-vat-input', accountName: 'VAT Input Recoverable', accountNameAr: 'ضريبة القيمة المضافة (مدخلات)', debit: 0, credit: taxAmount, memo: `VAT — Supplier Credit Note ${note.number}` }] : []),
+                ]
+              : [
+                  ...(baseNet > 0 ? [{ accountId: 'acc-operating-expense', accountName: 'Operating Expense', accountNameAr: 'مصروفات تشغيلية', debit: baseNet, credit: 0, memo: `Supplier Debit Note ${note.number}` }] : []),
+                  ...(taxAmount > 0 ? [{ accountId: 'acc-vat-input', accountName: 'VAT Input Recoverable', accountNameAr: 'ضريبة القيمة المضافة (مدخلات)', debit: taxAmount, credit: 0, memo: `VAT — Supplier Debit Note ${note.number}` }] : []),
+                  { accountId: 'acc-payable', accountName: 'Accounts Payable', accountNameAr: 'الذمم الدائنة (الموردون)', debit: 0, credit: total, memo: `Supplier Debit Note ${note.number}` },
+                ],
+          });
+        }
       }
       newData = recalcCustomerBalances(newData);
       saveState(newData);
@@ -1489,6 +1779,7 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
         saveState(newData);
         return { ...state, data: newData };
       }
+      if (purchase.paid > 0 && !hasSufficientTreasuryBalance(state.data.treasuryAccounts, tenderDeltasMap(purchase.tenders, -1))) return state;
       // Snapshot prior quantity and weighted average cost before updating stock so reversals restore exact cost.
       const previousAverageCosts: Record<string, { quantity: number; averageCost: number }> = {};
       for (const purchasedItem of purchase.items) {
@@ -1529,6 +1820,8 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
         newData.treasuryAccounts = newData.treasuryAccounts.map(candidate => candidate.id === account.id ? { ...candidate, balance: round2(candidate.balance - tender.amount) } : candidate);
         newData.transactions = [...newData.transactions, { id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'expense', amount: tender.amount, description: `Payment to ${purchaseWithSnapshot.supplierName} — PO ${purchaseWithSnapshot.invoiceNumber}`, referenceNumber: purchaseWithSnapshot.invoiceNumber, category: 'Purchases', date: purchaseDate, createdAt: purchaseStamp, createdBy: purchaseWithSnapshot.createdBy || 'System', branchId: purchaseWithSnapshot.branchId, tenderId: tender.id }];
       }
+      const purchaseVatAmt = round2(Math.min(purchaseWithSnapshot.total, Math.max(0, Number(purchaseWithSnapshot.taxAmount) || 0)));
+      const purchaseInventoryAmt = round2(purchaseWithSnapshot.total - purchaseVatAmt);
       newData = safePostJournal(newData, {
         sourceType: 'purchase',
         sourceId: purchaseWithSnapshot.id,
@@ -1536,7 +1829,8 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
         date: purchaseDate,
         createdBy: purchaseWithSnapshot.createdBy || 'System',
         lines: [
-          ...(purchaseWithSnapshot.total > 0 ? [{ accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: purchaseWithSnapshot.total, credit: 0, memo: `Purchase ${purchaseWithSnapshot.invoiceNumber}` }] : []),
+          ...(purchaseInventoryAmt > 0 ? [{ accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: purchaseInventoryAmt, credit: 0, memo: `Purchase ${purchaseWithSnapshot.invoiceNumber}` }] : []),
+          ...(purchaseVatAmt > 0 ? [{ accountId: 'acc-vat-input', accountName: 'VAT Input Recoverable', accountNameAr: 'ضريبة القيمة المضافة (مدخلات)', debit: purchaseVatAmt, credit: 0, memo: `VAT Input — PO ${purchaseWithSnapshot.invoiceNumber}` }] : []),
           ...tenderJournalLines(purchaseWithSnapshot.tenders, 'credit', `Purchase ${purchaseWithSnapshot.invoiceNumber}`),
           ...(purchaseWithSnapshot.remaining > 0 ? [{ accountId: 'acc-payable', accountName: 'Accounts Payable', accountNameAr: 'الذمم الدائنة (الموردون)', debit: 0, credit: purchaseWithSnapshot.remaining, memo: `Purchase ${purchaseWithSnapshot.invoiceNumber}` }] : []),
         ],
@@ -1562,6 +1856,7 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
         const oldTenderIds = new Set(purchasePaymentTenders(state.data, oldInv).map(tender => tender.id));
         const addedTenders = (purchase.tenders || []).filter(tender => !oldTenderIds.has(tender.id));
         if (round2(addedTenders.reduce((sum, tender) => sum + tender.amount, 0)) !== difference) return state;
+        if (difference > 0 && !hasSufficientTreasuryBalance(state.data.treasuryAccounts, tenderDeltasMap(addedTenders, -1))) return state;
         const updatedPurchase: PurchaseInvoice = { ...purchase, previousAverageCosts: oldInv.previousAverageCosts };
         newData = { ...state.data, purchaseInvoices: state.data.purchaseInvoices.map(invoice => invoice.id === oldInv.id ? updatedPurchase : invoice) };
         const payStamp = new Date().toISOString();
@@ -1622,6 +1917,8 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
         newData.treasuryAccounts = newData.treasuryAccounts.map(candidate => candidate.id === account.id ? { ...candidate, balance: round2(candidate.balance + tender.amount) } : candidate);
         newData.transactions = [...newData.transactions, { id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'income', amount: tender.amount, description: `Reversal of purchase ${oldInv.invoiceNumber}`, referenceNumber: `REV-PURCHASE-${oldInv.id}`, category: 'Purchase reversal', date: now.slice(0, 10), createdAt: now, createdBy: reversed.reversedBy, branchId: oldInv.branchId, tenderId: tender.id }];
       }
+      const revPurchaseVatAmt = round2(Math.min(oldInv.total, Math.max(0, Number(oldInv.taxAmount) || 0)));
+      const revPurchaseInvAmt = round2(oldInv.total - revPurchaseVatAmt);
       newData = safePostJournal(newData, {
         sourceType: 'purchase',
         sourceId: `rev:${oldInv.id}`,
@@ -1631,7 +1928,8 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
         lines: [
           ...tenderJournalLines(reversalTenders, 'debit', `Reversal — PO ${oldInv.invoiceNumber}`),
           ...(oldInv.remaining > 0 ? [{ accountId: 'acc-payable', accountName: 'Accounts Payable', accountNameAr: 'الذمم الدائنة (الموردون)', debit: oldInv.remaining, credit: 0, memo: `Reversal — PO ${oldInv.invoiceNumber}` }] : []),
-          ...(oldInv.total > 0 ? [{ accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: 0, credit: oldInv.total, memo: `Reversal — PO ${oldInv.invoiceNumber}` }] : []),
+          ...(revPurchaseInvAmt > 0 ? [{ accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: 0, credit: revPurchaseInvAmt, memo: `Reversal — PO ${oldInv.invoiceNumber}` }] : []),
+          ...(revPurchaseVatAmt > 0 ? [{ accountId: 'acc-vat-input', accountName: 'VAT Input Recoverable', accountNameAr: 'ضريبة القيمة المضافة (مدخلات)', debit: 0, credit: revPurchaseVatAmt, memo: `VAT Reversal — PO ${oldInv.invoiceNumber}` }] : []),
         ],
       });
       newData = appendDocumentAudit(newData, 'REVERSE', 'purchase_invoice', oldInv.id, `Purchase ${oldInv.invoiceNumber} reversed: ${reversed.reversalReason || 'No reason supplied'}`, reversed.reversedBy);
@@ -1651,48 +1949,32 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
     case 'ADD_TRANSACTION': {
       const transaction = normalizeTreasuryTransaction(state.data, action.payload);
       if (!transaction) return state;
-      if (!treasuryAccountIsOpen(state.data, state.data.treasuryAccounts.find(account => account.id === transaction.accountId))) return state;
+      const targetAccount = state.data.treasuryAccounts.find(account => account.id === transaction.accountId);
+      if (!targetAccount || !treasuryAccountIsOpen(state.data, targetAccount)) return state;
+      const delta = round2(getTreasurySignedDelta(transaction.type, transaction.amount));
+      if (delta < 0 && !hasSufficientTreasuryBalance(state.data.treasuryAccounts, new Map([[targetAccount.id, delta]]))) return state;
       newData = { ...state.data, transactions: [...state.data.transactions, transaction] };
-      // Update account balance
-      const account = newData.treasuryAccounts.find(a => a.id === transaction.accountId);
-      if (account) {
-        const delta = transaction.type === 'expense' || transaction.type === 'transfer_out'
-          ? -transaction.amount : transaction.amount;
-        newData.treasuryAccounts = newData.treasuryAccounts.map(a =>
-          a.id === account.id ? { ...a, balance: round2(a.balance + delta) } : a
-        );
-        if (!isManagedFinancialTransaction(newData, transaction)) {
-          const isOutflow = transaction.type === 'expense' || transaction.type === 'transfer_out' || transaction.type === 'tax' || transaction.type === 'drawing';
-          const counterAccount = transaction.type === 'opening_balance'
-            ? { id: 'acc-capital-equity', name: 'Owner Equity', nameAr: 'رأس المال' }
-            : transaction.type === 'loan'
-              ? { id: 'acc-loans-payable', name: 'Loans Payable', nameAr: 'قروض مستحقة' }
-              : transaction.type === 'drawing'
-                ? { id: 'acc-drawings-equity', name: 'Owner Drawings', nameAr: 'مسحوبات الشركاء' }
-                : transaction.type === 'transfer_in' || transaction.type === 'transfer_out'
-                  ? { id: 'acc-transfers', name: 'Inter-Account Transfers', nameAr: 'تحويلات بين الخزائن' }
-                  : transaction.type === 'tax'
-                    ? { id: 'acc-tax-expense', name: 'Tax Expense', nameAr: 'مصروفات ضريبية' }
-                    : isOutflow
-                      ? { id: 'acc-operating-expense', name: 'Operating Expenses', nameAr: 'مصروفات تشغيلية' }
-                      : { id: 'acc-other-income', name: 'Other Operating Income', nameAr: 'إيرادات أخرى' };
-          newData = safePostJournal(newData, {
-            sourceType: 'payment',
-            sourceId: transaction.id,
-            description: transaction.description || `${transaction.category} (${transaction.type})`,
-            date: transaction.date || new Date().toISOString().slice(0, 10),
-            createdBy: transaction.createdBy || 'System',
-            lines: isOutflow
-              ? [
-                  { accountId: counterAccount.id, accountName: counterAccount.name, accountNameAr: counterAccount.nameAr, debit: transaction.amount, credit: 0, memo: transaction.description },
-                  { accountId: account.id, accountName: account.name, debit: 0, credit: transaction.amount, memo: transaction.description },
-                ]
-              : [
-                  { accountId: account.id, accountName: account.name, debit: transaction.amount, credit: 0, memo: transaction.description },
-                  { accountId: counterAccount.id, accountName: counterAccount.name, accountNameAr: counterAccount.nameAr, debit: 0, credit: transaction.amount, memo: transaction.description },
-                ],
-          });
-        }
+      newData.treasuryAccounts = newData.treasuryAccounts.map(a =>
+        a.id === targetAccount.id ? { ...a, balance: round2(a.balance + delta) } : a
+      );
+      if (!isManagedFinancialTransaction(newData, transaction)) {
+        const counterAccount = counterAccountForTransaction(transaction);
+        newData = safePostJournal(newData, {
+          sourceType: 'payment',
+          sourceId: transaction.id,
+          description: transaction.description || `${transaction.category} (${transaction.type})`,
+          date: transaction.date || new Date().toISOString().slice(0, 10),
+          createdBy: transaction.createdBy || 'System',
+          lines: counterAccount.isOutflow
+            ? [
+                { accountId: counterAccount.id, accountName: counterAccount.name, accountNameAr: counterAccount.nameAr, debit: transaction.amount, credit: 0, memo: transaction.description },
+                { accountId: targetAccount.id, accountName: targetAccount.name, debit: 0, credit: transaction.amount, memo: transaction.description },
+              ]
+            : [
+                { accountId: targetAccount.id, accountName: targetAccount.name, debit: transaction.amount, credit: 0, memo: transaction.description },
+                { accountId: counterAccount.id, accountName: counterAccount.name, accountNameAr: counterAccount.nameAr, debit: 0, credit: transaction.amount, memo: transaction.description },
+              ],
+        });
       }
       saveState(newData);
       return { ...state, data: newData };
@@ -1703,35 +1985,35 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
       if (transactions.length === 0 || transactions.some(transaction => transaction === null)) return state;
       const validTransactions = transactions as Transaction[];
       if (validTransactions.some(transaction => !treasuryAccountIsOpen(state.data, state.data.treasuryAccounts.find(account => account.id === transaction.accountId)))) return state;
-      newData = { ...state.data, transactions: [...state.data.transactions, ...validTransactions] };
-      const accountDeltas: Record<string, number> = {};
+      const accountDeltas = new Map<string, number>();
       validTransactions.forEach(tr => {
-        const delta = tr.type === 'expense' || tr.type === 'transfer_out' ? -tr.amount : tr.amount;
-        accountDeltas[tr.accountId] = (accountDeltas[tr.accountId] || 0) + delta;
+        const delta = round2(getTreasurySignedDelta(tr.type, tr.amount));
+        accountDeltas.set(tr.accountId, round2((accountDeltas.get(tr.accountId) || 0) + delta));
       });
-      newData.treasuryAccounts = newData.treasuryAccounts.map(a =>
-        accountDeltas[a.id] !== undefined ? { ...a, balance: round2(a.balance + accountDeltas[a.id]) } : a
-      );
+      if (!hasSufficientTreasuryBalance(state.data.treasuryAccounts, accountDeltas)) return state;
+      newData = { ...state.data, transactions: [...state.data.transactions, ...validTransactions] };
+      newData.treasuryAccounts = newData.treasuryAccounts.map(a => {
+        const d = accountDeltas.get(a.id);
+        return d !== undefined ? { ...a, balance: round2(a.balance + d) } : a;
+      });
       for (const tr of validTransactions) {
         const acc = newData.treasuryAccounts.find(a => a.id === tr.accountId);
         if (!acc || isManagedFinancialTransaction(newData, tr)) continue;
-        const isOutflow = tr.type === 'expense' || tr.type === 'transfer_out' || tr.type === 'tax' || tr.type === 'drawing';
-        const counterId = tr.type === 'transfer_in' || tr.type === 'transfer_out' ? 'acc-transfers' : isOutflow ? 'acc-operating-expense' : 'acc-other-income';
-        const counterName = tr.type === 'transfer_in' || tr.type === 'transfer_out' ? 'Inter-Account Transfers' : isOutflow ? 'Operating Expenses' : 'Other Operating Income';
+        const counterAccount = counterAccountForTransaction(tr);
         newData = safePostJournal(newData, {
           sourceType: 'payment',
           sourceId: tr.id,
           description: tr.description || `${tr.category} (${tr.type})`,
           date: tr.date || new Date().toISOString().slice(0, 10),
           createdBy: tr.createdBy || 'System',
-          lines: isOutflow
+          lines: counterAccount.isOutflow
             ? [
-                { accountId: counterId, accountName: counterName, debit: tr.amount, credit: 0, memo: tr.description },
+                { accountId: counterAccount.id, accountName: counterAccount.name, accountNameAr: counterAccount.nameAr, debit: tr.amount, credit: 0, memo: tr.description },
                 { accountId: acc.id, accountName: acc.name, debit: 0, credit: tr.amount, memo: tr.description },
               ]
             : [
                 { accountId: acc.id, accountName: acc.name, debit: tr.amount, credit: 0, memo: tr.description },
-                { accountId: counterId, accountName: counterName, debit: 0, credit: tr.amount, memo: tr.description },
+                { accountId: counterAccount.id, accountName: counterAccount.name, accountNameAr: counterAccount.nameAr, debit: 0, credit: tr.amount, memo: tr.description },
               ],
         });
       }
@@ -1745,43 +2027,89 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
       const oldTr = state.data.transactions.find(t => t.id === transaction.id);
       if (!oldTr) return state;
       if (isManagedFinancialTransaction(state.data, oldTr)) return state;
-      if (!treasuryAccountIsOpen(state.data, state.data.treasuryAccounts.find(account => account.id === oldTr.accountId))
-        || !treasuryAccountIsOpen(state.data, state.data.treasuryAccounts.find(account => account.id === transaction.accountId))) return state;
+      const oldAcc = state.data.treasuryAccounts.find(account => account.id === oldTr.accountId);
+      const newAcc = state.data.treasuryAccounts.find(account => account.id === transaction.accountId);
+      if (!treasuryAccountIsOpen(state.data, oldAcc) || !treasuryAccountIsOpen(state.data, newAcc)) return state;
+
+      const accountDeltas = new Map<string, number>();
+      const reverseOldDelta = round2(-getTreasurySignedDelta(oldTr.type, oldTr.amount));
+      const newDelta = round2(getTreasurySignedDelta(transaction.type, transaction.amount));
+      accountDeltas.set(oldTr.accountId, round2((accountDeltas.get(oldTr.accountId) || 0) + reverseOldDelta));
+      accountDeltas.set(transaction.accountId, round2((accountDeltas.get(transaction.accountId) || 0) + newDelta));
+      if (!hasSufficientTreasuryBalance(state.data.treasuryAccounts, accountDeltas)) return state;
+
       newData = { ...state.data, transactions: state.data.transactions.map(t => t.id === transaction.id ? transaction : t) };
-      
-      const accountDeltas: Record<string, number> = {};
-      
-      // Reverse old transaction impact
-      if (oldTr) {
-        const oldDelta = oldTr.type === 'expense' || oldTr.type === 'transfer_out' ? oldTr.amount : -oldTr.amount;
-        accountDeltas[oldTr.accountId] = (accountDeltas[oldTr.accountId] || 0) + oldDelta;
+      newData.treasuryAccounts = newData.treasuryAccounts.map(a => {
+        const d = accountDeltas.get(a.id);
+        return d !== undefined ? { ...a, balance: round2(a.balance + d) } : a;
+      });
+      if (oldAcc && newAcc) {
+        const oldCounter = counterAccountForTransaction(oldTr);
+        const newCounter = counterAccountForTransaction(transaction);
+        const updSeq = (newData.journalEntries || []).filter(j => j.sourceId.startsWith(`${oldTr.id}:upd:`)).length + 1;
+        newData = safePostJournal(newData, {
+          sourceType: 'payment',
+          sourceId: `${oldTr.id}:upd:${updSeq}`,
+          description: `Update Transaction — ${transaction.description || oldTr.description}`,
+          date: transaction.date || new Date().toISOString().slice(0, 10),
+          createdBy: transaction.createdBy || 'System',
+          lines: [
+            ...(oldCounter.isOutflow
+              ? [
+                  { accountId: oldAcc.id, accountName: oldAcc.name, debit: oldTr.amount, credit: 0, memo: `Reverse — ${oldTr.description}` },
+                  { accountId: oldCounter.id, accountName: oldCounter.name, accountNameAr: oldCounter.nameAr, debit: 0, credit: oldTr.amount, memo: `Reverse — ${oldTr.description}` },
+                ]
+              : [
+                  { accountId: oldCounter.id, accountName: oldCounter.name, accountNameAr: oldCounter.nameAr, debit: oldTr.amount, credit: 0, memo: `Reverse — ${oldTr.description}` },
+                  { accountId: oldAcc.id, accountName: oldAcc.name, debit: 0, credit: oldTr.amount, memo: `Reverse — ${oldTr.description}` },
+                ]),
+            ...(newCounter.isOutflow
+              ? [
+                  { accountId: newCounter.id, accountName: newCounter.name, accountNameAr: newCounter.nameAr, debit: transaction.amount, credit: 0, memo: transaction.description },
+                  { accountId: newAcc.id, accountName: newAcc.name, debit: 0, credit: transaction.amount, memo: transaction.description },
+                ]
+              : [
+                  { accountId: newAcc.id, accountName: newAcc.name, debit: transaction.amount, credit: 0, memo: transaction.description },
+                  { accountId: newCounter.id, accountName: newCounter.name, accountNameAr: newCounter.nameAr, debit: 0, credit: transaction.amount, memo: transaction.description },
+                ]),
+          ],
+        });
       }
-      
-      // Apply new transaction impact
-      const newDelta = transaction.type === 'expense' || transaction.type === 'transfer_out' ? -transaction.amount : transaction.amount;
-      accountDeltas[transaction.accountId] = (accountDeltas[transaction.accountId] || 0) + newDelta;
-      
-      newData.treasuryAccounts = newData.treasuryAccounts.map(a =>
-        accountDeltas[a.id] !== undefined ? { ...a, balance: round2(a.balance + accountDeltas[a.id]) } : a
-      );
       saveState(newData);
       return { ...state, data: newData };
     }
 
     case 'DELETE_TRANSACTION': {
       const target = state.data.transactions.find(t => t.id === action.payload);
-      if (target && isManagedFinancialTransaction(state.data, target)) return state;
-      if (target && !treasuryAccountIsOpen(state.data, state.data.treasuryAccounts.find(account => account.id === target.accountId))) return state;
+      if (!target) return state;
+      if (isManagedFinancialTransaction(state.data, target)) return state;
+      const account = state.data.treasuryAccounts.find(a => a.id === target.accountId);
+      if (!treasuryAccountIsOpen(state.data, account)) return state;
+      const reverseDelta = round2(-getTreasurySignedDelta(target.type, target.amount));
+      if (reverseDelta < 0 && !hasSufficientTreasuryBalance(state.data.treasuryAccounts, new Map([[target.accountId, reverseDelta]]))) return state;
+
       newData = { ...state.data, transactions: state.data.transactions.filter(t => t.id !== action.payload) };
-      if (target) {
-        const account = newData.treasuryAccounts.find(a => a.id === target.accountId);
-        if (account) {
-          const delta = target.type === 'expense' || target.type === 'transfer_out'
-            ? target.amount : -target.amount;
-          newData.treasuryAccounts = newData.treasuryAccounts.map(a =>
-            a.id === account.id ? { ...a, balance: round2(a.balance + delta) } : a
-          );
-        }
+      if (account) {
+        newData.treasuryAccounts = newData.treasuryAccounts.map(a =>
+          a.id === account.id ? { ...a, balance: round2(a.balance + reverseDelta) } : a
+        );
+        const counter = counterAccountForTransaction(target);
+        newData = safePostJournal(newData, {
+          sourceType: 'payment',
+          sourceId: `${target.id}:del`,
+          description: `Delete Transaction — ${target.description || target.category}`,
+          date: new Date().toISOString().slice(0, 10),
+          createdBy: target.createdBy || 'System',
+          lines: counter.isOutflow
+            ? [
+                { accountId: account.id, accountName: account.name, debit: target.amount, credit: 0, memo: `Reverse — ${target.description}` },
+                { accountId: counter.id, accountName: counter.name, accountNameAr: counter.nameAr, debit: 0, credit: target.amount, memo: `Reverse — ${target.description}` },
+              ]
+            : [
+                { accountId: counter.id, accountName: counter.name, accountNameAr: counter.nameAr, debit: target.amount, credit: 0, memo: `Reverse — ${target.description}` },
+                { accountId: account.id, accountName: account.name, debit: 0, credit: target.amount, memo: `Reverse — ${target.description}` },
+              ],
+        });
       }
       saveState(newData);
       return { ...state, data: newData };
@@ -1805,11 +2133,23 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
       newData = { ...state.data, treasuryAccounts: [...state.data.treasuryAccounts, account] };
       if (account.balance > 0) {
         const createdAt = new Date().toISOString();
+        const txDate = createdAt.split('T')[0];
         newData.transactions = [...newData.transactions, {
           id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'opening_balance', amount: account.balance,
           description: `Opening balance for ${account.name}`, referenceNumber: `OPEN-${account.id}`, category: 'Opening Balance',
-          date: createdAt.split('T')[0], createdAt, createdBy: 'System',
+          date: txDate, createdAt, createdBy: 'System',
         }];
+        newData = safePostJournal(newData, {
+          sourceType: 'opening',
+          sourceId: `open:${account.id}`,
+          description: `Opening balance for ${account.name}`,
+          date: txDate,
+          createdBy: 'System',
+          lines: [
+            { accountId: account.id, accountName: account.name, debit: account.balance, credit: 0, memo: `Opening Balance — ${account.name}` },
+            { accountId: 'acc-capital-equity', accountName: 'Owner Equity', accountNameAr: 'رأس المال', debit: 0, credit: account.balance, memo: `Opening Balance — ${account.name}` },
+          ],
+        });
       }
       saveState(newData);
       return { ...state, data: newData };
@@ -1859,6 +2199,7 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
             account.type === 'safe' && account.isActive && (!state.data.activeBranchId || !account.branchId || account.branchId === state.data.activeBranchId),
           );
           if (!safe || isTreasuryAccountLocked(state.data, safe.id)) return state;
+          if (netOutflow > 0 && round2(safe.balance - netOutflow) < 0) return state;
           const branchId = safe.branchId || state.data.activeBranchId;
           newData.treasuryAccounts = newData.treasuryAccounts.map(account =>
             account.id === safe.id ? { ...account, balance: round2(account.balance - netOutflow) } : account
@@ -1877,18 +2218,46 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
               ...(branchId ? { branchId } : {}),
             }];
           }
+          // Auto-repay open employee advances FIFO when transitioning into paid status
+          let appliedAdvanceRepay = 0;
+          if (oldPayroll.status !== 'paid' && payroll.status === 'paid' && (payroll.advanceDeduction || 0) > 0) {
+            let remainingToRepay = round2(Math.max(0, payroll.advanceDeduction || 0));
+            newData.employeeAdvances = newData.employeeAdvances.map(adv => {
+              if (adv.employeeId !== payroll.employeeId || remainingToRepay <= 0 || adv.status === 'repaid') return adv;
+              const owe = round2(Math.max(0, adv.amount - adv.repaidAmount));
+              if (owe <= 0) return adv;
+              const applyAmt = round2(Math.min(owe, remainingToRepay));
+              remainingToRepay = round2(remainingToRepay - applyAmt);
+              appliedAdvanceRepay = round2(appliedAdvanceRepay + applyAmt);
+              const nextRepaid = round2(adv.repaidAmount + applyAmt);
+              return normalizeEmployeeAdvance({ ...adv, repaidAmount: nextRepaid });
+            });
+          }
           if (netOutflow !== 0) {
+            const insuranceAmt = payroll.status === 'paid' ? round2(Math.max(0, payroll.socialInsurance || 0)) : 0;
+            const grossExpense = round2(Math.max(0, (payroll.baseSalary || 0) + (payroll.commission || 0) + (payroll.bonus || 0) - (payroll.deductions || 0)));
+            const creditTotal = round2(netOutflow + insuranceAmt + appliedAdvanceRepay);
+            const useDetailedGross = netOutflow > 0 && Math.abs(grossExpense - creditTotal) < 0.02;
+            const payrollSeq = (newData.journalEntries || []).filter(j => j.sourceId.startsWith(payroll.id)).length;
+            const payrollSourceId = payrollSeq > 0 ? `${payroll.id}:${payrollSeq + 1}` : payroll.id;
             newData = safePostJournal(newData, {
               sourceType: 'payroll',
-              sourceId: payroll.id,
+              sourceId: payrollSourceId,
               description: `Payroll ${netOutflow > 0 ? 'Payment' : 'Reversal'} — ${payroll.employeeName} (${payroll.month} ${payroll.year})`,
               date: payDate,
               createdBy: 'System',
               lines: netOutflow > 0
-                ? [
-                    { accountId: 'acc-salaries-expense', accountName: 'Salaries & Wages Expense', accountNameAr: 'مصروف الرواتب والأجور', debit: netOutflow, credit: 0, memo: `Payroll ${payroll.employeeName}` },
-                    { accountId: safe.id, accountName: safe.name, debit: 0, credit: netOutflow, memo: `Payroll ${payroll.employeeName}` },
-                  ]
+                ? (useDetailedGross
+                    ? [
+                        { accountId: 'acc-salaries-expense', accountName: 'Salaries & Wages Expense', accountNameAr: 'مصروف الرواتب والأجور', debit: creditTotal, credit: 0, memo: `Gross Payroll ${payroll.employeeName}` },
+                        { accountId: safe.id, accountName: safe.name, debit: 0, credit: netOutflow, memo: `Net Cash Payroll ${payroll.employeeName}` },
+                        ...(insuranceAmt > 0 ? [{ accountId: 'acc-social-insurance-payable', accountName: 'Social Insurance Payable', accountNameAr: 'تأمينات اجتماعية مستحقة', debit: 0, credit: insuranceAmt, memo: `Insurance ${payroll.employeeName}` }] : []),
+                        ...(appliedAdvanceRepay > 0 ? [{ accountId: 'acc-employee-advances', accountName: 'Employee Advances Receivable', accountNameAr: 'سلف الموظفين', debit: 0, credit: appliedAdvanceRepay, memo: `Advance Deduction ${payroll.employeeName}` }] : []),
+                      ]
+                    : [
+                        { accountId: 'acc-salaries-expense', accountName: 'Salaries & Wages Expense', accountNameAr: 'مصروف الرواتب والأجور', debit: netOutflow, credit: 0, memo: `Payroll ${payroll.employeeName}` },
+                        { accountId: safe.id, accountName: safe.name, debit: 0, credit: netOutflow, memo: `Payroll ${payroll.employeeName}` },
+                      ])
                 : [
                     { accountId: safe.id, accountName: safe.name, debit: Math.abs(netOutflow), credit: 0, memo: `Payroll Reversal ${payroll.employeeName}` },
                     { accountId: 'acc-salaries-expense', accountName: 'Salaries & Wages Expense', accountNameAr: 'مصروف الرواتب والأجور', debit: 0, credit: Math.abs(netOutflow), memo: `Payroll Reversal ${payroll.employeeName}` },
@@ -1909,6 +2278,8 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
           account.type === 'safe' && account.isActive && (!state.data.activeBranchId || !account.branchId || account.branchId === state.data.activeBranchId),
         );
         if (!safe || isTreasuryAccountLocked(state.data, safe.id)) return state;
+        const netAdvanceDelta = round2(-advance.amount + advance.repaidAmount);
+        if (netAdvanceDelta < 0 && round2(safe.balance + netAdvanceDelta) < 0) return state;
         const branchId = safe.branchId || state.data.activeBranchId;
         newData.treasuryAccounts = newData.treasuryAccounts.map(account =>
           account.id === safe.id
@@ -1969,6 +2340,7 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
             account.type === 'safe' && account.isActive && (!state.data.activeBranchId || !account.branchId || account.branchId === state.data.activeBranchId),
           );
           if (!safe || isTreasuryAccountLocked(state.data, safe.id)) return state;
+          if (netCashDelta < 0 && round2(safe.balance + netCashDelta) < 0) return state;
           const branchId = safe.branchId || state.data.activeBranchId;
           newData.treasuryAccounts = newData.treasuryAccounts.map(account =>
             account.id === safe.id
@@ -2182,15 +2554,172 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
       return { ...state, data: newData };
     }
 
-    case 'UPDATE_MAINTENANCE_STATUS':
-      newData = {
-        ...state.data,
-        maintenanceReceipts: (state.data.maintenanceReceipts || []).map(r =>
-          r.id === action.payload.id ? { ...r, status: action.payload.status } : r
-        ),
-      };
+    case 'UPDATE_MAINTENANCE_STATUS': {
+      const receipt = (state.data.maintenanceReceipts || []).find(r => r.id === action.payload.id);
+      if (!receipt || receipt.status === action.payload.status) return state;
+      const nextStatus = action.payload.status;
+      if (receipt.status === 'delivered' || receipt.status === 'cancelled') return state;
+
+      const stamp = new Date().toISOString();
+      const txDate = stamp.slice(0, 10);
+      const deposit = round2(Math.max(0, Number(receipt.depositPaid) || 0));
+      newData = { ...state.data };
+
+      if (nextStatus === 'delivered') {
+        const finalCost = round2(Math.max(0, Number(action.payload.finalCost ?? receipt.finalCost ?? receipt.expectedCost) || 0));
+        const collectBalance = action.payload.collectBalance !== false;
+        const balanceRemaining = round2(Math.max(0, finalCost - deposit));
+        const balanceCollected = collectBalance ? balanceRemaining : 0;
+        const uncollectedAr = round2(balanceRemaining - balanceCollected);
+        const overDepositRefund = round2(Math.max(0, deposit - finalCost));
+        const commission = round2(Math.max(0, Number(receipt.technicianCommission) || 0));
+        const payCommission = action.payload.payCommission === true && commission > 0;
+
+        const targetAcc = defaultTenderAccount(newData, action.payload.paymentMethod || 'cash')
+          || newData.treasuryAccounts.find(a => a.type === 'safe' && a.isActive && (!state.data.activeBranchId || !a.branchId || a.branchId === state.data.activeBranchId));
+        const safe = newData.treasuryAccounts.find(a => a.type === 'safe' && a.isActive && (!state.data.activeBranchId || !a.branchId || a.branchId === state.data.activeBranchId));
+
+        if ((balanceCollected > 0 || overDepositRefund > 0) && (!targetAcc || !treasuryAccountIsOpen(newData, targetAcc))) return state;
+        if (overDepositRefund > 0 && targetAcc && round2(targetAcc.balance - overDepositRefund) < 0) return state;
+        if (payCommission) {
+          if (!safe || !treasuryAccountIsOpen(newData, safe)) return state;
+          const postBalance = safe.id === targetAcc?.id
+            ? round2(safe.balance + balanceCollected - overDepositRefund)
+            : safe.balance;
+          if (round2(postBalance - commission) < 0) return state;
+        }
+
+        if (targetAcc && balanceCollected > 0) {
+          const branchId = targetAcc.branchId || state.data.activeBranchId;
+          newData.treasuryAccounts = newData.treasuryAccounts.map(a =>
+            a.id === targetAcc.id ? { ...a, balance: round2(a.balance + balanceCollected) } : a,
+          );
+          newData.transactions = [...newData.transactions, {
+            id: generateId('tr'), accountId: targetAcc.id, accountName: targetAcc.name, type: 'income',
+            amount: balanceCollected, category: 'Maintenance Settlement',
+            description: `Maintenance Settlement — ${receipt.receiptNumber} (${receipt.customerName})`,
+            referenceNumber: receipt.receiptNumber, date: txDate, createdAt: stamp,
+            createdBy: receipt.createdBy || 'System', ...(branchId ? { branchId } : {}),
+          }];
+        }
+        if (targetAcc && overDepositRefund > 0) {
+          const branchId = targetAcc.branchId || state.data.activeBranchId;
+          newData.treasuryAccounts = newData.treasuryAccounts.map(a =>
+            a.id === targetAcc.id ? { ...a, balance: round2(a.balance - overDepositRefund) } : a,
+          );
+          newData.transactions = [...newData.transactions, {
+            id: generateId('tr'), accountId: targetAcc.id, accountName: targetAcc.name, type: 'expense',
+            amount: overDepositRefund, category: 'Maintenance Deposit Refund',
+            description: `Maintenance Excess Deposit Refund — ${receipt.receiptNumber}`,
+            referenceNumber: receipt.receiptNumber, date: txDate, createdAt: stamp,
+            createdBy: receipt.createdBy || 'System', ...(branchId ? { branchId } : {}),
+          }];
+        }
+        if (finalCost > 0 || deposit > 0) {
+          newData = safePostJournal(newData, {
+            sourceType: 'maintenance',
+            sourceId: `${receipt.id}:deliver`,
+            description: `Maintenance Delivery ${receipt.receiptNumber}`,
+            date: txDate,
+            createdBy: receipt.createdBy || 'System',
+            lines: [
+              ...(deposit > 0 ? [{ accountId: 'acc-maintenance-deposits-liability', accountName: 'Maintenance Deposits Liability', accountNameAr: 'أمانات وعربون الصيانة', debit: deposit, credit: 0, memo: `Settle Deposit ${receipt.receiptNumber}` }] : []),
+              ...(balanceCollected > 0 && targetAcc ? [{ accountId: targetAcc.id, accountName: targetAcc.name, debit: balanceCollected, credit: 0, memo: `Settlement ${receipt.receiptNumber}` }] : []),
+              ...(uncollectedAr > 0 ? [{ accountId: 'acc-receivable', accountName: 'Accounts Receivable', accountNameAr: 'الذمم المدينة (العملاء)', debit: uncollectedAr, credit: 0, memo: `Credit Delivery ${receipt.receiptNumber}` }] : []),
+              ...(finalCost > 0 ? [{ accountId: 'acc-maintenance-revenue', accountName: 'Maintenance Revenue', accountNameAr: 'إيرادات الصيانة والورش', debit: 0, credit: finalCost, memo: `Revenue ${receipt.receiptNumber}` }] : []),
+              ...(overDepositRefund > 0 && targetAcc ? [{ accountId: targetAcc.id, accountName: targetAcc.name, debit: 0, credit: overDepositRefund, memo: `Refund Excess Deposit ${receipt.receiptNumber}` }] : []),
+            ],
+          });
+        }
+        if (commission > 0) {
+          if (payCommission && safe) {
+            const branchId = safe.branchId || state.data.activeBranchId;
+            newData.treasuryAccounts = newData.treasuryAccounts.map(a =>
+              a.id === safe.id ? { ...a, balance: round2(a.balance - commission) } : a,
+            );
+            newData.transactions = [...newData.transactions, {
+              id: generateId('tr'), accountId: safe.id, accountName: safe.name, type: 'expense',
+              amount: commission, category: 'Maintenance Commission',
+              description: `Technician Commission — ${receipt.receiptNumber} (${receipt.technicianName})`,
+              referenceNumber: receipt.receiptNumber, date: txDate, createdAt: stamp,
+              createdBy: receipt.createdBy || 'System', ...(branchId ? { branchId } : {}),
+            }];
+            newData = safePostJournal(newData, {
+              sourceType: 'maintenance',
+              sourceId: `${receipt.id}:comm`,
+              description: `Maintenance Commission Paid ${receipt.receiptNumber}`,
+              date: txDate,
+              createdBy: receipt.createdBy || 'System',
+              lines: [
+                { accountId: 'acc-maintenance-commission-expense', accountName: 'Maintenance Commission Expense', accountNameAr: 'عمولات فنيي الصيانة', debit: commission, credit: 0, memo: receipt.technicianName },
+                { accountId: safe.id, accountName: safe.name, debit: 0, credit: commission, memo: receipt.technicianName },
+              ],
+            });
+          } else {
+            newData = safePostJournal(newData, {
+              sourceType: 'maintenance',
+              sourceId: `${receipt.id}:comm`,
+              description: `Maintenance Commission Accrued ${receipt.receiptNumber}`,
+              date: txDate,
+              createdBy: receipt.createdBy || 'System',
+              lines: [
+                { accountId: 'acc-maintenance-commission-expense', accountName: 'Maintenance Commission Expense', accountNameAr: 'عمولات فنيي الصيانة', debit: commission, credit: 0, memo: receipt.technicianName },
+                { accountId: 'acc-accrued-commissions', accountName: 'Accrued Technician Commissions', accountNameAr: 'عمولات فنيين مستحقة', debit: 0, credit: commission, memo: receipt.technicianName },
+              ],
+            });
+          }
+        }
+        newData.maintenanceReceipts = (newData.maintenanceReceipts || []).map(r =>
+          r.id === receipt.id
+            ? {
+                ...r,
+                status: 'delivered',
+                finalCost,
+                balanceCollected,
+                deliveredDate: r.deliveredDate || txDate,
+                settledAt: stamp,
+                commissionPaid: payCommission,
+              }
+            : r,
+        );
+      } else if (nextStatus === 'cancelled') {
+        if (deposit > 0) {
+          const safe = newData.treasuryAccounts.find(a => a.type === 'safe' && a.isActive && (!state.data.activeBranchId || !a.branchId || a.branchId === state.data.activeBranchId));
+          if (!safe || !treasuryAccountIsOpen(newData, safe) || round2(safe.balance - deposit) < 0) return state;
+          const branchId = safe.branchId || state.data.activeBranchId;
+          newData.treasuryAccounts = newData.treasuryAccounts.map(a =>
+            a.id === safe.id ? { ...a, balance: round2(a.balance - deposit) } : a,
+          );
+          newData.transactions = [...newData.transactions, {
+            id: generateId('tr'), accountId: safe.id, accountName: safe.name, type: 'expense',
+            amount: deposit, category: 'Maintenance Deposit Refund',
+            description: `Maintenance Deposit Refund — ${receipt.receiptNumber}`,
+            referenceNumber: receipt.receiptNumber, date: txDate, createdAt: stamp,
+            createdBy: receipt.createdBy || 'System', ...(branchId ? { branchId } : {}),
+          }];
+          newData = safePostJournal(newData, {
+            sourceType: 'maintenance',
+            sourceId: `${receipt.id}:cancel`,
+            description: `Maintenance Cancellation Refund ${receipt.receiptNumber}`,
+            date: txDate,
+            createdBy: receipt.createdBy || 'System',
+            lines: [
+              { accountId: 'acc-maintenance-deposits-liability', accountName: 'Maintenance Deposits Liability', accountNameAr: 'أمانات وعربون الصيانة', debit: deposit, credit: 0, memo: `Refund Deposit ${receipt.receiptNumber}` },
+              { accountId: safe.id, accountName: safe.name, debit: 0, credit: deposit, memo: `Refund Deposit ${receipt.receiptNumber}` },
+            ],
+          });
+        }
+        newData.maintenanceReceipts = (newData.maintenanceReceipts || []).map(r =>
+          r.id === receipt.id ? { ...r, status: 'cancelled' } : r,
+        );
+      } else {
+        newData.maintenanceReceipts = (newData.maintenanceReceipts || []).map(r =>
+          r.id === receipt.id ? { ...r, status: nextStatus } : r,
+        );
+      }
       saveState(newData);
       return { ...state, data: newData };
+    }
 
     case 'ADD_CUSTOMER_TRANSACTION': {
       const transaction = action.payload;
@@ -2202,6 +2731,22 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
         customerTransactions: [...(state.data.customerTransactions || []), { ...transaction, amount }],
       };
       newData = recalcCustomerBalances(newData);
+      newData = safePostJournal(newData, {
+        sourceType: 'adjustment',
+        sourceId: `cust-tr:${transaction.id}`,
+        description: `Customer ${transaction.direction === 'debit' ? 'Debit' : 'Credit'} — ${transaction.reason || transaction.customerId}`,
+        date: (transaction.createdAt || new Date().toISOString()).slice(0, 10),
+        createdBy: transaction.createdBy || 'System',
+        lines: transaction.direction === 'debit'
+          ? [
+              { accountId: 'acc-receivable', accountName: 'Accounts Receivable', accountNameAr: 'الذمم المدينة (العملاء)', debit: amount, credit: 0, memo: transaction.reason },
+              { accountId: 'acc-other-income', accountName: 'Other Operating Income', accountNameAr: 'إيرادات تشغيلية أخرى', debit: 0, credit: amount, memo: transaction.reason },
+            ]
+          : [
+              { accountId: 'acc-sales-returns', accountName: 'Sales Returns', accountNameAr: 'مردودات المبيعات', debit: amount, credit: 0, memo: transaction.reason },
+              { accountId: 'acc-receivable', accountName: 'Accounts Receivable', accountNameAr: 'الذمم المدينة (العملاء)', debit: 0, credit: amount, memo: transaction.reason },
+            ],
+      });
       saveState(newData);
       return { ...state, data: newData };
     }

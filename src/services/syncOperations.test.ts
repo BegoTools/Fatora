@@ -97,7 +97,7 @@ describe('operation based synchronization', () => {
     const transport = new MemoryTransport<{ customers: Array<{ email: string; phone: string }>; company: { name: string } }>();
     const payload = {
       customers: [{ email: 'cashier.customer@example.com', phone: '+201001234567' }],
-      company: { name: 'Easy Store' },
+      company: { name: 'Fatora ERP' },
     };
     const first = createSyncEngine(storage, transport, { deviceId: 'device-a' });
     first.enqueueSnapshot(payload);

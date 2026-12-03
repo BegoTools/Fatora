@@ -7,6 +7,9 @@ import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { generateId } from '@/db';
 import type { Transaction } from '@/types';
+import { isOperatingExpenseTransaction } from '@/services/financials';
+import { isTreasuryAccountLocked } from '@/services/treasuryControls';
+import { toLocalDateKey } from '@/services/reporting';
 
 const EXPENSE_CATEGORIES = [
   'office', 'utilities', 'salaries', 'rent', 'supplies', 'marketing', 'maintenance', 'other',
@@ -25,23 +28,30 @@ export function Expenses() {
   const [showModal, setShowModal] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState({
-    amount: '', category: 'office', description: '', date: new Date().toISOString().slice(0, 10),
-    accountId: state.data.treasuryAccounts[0]?.id || '',
+    amount: '', category: 'office', description: '', date: toLocalDateKey(),
+    accountId: state.data.treasuryAccounts.find(a => a.isActive && !isTreasuryAccountLocked(state.data, a.id))?.id || '',
   });
 
   const formatCurrency = (n: number) =>
     `${currency} ${n.toLocaleString(isRTL ? 'ar-EG' : 'en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
-  const expenses = useMemo(
-    () => state.data.transactions
-      .filter(tr => tr.type === 'expense')
-      .sort((a, b) => (a.date < b.date ? 1 : -1)),
-    [state.data.transactions],
+  const activeBranchId = state.data.activeBranchId;
+  const selectableAccounts = useMemo(
+    () => state.data.treasuryAccounts.filter(
+      a => a.isActive && !isTreasuryAccountLocked(state.data, a.id) && (!activeBranchId || !a.branchId || a.branchId === activeBranchId),
+    ),
+    [state.data, activeBranchId],
   );
 
-  const now = new Date();
-  const monthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-  const todayKey = now.toISOString().slice(0, 10);
+  const expenses = useMemo(
+    () => state.data.transactions
+      .filter(tr => (!activeBranchId || !tr.branchId || tr.branchId === activeBranchId) && isOperatingExpenseTransaction(state.data, tr))
+      .sort((a, b) => (a.date < b.date ? 1 : -1)),
+    [state.data, activeBranchId],
+  );
+
+  const todayKey = toLocalDateKey();
+  const monthKey = todayKey.slice(0, 7);
 
   const filtered = useMemo(() => expenses.filter(tr => {
     const q = searchQuery.trim().toLowerCase();
@@ -64,8 +74,8 @@ export function Expenses() {
   const openNew = () => {
     setEditingId(null);
     setForm({
-      amount: '', category: 'office', description: '', date: new Date().toISOString().slice(0, 10),
-      accountId: state.data.treasuryAccounts[0]?.id || '',
+      amount: '', category: 'office', description: '', date: toLocalDateKey(),
+      accountId: selectableAccounts[0]?.id || '',
     });
     setShowModal(true);
   };
@@ -74,19 +84,31 @@ export function Expenses() {
     const amount = Number(form.amount);
     if (!amount || amount <= 0) { toast.warning(t('expenses.invalidAmount')); return; }
     if (!form.accountId) { toast.warning(t('expenses.selectAccount')); return; }
-    const account = state.data.treasuryAccounts.find(a => a.id === form.accountId);
+    const account = selectableAccounts.find(a => a.id === form.accountId);
+    if (!account) {
+      toast.error(isRTL ? 'الحساب المالي المختار مغلق أو غير متاح لهذا الفرع.' : 'Selected treasury account is locked or unavailable for this branch.');
+      return;
+    }
+    const existingTr = editingId ? state.data.transactions.find(tr => tr.id === editingId) : undefined;
+    const availableBalance = existingTr && existingTr.accountId === account.id ? account.balance + existingTr.amount : account.balance;
+    if (availableBalance < amount) {
+      toast.error(isRTL ? 'رصيد الخزينة أو الحساب غير كافٍ لصرف هذا المصروف.' : 'Insufficient account balance for this expense.');
+      return;
+    }
+    const txDate = (form.date || toLocalDateKey()).slice(0, 10);
     const newTr: Transaction = {
       id: editingId || generateId('tr'),
-      accountId: form.accountId,
-      accountName: account?.name || '',
+      accountId: account.id,
+      accountName: account.name,
       type: 'expense',
       amount,
       description: form.description.trim(),
-      referenceNumber: `EXP-${Date.now()}`,
+      referenceNumber: existingTr?.referenceNumber || `EXP-${Date.now()}`,
       category: form.category,
-      date: new Date(form.date).toISOString(),
-      createdAt: new Date().toISOString(),
-      createdBy: user?.name || '',
+      date: txDate,
+      createdAt: existingTr?.createdAt || new Date().toISOString(),
+      createdBy: existingTr?.createdBy || user?.name || '',
+      ...(activeBranchId ? { branchId: activeBranchId } : {}),
     };
     if (editingId) {
       dispatch({ type: 'UPDATE_TRANSACTION', payload: newTr });
@@ -229,7 +251,7 @@ export function Expenses() {
                 <label className="block text-xs text-muted-foreground mb-1">{t('expenses.account')}</label>
                 <select value={form.accountId} onChange={e => setForm({ ...form, accountId: e.target.value })}
                   className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary bg-background">
-                  {state.data.treasuryAccounts.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+                  {selectableAccounts.map(a => <option key={a.id} value={a.id}>{isRTL ? a.nameAr : a.name} ({formatCurrency(a.balance)})</option>)}
                 </select>
               </div>
               <div>

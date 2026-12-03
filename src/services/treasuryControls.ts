@@ -69,11 +69,34 @@ export function getInvoiceVoucherAllocated(state: AppState, invoiceId: string): 
   );
 }
 
+export const TREASURY_OUTFLOW_TYPES = new Set([
+  'expense',
+  'transfer_out',
+  'tax',
+  'drawing',
+]);
+
+export const TREASURY_INFLOW_TYPES = new Set([
+  'income',
+  'transfer_in',
+  'opening_balance',
+  'loan',
+]);
+
+export function isTreasuryOutflow(type: string): boolean {
+  return TREASURY_OUTFLOW_TYPES.has(type);
+}
+
+export function getTreasurySignedDelta(type: string, amount: number): number {
+  const safeAmount = Number(amount) || 0;
+  return isTreasuryOutflow(type) ? -safeAmount : safeAmount;
+}
+
 export function getInvoiceEffectiveRemaining(
   state: AppState,
   invoice: Pick<SaleInvoice | PurchaseInvoice, 'id' | 'total' | 'paid'> & { previousBalance?: number },
 ): number {
-  const due = invoice.total + (invoice.previousBalance || 0);
+  const due = invoice.total;
   return round2(Math.max(0, due - invoice.paid - getInvoiceVoucherAllocated(state, invoice.id)));
 }
 

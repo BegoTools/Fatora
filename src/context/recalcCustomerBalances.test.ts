@@ -282,15 +282,16 @@ describe('sale payment ledger synchronization', () => {
     expect(deleted).toBe(edited);
   });
 
-  it('records a credit-sale down payment and caps it at the current invoice plus previous balance', () => {
+  it('records a credit-sale down payment and caps it at the current invoice without adding previous balance', () => {
     const invoice: SaleInvoice = {
-      id: 'sale-credit-1', invoiceNumber: 'INV-credit-1', customerId: null, customerName: 'Walk-in', items: [],
-      subtotal: 100, discount: 0, total: 100, paid: 40, remaining: 60, previousBalance: 0,
+      id: 'sale-credit-1', invoiceNumber: 'INV-credit-1', customerId: 'c-credit', customerName: 'c-credit', items: [],
+      subtotal: 100, discount: 0, total: 100, paid: 40, remaining: 60, previousBalance: 80,
       paymentMethod: 'credit', paymentStatus: 'partial', notes: '', extraCharges: [],
       createdAt: '2026-01-01T00:00:00.000Z', createdBy: 'test',
     };
+    const baseData = getDefaultState();
     const initial = {
-      data: getDefaultState(),
+      data: { ...baseData, customers: [makeCustomer('c-credit')] },
       ui: { currentModule: 'dashboard' as const, sidebarOpen: false, isLoading: false, toast: null },
     } as Parameters<typeof appReducer>[0];
     const added = appReducer(initial, { type: 'ADD_SALE', payload: invoice });
@@ -335,15 +336,21 @@ describe('purchase payment ledger synchronization', () => {
       subtotal: 100, discount: 0, shippingCost: 0, total: 100, paid: 0, remaining: 100,
       paymentStatus: 'unpaid', notes: '', extraCharges: [], createdAt: '2026-01-01T00:00:00.000Z', createdBy: 'test',
     };
+    const baseData = getDefaultState();
     const initial = {
-      data: { ...getDefaultState(), suppliers: [makeSupplier('supplier-1')], items: [makeItem('item-1', 2)] },
+      data: {
+        ...baseData,
+        suppliers: [makeSupplier('supplier-1')],
+        items: [makeItem('item-1', 2)],
+        treasuryAccounts: baseData.treasuryAccounts.map(a => a.type === 'safe' ? { ...a, balance: 500 } : a),
+      },
       ui: { currentModule: 'dashboard' as const, sidebarOpen: false, isLoading: false, toast: null },
     } as Parameters<typeof appReducer>[0];
 
     const added = appReducer(initial, { type: 'ADD_PURCHASE', payload: invoice });
     expect(added.data.items[0].stockQuantity).toBe(7);
     expect(added.data.suppliers[0].balance).toBe(100);
-    expect(added.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(0);
+    expect(added.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(500);
 
     const paid = appReducer(added, {
       type: 'UPDATE_PURCHASE',
@@ -351,7 +358,7 @@ describe('purchase payment ledger synchronization', () => {
     });
     expect(paid.data.items[0].stockQuantity).toBe(7);
     expect(paid.data.suppliers[0].balance).toBe(60);
-    expect(paid.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(-40);
+    expect(paid.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(460);
     expect(paid.data.transactions).toMatchObject([{
       amount: 40, type: 'expense', description: 'Payment to supplier-1 — PO PO-1', referenceNumber: 'PO-1',
     }]);
@@ -362,7 +369,7 @@ describe('purchase payment ledger synchronization', () => {
       payload: { ...paid.data.purchaseInvoices[0], paid: 100, remaining: 0, paymentStatus: 'paid' },
     });
     expect(repaid.data.suppliers[0].balance).toBe(0);
-    expect(repaid.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(-100);
+    expect(repaid.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(400);
     expect(repaid.data.transactions.reduce((sum, transaction) => sum + transaction.amount, 0)).toBe(100);
     expect(repaid.data.transactions).toHaveLength(2);
 
@@ -372,12 +379,12 @@ describe('purchase payment ledger synchronization', () => {
     });
     expect(overpaid.data.purchaseInvoices[0]).toMatchObject({ total: 100, paid: 100, remaining: 0, paymentStatus: 'paid' });
     expect(overpaid.data.suppliers[0].balance).toBe(0);
-    expect(overpaid.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(-100);
+    expect(overpaid.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(400);
   });
 
   it('derives purchase lines and totals from trusted supplier and item cards', () => {
     const initial = {
-      data: { ...getDefaultState(), suppliers: [makeSupplier('supplier-normalized')], items: [makeItem('item-purchase', 0)], treasuryAccounts: [{ id: 'safe-normalized', name: 'Safe', nameAr: 'خزنة', type: 'safe', balance: 0, isActive: true, createdAt: '2026-01-01T00:00:00.000Z' }] },
+      data: { ...getDefaultState(), suppliers: [makeSupplier('supplier-normalized')], items: [makeItem('item-purchase', 0)], treasuryAccounts: [{ id: 'safe-normalized', name: 'Safe', nameAr: 'خزنة', type: 'safe', balance: 500, isActive: true, createdAt: '2026-01-01T00:00:00.000Z' }] },
       ui: { currentModule: 'dashboard' as const, sidebarOpen: false, isLoading: false, toast: null },
     } as Parameters<typeof appReducer>[0];
     const invoice: PurchaseInvoice = {
@@ -486,19 +493,23 @@ describe('employee advance ledger synchronization', () => {
       id: 'advance-1', employeeId: 'employee-1', employeeName: 'Employee', date: '2026-01-01',
       amount: 100, reason: 'test', repaidAmount: 0, status: 'pending', notes: '', createdAt: '2026-01-01T00:00:00.000Z',
     };
+    const baseAdv = getDefaultState();
     const initial = {
-      data: getDefaultState(),
+      data: {
+        ...baseAdv,
+        treasuryAccounts: baseAdv.treasuryAccounts.map(a => a.type === 'safe' ? { ...a, balance: 500 } : a),
+      },
       ui: { currentModule: 'dashboard' as const, sidebarOpen: false, isLoading: false, toast: null },
     } as Parameters<typeof appReducer>[0];
 
     const added = appReducer(initial, { type: 'ADD_EMPLOYEE_ADVANCE', payload: advance });
-    expect(added.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(-100);
+    expect(added.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(400);
     expect(added.data.transactions).toMatchObject([{ type: 'expense', amount: 100, description: 'Advance to Employee' }]);
 
     const partiallyRepaid = appReducer(added, {
       type: 'UPDATE_EMPLOYEE_ADVANCE', payload: { ...advance, repaidAmount: 40, status: 'partial' },
     });
-    expect(partiallyRepaid.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(-60);
+    expect(partiallyRepaid.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(440);
     expect(partiallyRepaid.data.transactions).toMatchObject([
       { type: 'expense', amount: 100, description: 'Advance to Employee' },
       { type: 'income', amount: 40, description: 'Advance Repayment from Employee' },
@@ -509,12 +520,12 @@ describe('employee advance ledger synchronization', () => {
       type: 'UPDATE_EMPLOYEE_ADVANCE', payload: { ...advance, amount: 80, repaidAmount: 100, status: 'partial' },
     });
     expect(clamped.data.employeeAdvances[0]).toMatchObject({ amount: 80, repaidAmount: 80, status: 'repaid' });
-    expect(clamped.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(0);
+    expect(clamped.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(500);
     expect(clamped.data.transactions).toMatchObject([{ type: 'expense', amount: 80 }, { type: 'income', amount: 80 }]);
 
     const deleted = appReducer(clamped, { type: 'DELETE_EMPLOYEE_ADVANCE', payload: advance.id });
     expect(deleted.data.employeeAdvances).toHaveLength(0);
-    expect(deleted.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(0);
+    expect(deleted.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(500);
     expect(deleted.data.transactions).toHaveLength(0);
   });
 });
@@ -526,30 +537,38 @@ describe('payroll ledger synchronization', () => {
       baseSalary: 100, commission: 0, bonus: 0, deductions: 0, socialInsurance: 0, netSalary: 100,
       status: 'draft', createdAt: '2026-01-01T00:00:00.000Z',
     };
+    const basePay = getDefaultState();
     const initial = {
-      data: getDefaultState(),
+      data: {
+        ...basePay,
+        treasuryAccounts: basePay.treasuryAccounts.map(a => a.type === 'safe' ? { ...a, balance: 500 } : a),
+      },
       ui: { currentModule: 'dashboard' as const, sidebarOpen: false, isLoading: false, toast: null },
     } as Parameters<typeof appReducer>[0];
     const added = appReducer(initial, { type: 'ADD_PAYROLL', payload: payroll });
     const paid = appReducer(added, { type: 'UPDATE_PAYROLL', payload: { ...payroll, status: 'paid' } });
-    expect(paid.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(-100);
+    expect(paid.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(400);
     expect(paid.data.transactions).toMatchObject([{ type: 'expense', amount: 100, description: 'Payroll for Employee (January 2026)' }]);
 
     const corrected = appReducer(paid, { type: 'UPDATE_PAYROLL', payload: { ...payroll, netSalary: 80, status: 'paid' } });
-    expect(corrected.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(-80);
+    expect(corrected.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(420);
     expect(corrected.data.transactions).toMatchObject([{ type: 'expense', amount: 80, referenceNumber: 'payroll-1' }]);
     expect(corrected.data.transactions).toHaveLength(1);
 
     const reversedStatus = appReducer(corrected, { type: 'UPDATE_PAYROLL', payload: { ...payroll, netSalary: 80, status: 'approved' } });
-    expect(reversedStatus.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(0);
+    expect(reversedStatus.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(500);
     expect(reversedStatus.data.transactions).toHaveLength(0);
   });
 });
 
 describe('treasury transaction validation', () => {
   it('rejects non-positive or orphaned transactions and derives the account name from the account card', () => {
+    const baseTx = getDefaultState();
     const initial = {
-      data: getDefaultState(),
+      data: {
+        ...baseTx,
+        treasuryAccounts: baseTx.treasuryAccounts.map(a => a.type === 'safe' ? { ...a, balance: 500 } : a),
+      },
       ui: { currentModule: 'dashboard' as const, sidebarOpen: false, isLoading: false, toast: null },
     } as Parameters<typeof appReducer>[0];
     const invalidAmount: Transaction = {
@@ -562,7 +581,7 @@ describe('treasury transaction validation', () => {
 
     const valid: Transaction = { ...invalidAmount, id: 'valid', amount: 20 };
     const added = appReducer(initial, { type: 'ADD_TRANSACTION', payload: valid });
-    expect(added.data.treasuryAccounts.find(account => account.id === 'acc-1')?.balance).toBe(-20);
+    expect(added.data.treasuryAccounts.find(account => account.id === 'acc-1')?.balance).toBe(480);
     expect(added.data.transactions).toMatchObject([{ accountName: 'Main Safe', amount: 20 }]);
     expect(appReducer(added, { type: 'UPDATE_TRANSACTION', payload: { ...valid, amount: 0 } })).toBe(added);
   });

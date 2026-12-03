@@ -38,9 +38,12 @@ export interface PreUpdatePosDraft extends SuspendedSale {
   collectAmount?: string;
 }
 
-const LEGACY_SUSPENDED_KEY = 'easy-store.pos.suspended-sales.v1';
-const SCOPED_SUSPENDED_PREFIX = 'easy-store.pos.suspended-sales.v2';
-const PRE_UPDATE_DRAFT_PREFIX = 'easy-store.pos.pre-update-draft.v1';
+const LEGACY_SUSPENDED_KEY = 'fatora.pos.suspended-sales.v1';
+const SCOPED_SUSPENDED_PREFIX = 'fatora.pos.suspended-sales.v2';
+const PRE_UPDATE_DRAFT_PREFIX = 'fatora.pos.pre-update-draft.v1';
+const OLD_LEGACY_SUSPENDED_KEY = 'easy-store.pos.suspended-sales.v1';
+const OLD_SCOPED_SUSPENDED_PREFIX = 'easy-store.pos.suspended-sales.v2';
+const OLD_PRE_UPDATE_DRAFT_PREFIX = 'easy-store.pos.pre-update-draft.v1';
 
 function scopeSuffix(scope?: PosSessionScope): string {
   const team = (scope?.teamId || 'local').trim() || 'local';
@@ -104,6 +107,15 @@ export function readSuspendedSales(
     const scopedRaw = storage.getItem(key);
     if (scopedRaw !== null) {
       return parseSuspendedArray(scopedRaw);
+    }
+    const oldScopedKey = `${OLD_SCOPED_SUSPENDED_PREFIX}:${scopeSuffix(scope)}`;
+    const oldScopedRaw = storage.getItem(oldScopedKey);
+    if (oldScopedRaw !== null) {
+      return parseSuspendedArray(oldScopedRaw);
+    }
+    const oldLegacyRaw = storage.getItem(OLD_LEGACY_SUSPENDED_KEY);
+    if (oldLegacyRaw !== null) {
+      return parseSuspendedArray(oldLegacyRaw);
     }
     if (key !== LEGACY_SUSPENDED_KEY) {
       return parseSuspendedArray(storage.getItem(LEGACY_SUSPENDED_KEY));
@@ -223,9 +235,10 @@ export async function readPreUpdatePosDraft(
   },
 ): Promise<PreUpdatePosDraft | null> {
   const key = getPreUpdateDraftKey(scope);
+  const legacyKey = `${OLD_PRE_UPDATE_DRAFT_PREFIX}:${scopeSuffix(scope)}`;
   const readIdbFn = options?.readIdb ?? idbGet;
   try {
-    const fromIdb = await readIdbFn<PreUpdatePosDraft>(key, false);
+    const fromIdb = (await readIdbFn<PreUpdatePosDraft>(key, false)) ?? (await readIdbFn<PreUpdatePosDraft>(legacyKey, false));
     if (fromIdb && validatePreUpdateDraft(fromIdb)) {
       return fromIdb;
     }
@@ -235,7 +248,7 @@ export async function readPreUpdatePosDraft(
   const storage = options?.storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
   if (!storage) return null;
   try {
-    const raw = storage.getItem(key);
+    const raw = storage.getItem(key) ?? storage.getItem(legacyKey);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as PreUpdatePosDraft;
     return validatePreUpdateDraft(parsed) ? parsed : null;

@@ -17,6 +17,7 @@ export class GeminiProvider extends GatewayAIProvider {
 
   static clearApiKey(): void {
     try {
+      localStorage.removeItem('fatora_gemini_key');
       localStorage.removeItem('easy_store_gemini_key');
     } catch {
       /* ignore */

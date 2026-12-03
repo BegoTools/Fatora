@@ -8,6 +8,7 @@ import { useAuth } from '@/context/AuthContext';
 import { generateId } from '@/db';
 import * as authService from '@/services/auth';
 import { isTreasuryAccountLocked } from '@/services/treasuryControls';
+import { round2 } from '@/lib/money';
 import type { Employee, AttendanceRecord, PayrollRecord, EmployeeAdvance, User, UserRole } from '@/types';
 
 export function HR() {
@@ -209,23 +210,28 @@ export function HR() {
   const handleGeneratePayroll = () => {
     const monthPrefix = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
     const insuranceRate = Math.max(0, Number(state.data.company.socialInsuranceRate ?? 8));
-    const commissionBasis = state.data.company.commissionBasis ?? 'salary';
+    const commissionBasis = state.data.company.commissionBasis ?? 'sales';
     employees.forEach(emp => {
       const existing = payrollRecords.find(p => p.employeeId === emp.id && p.month === monthNames[selectedMonth] && p.year === selectedYear);
       if (!existing && emp.isActive) {
         const baseSalary = emp.salary || 0;
         const commissionRate = emp.commissionRate || 0;
-        const commissionBase = commissionBasis === 'sales'
-          ? state.data.salesInvoices
-              .filter(inv =>
-                (inv.lifecycleStatus || 'posted') === 'posted' &&
-                (inv.postedAt || inv.createdAt).startsWith(monthPrefix) &&
-                ((emp.userId && inv.createdById === emp.userId) || inv.createdById === emp.id || inv.createdBy === emp.name || inv.createdBy === emp.nameAr),
-              )
-              .reduce((sum, inv) => sum + inv.total, 0)
-          : baseSalary;
-        const commission = Math.round(commissionBase * (commissionRate / 100));
-        const socialInsurance = Math.round(baseSalary * (insuranceRate / 100));
+        const isEmpSale = (doc: { createdById?: string; createdBy?: string }) =>
+          (emp.userId && doc.createdById === emp.userId) || doc.createdById === emp.id || doc.createdBy === emp.name || doc.createdBy === emp.nameAr;
+        let commissionBase = baseSalary;
+        if (commissionBasis === 'sales') {
+          const empSales = (state.data.salesInvoices || []).filter(
+            inv => (inv.lifecycleStatus || 'posted') === 'posted' && (inv.postedAt || inv.createdAt).startsWith(monthPrefix) && isEmpSale(inv),
+          );
+          const empSaleIds = new Set(empSales.map(s => s.id));
+          const grossSales = empSales.reduce((sum, inv) => sum + Math.max(0, (inv.total || 0) - (inv.taxAmount || 0)), 0);
+          const empReturns = (state.data.returns || [])
+            .filter(r => r.createdAt.startsWith(monthPrefix) && (isEmpSale(r) || (r.originalInvoiceId && empSaleIds.has(r.originalInvoiceId))))
+            .reduce((sum, r) => sum + Math.max(0, (r.total || 0) - (r.taxAmount || 0)), 0);
+          commissionBase = Math.max(0, round2(grossSales - empReturns));
+        }
+        const commission = round2(commissionBase * (commissionRate / 100));
+        const socialInsurance = round2(baseSalary * (insuranceRate / 100));
 
         const safeAttendance = attendanceRecords || [];
         const absentDays = safeAttendance.filter(
@@ -233,20 +239,35 @@ export function HR() {
                a.date.startsWith(monthPrefix) &&
                a.status === 'absent'
         ).length;
-        const deductions = Math.round(absentDays * (baseSalary / 30));
+        const deductions = round2(absentDays * (baseSalary / 30));
 
-        const netSalary = baseSalary + commission - socialInsurance - deductions;
+        const openAdvance = round2(
+          (state.data.employeeAdvances || [])
+            .filter(a => a.employeeId === emp.id && a.status !== 'repaid')
+            .reduce((s, a) => s + Math.max(0, (a.amount || 0) - (a.repaidAmount || 0)), 0),
+        );
+        const maxDeductible = round2(Math.max(0, baseSalary + commission - socialInsurance - deductions));
+        const advanceDeduction = round2(Math.min(openAdvance, maxDeductible));
+        const netSalary = round2(Math.max(0, baseSalary + commission - socialInsurance - deductions - advanceDeduction));
 
         const record: PayrollRecord = {
           id: generateId('pay'), employeeId: emp.id, employeeName: isRTL ? emp.nameAr : emp.name,
           month: monthNames[selectedMonth], year: selectedYear,
-          baseSalary, commission, bonus: 0, deductions, socialInsurance, netSalary,
+          baseSalary, commission, bonus: 0, deductions, advanceDeduction, socialInsurance, netSalary,
           status: 'draft', createdAt: new Date().toISOString(),
         };
         dispatch({ type: 'ADD_PAYROLL', payload: record });
       }
     });
     toast.success(t('notifications.itemAdded'));
+  };
+
+  const handleUpdatePayrollField = (pay: PayrollRecord, patch: Partial<Pick<PayrollRecord, 'bonus' | 'advanceDeduction'>>) => {
+    if (pay.status === 'paid') return;
+    const bonus = round2(Math.max(0, patch.bonus ?? pay.bonus ?? 0));
+    const advanceDeduction = round2(Math.max(0, patch.advanceDeduction ?? pay.advanceDeduction ?? 0));
+    const netSalary = round2(Math.max(0, pay.baseSalary + pay.commission + bonus - pay.deductions - pay.socialInsurance - advanceDeduction));
+    dispatch({ type: 'UPDATE_PAYROLL', payload: { ...pay, bonus, advanceDeduction, netSalary } });
   };
 
   const handleApprovePayroll = (id: string) => {
@@ -460,7 +481,9 @@ export function HR() {
                 <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{t('hr.employeeName')}</th>
                 <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{t('hr.baseSalary')}</th>
                 <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{t('hr.commission')}</th>
+                <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{isRTL ? 'المكافأة' : 'Bonus'}</th>
                 <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{t('hr.deductions')}</th>
+                <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{isRTL ? 'خصم سلف' : 'Advance Ded.'}</th>
                 <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{t('hr.socialInsurance')}</th>
                 <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{t('hr.netSalary')}</th>
                 <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.status')}</th>
@@ -472,7 +495,35 @@ export function HR() {
                     <td className="px-4 py-3 font-medium text-foreground">{pay.employeeName}</td>
                     <td className="px-4 py-3 font-mono">{formatCurrency(pay.baseSalary)}</td>
                     <td className="px-4 py-3 font-mono text-emerald-600 dark:text-emerald-400">+{formatCurrency(pay.commission)}</td>
+                    <td className="px-4 py-3">
+                      {pay.status === 'paid' ? (
+                        <span className="font-mono text-emerald-600">+{formatCurrency(pay.bonus || 0)}</span>
+                      ) : (
+                        <input
+                          type="number"
+                          min={0}
+                          step="1"
+                          value={pay.bonus || 0}
+                          onChange={e => handleUpdatePayrollField(pay, { bonus: Number(e.target.value) })}
+                          className="w-20 px-2 py-1 border border-border rounded text-xs font-mono bg-background"
+                        />
+                      )}
+                    </td>
                     <td className="px-4 py-3 font-mono text-red-600 dark:text-red-400">-{formatCurrency(pay.deductions)}</td>
+                    <td className="px-4 py-3">
+                      {pay.status === 'paid' ? (
+                        <span className="font-mono text-amber-600">-{formatCurrency(pay.advanceDeduction || 0)}</span>
+                      ) : (
+                        <input
+                          type="number"
+                          min={0}
+                          step="1"
+                          value={pay.advanceDeduction || 0}
+                          onChange={e => handleUpdatePayrollField(pay, { advanceDeduction: Number(e.target.value) })}
+                          className="w-20 px-2 py-1 border border-border rounded text-xs font-mono bg-background"
+                        />
+                      )}
+                    </td>
                     <td className="px-4 py-3 font-mono text-amber-600 dark:text-amber-400">-{formatCurrency(pay.socialInsurance)}</td>
                     <td className="px-4 py-3 font-mono font-bold text-primary">{formatCurrency(pay.netSalary)}</td>
                     <td className="px-4 py-3"><span className={`text-xs px-2 py-0.5 rounded-full ${pay.status === 'paid' ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400' : pay.status === 'approved' ? 'bg-primary/10 text-primary' : 'bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400'}`}>{t(`hr.${pay.status}`)}</span></td>

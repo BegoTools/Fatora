@@ -8,8 +8,9 @@ import { MaintenanceView } from '@/components/maintenance/MaintenanceView';
 import { exportTableReport } from '@/services/exportReports';
 import { inDateRange, isPosted, formatChartAmount } from '@/services/reporting';
 import type { PrintableReport } from '@/services/reportPrint';
-import { generateIncomeStatement } from '@/services/financials';
+import { generateIncomeStatement, generateTrialBalance, generateBalanceSheet, generateVatSummary } from '@/services/financials';
 import { printReport } from '@/services/reportPrint';
+import { round2 } from '@/lib/money';
 
 const COLORS = ['#00355f', '#059669', '#D97706', '#DC2626', '#6366F1', '#8B5CF6'];
 
@@ -17,24 +18,64 @@ export function Reports() {
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
   const { state } = useApp();
-  const { salesInvoices, items, purchaseInvoices, employees, payrollRecords } = state.data;
+  const { salesInvoices, items, purchaseInvoices, employees, payrollRecords, returns = [], exchanges = [], transactions, activeBranchId, journalEntries = [] } = state.data;
 
   const [reportType, setReportType] = useState<'sales' | 'inventory' | 'financial' | 'hr' | 'maintenance'>('sales');
+  const [financialSubTab, setFinancialSubTab] = useState<'pnl' | 'trial_balance' | 'balance_sheet' | 'journal' | 'vat'>('pnl');
+  const [journalSearch, setJournalSearch] = useState('');
   const currentYear = new Date().getFullYear();
   const [dateFrom, setDateFrom] = useState(`${currentYear}-01-01`);
   const [dateTo, setDateTo] = useState(`${currentYear}-12-31`);
 
   const formatCurrency = (val: number) => `${val.toLocaleString()} ${state.data.company.currencySymbol}`;
 
-  // Filter by date range
-  const filteredSales = salesInvoices.filter(s => isPosted(s) && inDateRange(s.createdAt, dateFrom, dateTo));
-  const filteredPurchases = purchaseInvoices.filter(p => isPosted(p) && inDateRange(p.createdAt, dateFrom, dateTo));
-  const incomeStatement = useMemo(
-    () => generateIncomeStatement(state.data, dateFrom, `${dateTo}T23:59:59.999Z`),
-    [state.data, dateFrom, dateTo],
-  );
+  const branchScopedState = useMemo(() => {
+    if (!activeBranchId) return state.data;
+    const inB = <T extends { branchId?: string }>(row: T) => !row.branchId || row.branchId === activeBranchId;
+    return {
+      ...state.data,
+      salesInvoices: salesInvoices.filter(inB),
+      purchaseInvoices: purchaseInvoices.filter(inB),
+      returns: returns.filter(inB),
+      exchanges: exchanges.filter(inB),
+      transactions: transactions.filter(inB),
+    };
+  }, [state.data, activeBranchId, salesInvoices, purchaseInvoices, returns, exchanges, transactions]);
 
-  const unpostedCount = salesInvoices.filter(s => !isPosted(s) && s.lifecycleStatus !== 'reversed' && inDateRange(s.createdAt, dateFrom, dateTo)).length;
+  const branchSales = branchScopedState.salesInvoices;
+  const branchPurchases = branchScopedState.purchaseInvoices;
+  const branchReturns = branchScopedState.returns;
+  const branchExchanges = branchScopedState.exchanges;
+
+  // Filter by date range using posting date where available
+  const filteredSales = branchSales.filter(s => isPosted(s) && inDateRange(s.postedAt || s.createdAt, dateFrom, dateTo));
+  const filteredPurchases = branchPurchases.filter(p => isPosted(p) && inDateRange(p.postedAt || p.createdAt, dateFrom, dateTo));
+  const incomeStatement = useMemo(
+    () => generateIncomeStatement(branchScopedState, dateFrom, `${dateTo}T23:59:59.999Z`),
+    [branchScopedState, dateFrom, dateTo],
+  );
+  const trialBalance = useMemo(
+    () => generateTrialBalance(branchScopedState, dateFrom, dateTo),
+    [branchScopedState, dateFrom, dateTo],
+  );
+  const balanceSheet = useMemo(
+    () => generateBalanceSheet(branchScopedState, dateTo),
+    [branchScopedState, dateTo],
+  );
+  const vatSummary = useMemo(
+    () => generateVatSummary(branchScopedState, dateFrom, dateTo),
+    [branchScopedState, dateFrom, dateTo],
+  );
+  const filteredJournals = useMemo(() => {
+    const q = journalSearch.trim().toLowerCase();
+    return journalEntries
+      .filter(j => inDateRange(j.date, dateFrom, dateTo))
+      .filter(j => !q || j.entryNumber.toLowerCase().includes(q) || j.description.toLowerCase().includes(q) || j.lines.some(l => l.accountName.toLowerCase().includes(q) || (l.accountNameAr || '').toLowerCase().includes(q)))
+      .slice()
+      .sort((a, b) => b.date.localeCompare(a.date));
+  }, [journalEntries, dateFrom, dateTo, journalSearch]);
+
+  const unpostedCount = branchSales.filter(s => !isPosted(s) && s.lifecycleStatus !== 'reversed' && inDateRange(s.createdAt, dateFrom, dateTo)).length;
   const validRange = !!dateFrom && !!dateTo && dateFrom <= dateTo;
   // Group both series into the same calendar periods, including ranges spanning years.
   const salesByMonth = useMemo(() => {
@@ -47,29 +88,37 @@ export function Reports() {
       const monthEnd = new Date(cursor.getTime() - 1).toISOString().slice(0, 10);
       const from = dateFrom > monthStart ? dateFrom : monthStart;
       const to = dateTo < monthEnd ? dateTo : monthEnd;
-      const report = generateIncomeStatement(state.data, from, `${to}T23:59:59.999Z`);
+      const report = generateIncomeStatement(branchScopedState, from, `${to}T23:59:59.999Z`);
       result.push({
         name: new Date(`${monthStart}T00:00:00Z`).toLocaleDateString(i18n.language, { month: 'short', ...(dateFrom.slice(0, 4) !== dateTo.slice(0, 4) ? { year: 'numeric' } : {}), timeZone: 'UTC' }),
         sales: report.totalSalesRevenue,
-        purchases: state.data.purchaseInvoices.filter(p => isPosted(p) && inDateRange(p.createdAt, from, to)).reduce((sum, p) => sum + p.total, 0),
+        purchases: branchPurchases.filter(p => isPosted(p) && inDateRange(p.postedAt || p.createdAt, from, to)).reduce((sum, p) => sum + p.total, 0),
       });
     }
     return result;
-  }, [dateFrom, dateTo, state.data, i18n.language]);
+  }, [dateFrom, dateTo, branchScopedState, branchPurchases, i18n.language]);
 
-  // Top selling items
+  // Top selling items (net of returns and exchanges)
   const itemSalesMap: Record<string, { name: string; nameAr: string; quantity: number; revenue: number }> = {};
-  filteredSales.forEach(inv => {
-    inv.items.forEach(item => {
-      if (!itemSalesMap[item.itemId]) {
-        const fullItem = items.find(i => i.id === item.itemId);
-        itemSalesMap[item.itemId] = { name: fullItem?.name || item.itemName, nameAr: fullItem?.nameAr || '', quantity: 0, revenue: 0 };
-      }
-      itemSalesMap[item.itemId].quantity += item.quantity;
-      itemSalesMap[item.itemId].revenue += item.total;
+  const addTopLine = (itemId: string, itemName: string, qtyDelta: number, revDelta: number) => {
+    if (!itemSalesMap[itemId]) {
+      const fullItem = items.find(i => i.id === itemId);
+      itemSalesMap[itemId] = { name: fullItem?.name || itemName, nameAr: fullItem?.nameAr || '', quantity: 0, revenue: 0 };
+    }
+    itemSalesMap[itemId].quantity = round2(itemSalesMap[itemId].quantity + qtyDelta);
+    itemSalesMap[itemId].revenue = round2(itemSalesMap[itemId].revenue + revDelta);
+  };
+  filteredSales.forEach(inv => inv.items.forEach(item => addTopLine(item.itemId, item.itemName, item.quantity, item.total)));
+  branchReturns
+    .filter(r => inDateRange(r.createdAt, dateFrom, dateTo))
+    .forEach(r => r.items.forEach(item => addTopLine(item.itemId, item.itemName, -item.quantity, -item.total)));
+  branchExchanges
+    .filter(ex => inDateRange(ex.createdAt, dateFrom, dateTo))
+    .forEach(ex => {
+      ex.returnedItems.forEach(item => addTopLine(item.itemId, item.itemName, -item.quantity, -item.total));
+      ex.newItems.forEach(item => addTopLine(item.itemId, item.itemName, item.quantity, item.total));
     });
-  });
-  const topItems = Object.values(itemSalesMap).sort((a, b) => b.revenue - a.revenue).slice(0, 5);
+  const topItems = Object.values(itemSalesMap).filter(i => i.quantity > 0 || i.revenue > 0).sort((a, b) => b.revenue - a.revenue).slice(0, 5);
 
   // Inventory summary
   const inventoryValue = items.reduce((sum, i) => sum + (i.averageCost ?? i.purchasePrice) * i.stockQuantity, 0);
@@ -109,11 +158,65 @@ export function Reports() {
     if (reportType === 'inventory') return { ...common, title: t('reports.stockReport'),
       columns: [t('common.name'), t('common.quantity'), t('inventory.fields.purchasePrice'), t('inventory.fields.salePrice'), t('common.inventoryValue')],
       rows: items.map(item => [isRTL ? item.nameAr || item.name : item.name, item.stockQuantity, item.averageCost ?? item.purchasePrice, item.salePrice, Math.round((item.averageCost ?? item.purchasePrice) * item.stockQuantity * 100) / 100]) };
-    if (reportType === 'financial') return { ...common, title: t('reports.incomeStatement'), columns: [t('common.description'), amount], rows: [
-      [t('common.revenue'), incomeStatement.totalSalesRevenue], [t('common.costOfGoods'), incomeStatement.costOfGoodsSold],
-      [t('common.grossProfit'), incomeStatement.grossProfit], [t('common.operatingExpenses'), incomeStatement.totalOperatingExpenses],
-      [isRTL ? 'الإهلاك' : 'Depreciation', incomeStatement.assetDepreciationExpense], [t('common.netIncome'), incomeStatement.netProfit],
-    ] };
+    if (reportType === 'financial') {
+      if (financialSubTab === 'trial_balance') {
+        return {
+          ...common,
+          title: isRTL ? 'ميزان المراجعة' : 'Trial Balance',
+          columns: [isRTL ? 'الحساب' : 'Account', isRTL ? 'النوع' : 'Type', isRTL ? 'مدين' : 'Debit', isRTL ? 'دائن' : 'Credit', isRTL ? 'الصافي' : 'Net'],
+          rows: trialBalance.map(r => [isRTL ? r.accountNameAr : r.accountName, r.accountType, r.debit, r.credit, r.netBalance]),
+        };
+      }
+      if (financialSubTab === 'balance_sheet') {
+        return {
+          ...common,
+          title: isRTL ? 'المركز المالي (الميزانية العمومية)' : 'Balance Sheet',
+          columns: [isRTL ? 'القسم / الحساب' : 'Section / Account', amount],
+          rows: [
+            ...balanceSheet.assets.map(a => [`[${isRTL ? 'أصول' : 'Asset'}] ${isRTL ? a.accountNameAr : a.accountName}`, a.netBalance]),
+            [isRTL ? 'إجمالي الأصول' : 'Total Assets', balanceSheet.totalAssets],
+            ...balanceSheet.liabilities.map(l => [`[${isRTL ? 'التزامات' : 'Liability'}] ${isRTL ? l.accountNameAr : l.accountName}`, -l.netBalance]),
+            [isRTL ? 'إجمالي الالتزامات' : 'Total Liabilities', balanceSheet.totalLiabilities],
+            ...balanceSheet.equity.map(eq => [`[${isRTL ? 'حقوق ملكية' : 'Equity'}] ${isRTL ? eq.accountNameAr : eq.accountName}`, -eq.netBalance]),
+            [isRTL ? 'صافي ربح الفترة' : 'Net Income', balanceSheet.netIncome],
+            [isRTL ? 'إجمالي الالتزامات وحقوق الملكية' : 'Total Liabilities & Equity', balanceSheet.totalLiabilitiesAndEquity],
+          ],
+        };
+      }
+      if (financialSubTab === 'vat') {
+        return {
+          ...common,
+          title: isRTL ? 'ملخص ضريبة القيمة المضافة' : 'VAT Summary',
+          columns: [t('common.description'), amount],
+          rows: [
+            [isRTL ? 'ضريبة مخرجات المبيعات' : 'Output VAT (Sales)', vatSummary.outputVatSales],
+            [isRTL ? 'ضريبة مردودات وعكس المبيعات' : 'Output VAT Reversals & Returns', -vatSummary.outputVatReturnsAndReversals],
+            [isRTL ? 'صافي ضريبة المخرجات' : 'Net Output VAT', vatSummary.netOutputVat],
+            [isRTL ? 'ضريبة مدخلات المشتريات' : 'Input VAT (Purchases)', vatSummary.inputVatPurchases],
+            [isRTL ? 'عكس ضريبة المشتريات' : 'Input VAT Reversals', -vatSummary.inputVatReversals],
+            [isRTL ? 'صافي ضريبة المدخلات' : 'Net Input VAT', vatSummary.netInputVat],
+            [isRTL ? 'صافي الضريبة المستحقة (المخرجات - المدخلات)' : 'Net VAT Payable', vatSummary.netVatPayable],
+          ],
+        };
+      }
+      if (financialSubTab === 'journal') {
+        return {
+          ...common,
+          title: isRTL ? 'دفتر اليومية العام' : 'General Journal Ledger',
+          columns: [isRTL ? 'رقم القيد' : 'Entry #', t('common.date'), t('common.description'), isRTL ? 'مدين' : 'Debit', isRTL ? 'دائن' : 'Credit'],
+          rows: filteredJournals.map(j => [j.entryNumber, j.date, j.description, j.totalDebit, j.totalCredit]),
+        };
+      }
+      return { ...common, title: t('reports.incomeStatement'), columns: [t('common.description'), amount], rows: [
+        [t('common.revenue'), incomeStatement.totalSalesRevenue],
+        [t('common.costOfGoods'), incomeStatement.costOfGoodsSold],
+        [t('common.grossProfit'), incomeStatement.grossProfit],
+        [isRTL ? 'إيرادات تشغيلية أخرى' : 'Other Operating Income', incomeStatement.otherOperatingIncome || 0],
+        [t('common.operatingExpenses'), incomeStatement.totalOperatingExpenses],
+        [isRTL ? 'الإهلاك' : 'Depreciation', incomeStatement.assetDepreciationExpense],
+        [t('common.netIncome'), incomeStatement.netProfit],
+      ] };
+    }
     if (reportType === 'hr') return { ...common, title: t('reports.payrollReport'),
       columns: [t('common.name'), isRTL ? 'الشهر' : 'Month', isRTL ? 'السنة' : 'Year', amount, t('common.status')],
       rows: payrollRecords.filter(payrollPeriodMatches).map(p => [p.employeeName, p.month, p.year, p.netSalary, p.status]) };
@@ -294,34 +397,181 @@ export function Reports() {
       {/* Financial Report */}
       {reportType === 'financial' && (
         <div className="space-y-4">
-          <div className="bg-card rounded-xl border border-border p-5">
-            <h3 className="text-base font-semibold text-foreground mb-4">{t('reports.incomeStatement')}</h3>
-            <div className="space-y-2 max-w-md">
-              <div className={`flex justify-between text-sm ${isRTL ? 'flex-row-reverse' : ''}`}>
-                <span className="text-muted-foreground">{t('common.revenue')}</span>
-                <span className="font-mono font-medium">{formatCurrency(incomeStatement.totalSalesRevenue)}</span>
-              </div>
-              <div className={`flex justify-between text-sm ${isRTL ? 'flex-row-reverse' : ''}`}>
-                <span className="text-muted-foreground">{t('common.costOfGoods')}</span>
-                <span className="font-mono text-red-600 dark:text-red-400">-{formatCurrency(incomeStatement.costOfGoodsSold)}</span>
-              </div>
-              <div className={`flex justify-between text-sm border-t border-border pt-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                <span className="font-medium text-foreground">{t('common.grossProfit')}</span>
-                <span className="font-mono font-medium text-emerald-600 dark:text-emerald-400">{formatCurrency(incomeStatement.grossProfit)}</span>
-              </div>
-              <div className={`flex justify-between text-sm ${isRTL ? 'flex-row-reverse' : ''}`}>
-                <span className="text-muted-foreground">{t('common.operatingExpenses')}</span>
-                <span className="font-mono text-red-600 dark:text-red-400">-{formatCurrency(incomeStatement.totalOperatingExpenses)}</span>
-              </div>
-              <div className="flex justify-between text-sm"><span>{isRTL ? 'الإهلاك' : 'Depreciation'}</span><span className="font-mono">-{formatCurrency(incomeStatement.assetDepreciationExpense)}</span></div>
-              <div className={`flex justify-between text-base font-bold border-t border-foreground/20 pt-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                <span className="text-foreground">{t('common.netIncome')}</span>
-                <span className="font-mono text-emerald-600 dark:text-emerald-400">{formatCurrency(
-                  incomeStatement.netProfit
-                )}</span>
+          <div className={`bg-card rounded-xl border border-border p-1 inline-flex flex-wrap gap-1 ${isRTL ? 'flex-row-reverse' : ''}`}>
+            {([
+              { id: 'pnl', label: t('reports.incomeStatement') },
+              { id: 'trial_balance', label: isRTL ? 'ميزان المراجعة' : 'Trial Balance' },
+              { id: 'balance_sheet', label: isRTL ? 'المركز المالي' : 'Balance Sheet' },
+              { id: 'journal', label: isRTL ? 'دفتر اليومية' : 'Journal Ledger' },
+              { id: 'vat', label: isRTL ? 'تقرير الضريبة (VAT)' : 'VAT Summary' },
+            ] as const).map(sub => (
+              <button
+                key={sub.id}
+                onClick={() => setFinancialSubTab(sub.id)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${financialSubTab === sub.id ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-accent'}`}
+              >
+                {sub.label}
+              </button>
+            ))}
+          </div>
+
+          {financialSubTab === 'pnl' && (
+            <div className="bg-card rounded-xl border border-border p-5">
+              <h3 className="text-base font-semibold text-foreground mb-4">{t('reports.incomeStatement')}</h3>
+              <div className="space-y-2 max-w-md">
+                <div className={`flex justify-between text-sm ${isRTL ? 'flex-row-reverse' : ''}`}>
+                  <span className="text-muted-foreground">{t('common.revenue')}</span>
+                  <span className="font-mono font-medium">{formatCurrency(incomeStatement.totalSalesRevenue)}</span>
+                </div>
+                <div className={`flex justify-between text-sm ${isRTL ? 'flex-row-reverse' : ''}`}>
+                  <span className="text-muted-foreground">{t('common.costOfGoods')}</span>
+                  <span className="font-mono text-red-600 dark:text-red-400">-{formatCurrency(incomeStatement.costOfGoodsSold)}</span>
+                </div>
+                <div className={`flex justify-between text-sm border-t border-border pt-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                  <span className="font-medium text-foreground">{t('common.grossProfit')}</span>
+                  <span className="font-mono font-medium text-emerald-600 dark:text-emerald-400">{formatCurrency(incomeStatement.grossProfit)}</span>
+                </div>
+                <div className={`flex justify-between text-sm ${isRTL ? 'flex-row-reverse' : ''}`}>
+                  <span className="text-muted-foreground">{isRTL ? 'إيرادات تشغيلية أخرى (وصيانة)' : 'Other Operating Income'}</span>
+                  <span className="font-mono text-emerald-600 dark:text-emerald-400">+{formatCurrency(incomeStatement.otherOperatingIncome || 0)}</span>
+                </div>
+                <div className={`flex justify-between text-sm ${isRTL ? 'flex-row-reverse' : ''}`}>
+                  <span className="text-muted-foreground">{t('common.operatingExpenses')}</span>
+                  <span className="font-mono text-red-600 dark:text-red-400">-{formatCurrency(incomeStatement.totalOperatingExpenses)}</span>
+                </div>
+                <div className={`flex justify-between text-sm ${isRTL ? 'flex-row-reverse' : ''}`}>
+                  <span className="text-muted-foreground">{isRTL ? 'الإهلاك' : 'Depreciation'}</span>
+                  <span className="font-mono">-{formatCurrency(incomeStatement.assetDepreciationExpense)}</span>
+                </div>
+                <div className={`flex justify-between text-base font-bold border-t border-foreground/20 pt-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                  <span className="text-foreground">{t('common.netIncome')}</span>
+                  <span className="font-mono text-emerald-600 dark:text-emerald-400">{formatCurrency(incomeStatement.netProfit)}</span>
+                </div>
               </div>
             </div>
-          </div>
+          )}
+
+          {financialSubTab === 'trial_balance' && (
+            <div className="bg-card rounded-xl border border-border overflow-hidden">
+              <div className="p-4 border-b border-border flex items-center justify-between">
+                <h3 className="text-base font-semibold text-foreground">{isRTL ? 'ميزان المراجعة (خلال الفترة)' : 'Trial Balance'}</h3>
+                <span className="text-xs font-mono text-muted-foreground">
+                  {isRTL ? 'مدين' : 'Dr'}: {formatCurrency(round2(trialBalance.reduce((s, r) => s + r.debit, 0)))} | {isRTL ? 'دائن' : 'Cr'}: {formatCurrency(round2(trialBalance.reduce((s, r) => s + r.credit, 0)))}
+                </span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="bg-muted/50">
+                    <tr>
+                      <th className={`px-4 py-2 text-xs ${isRTL ? 'text-right' : 'text-left'}`}>{isRTL ? 'اسم الحساب' : 'Account'}</th>
+                      <th className={`px-4 py-2 text-xs ${isRTL ? 'text-right' : 'text-left'}`}>{isRTL ? 'النوع' : 'Type'}</th>
+                      <th className="px-4 py-2 text-xs text-center">{isRTL ? 'مدين' : 'Debit'}</th>
+                      <th className="px-4 py-2 text-xs text-center">{isRTL ? 'دائن' : 'Credit'}</th>
+                      <th className="px-4 py-2 text-xs text-center">{isRTL ? 'الرصيد الصافي' : 'Net'}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {trialBalance.map((row, idx) => (
+                      <tr key={idx} className="hover:bg-muted/30">
+                        <td className="px-4 py-2 font-medium">{isRTL ? row.accountNameAr : row.accountName}</td>
+                        <td className="px-4 py-2 text-xs text-muted-foreground">{row.accountType}</td>
+                        <td className="px-4 py-2 text-center font-mono">{formatCurrency(row.debit)}</td>
+                        <td className="px-4 py-2 text-center font-mono">{formatCurrency(row.credit)}</td>
+                        <td className="px-4 py-2 text-center font-mono font-semibold">{formatCurrency(row.netBalance)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {financialSubTab === 'balance_sheet' && (
+            <div className="bg-card rounded-xl border border-border p-5 space-y-4">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <h3 className="text-base font-semibold text-foreground">{isRTL ? 'الميزانية العمومية / المركز المالي' : 'Balance Sheet'}</h3>
+                <span className={`text-xs px-2.5 py-1 rounded-full font-bold ${Math.abs(balanceSheet.totalAssets - balanceSheet.totalLiabilitiesAndEquity) < 0.05 ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>
+                  {Math.abs(balanceSheet.totalAssets - balanceSheet.totalLiabilitiesAndEquity) < 0.05 ? (isRTL ? 'متوازنة ✓' : 'Balanced ✓') : (isRTL ? 'فارق غير متوازن' : 'Imbalance')}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-sm">
+                <div className="space-y-2 border border-border rounded-lg p-4">
+                  <h4 className="font-semibold text-foreground border-b pb-2">{isRTL ? 'الأصول' : 'Assets'}</h4>
+                  {balanceSheet.assets.map((a, i) => (
+                    <div key={i} className="flex justify-between"><span className="text-muted-foreground">{isRTL ? a.accountNameAr : a.accountName}</span><span className="font-mono">{formatCurrency(a.netBalance)}</span></div>
+                  ))}
+                  <div className="flex justify-between font-bold border-t pt-2"><span>{isRTL ? 'إجمالي الأصول' : 'Total Assets'}</span><span className="font-mono text-primary">{formatCurrency(balanceSheet.totalAssets)}</span></div>
+                </div>
+                <div className="space-y-2 border border-border rounded-lg p-4">
+                  <h4 className="font-semibold text-foreground border-b pb-2">{isRTL ? 'الالتزامات وحقوق الملكية' : 'Liabilities & Equity'}</h4>
+                  {balanceSheet.liabilities.map((l, i) => (
+                    <div key={`l-${i}`} className="flex justify-between"><span className="text-muted-foreground">{isRTL ? l.accountNameAr : l.accountName}</span><span className="font-mono">{formatCurrency(-l.netBalance)}</span></div>
+                  ))}
+                  {balanceSheet.equity.map((eq, i) => (
+                    <div key={`e-${i}`} className="flex justify-between"><span className="text-muted-foreground">{isRTL ? eq.accountNameAr : eq.accountName}</span><span className="font-mono">{formatCurrency(-eq.netBalance)}</span></div>
+                  ))}
+                  <div className="flex justify-between"><span className="text-muted-foreground">{isRTL ? 'صافي ربح/خسارة الفترة' : 'Net Income'}</span><span className="font-mono">{formatCurrency(balanceSheet.netIncome)}</span></div>
+                  <div className="flex justify-between font-bold border-t pt-2"><span>{isRTL ? 'الإجمالي' : 'Total L & E'}</span><span className="font-mono text-primary">{formatCurrency(balanceSheet.totalLiabilitiesAndEquity)}</span></div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {financialSubTab === 'journal' && (
+            <div className="bg-card rounded-xl border border-border p-4 space-y-3">
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <h3 className="text-base font-semibold text-foreground">{isRTL ? 'دفتر اليومية العام (Journal Ledger)' : 'Journal Ledger'}</h3>
+                <input
+                  type="text"
+                  value={journalSearch}
+                  onChange={e => setJournalSearch(e.target.value)}
+                  placeholder={t('common.search')}
+                  className="px-3 py-1.5 border border-border rounded-lg text-xs bg-background w-64"
+                />
+              </div>
+              {filteredJournals.length === 0 ? (
+                <p className="text-sm text-muted-foreground text-center py-6">{isRTL ? 'لا توجد قيود يومية في الفترة المحددة' : 'No journal entries in period'}</p>
+              ) : (
+                <div className="space-y-3 max-h-[480px] overflow-y-auto">
+                  {filteredJournals.map(j => (
+                    <div key={j.id} className="border border-border rounded-lg p-3 text-xs space-y-2">
+                      <div className="flex items-center justify-between flex-wrap gap-2 border-b pb-1.5">
+                        <span className="font-mono font-bold text-primary">{j.entryNumber} — {j.date}</span>
+                        <span className="text-foreground font-medium">{j.description}</span>
+                        <span className="font-mono text-muted-foreground">{isRTL ? 'الإجمالي' : 'Total'}: {formatCurrency(j.totalDebit)}</span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1">
+                        {j.lines.map((line, idx) => (
+                          <div key={idx} className="flex justify-between px-2 py-0.5 bg-muted/30 rounded">
+                            <span>{isRTL ? (line.accountNameAr || line.accountName) : line.accountName}</span>
+                            <span className="font-mono">{line.debit > 0 ? `${isRTL ? 'مدين' : 'Dr'} ${formatCurrency(line.debit)}` : `${isRTL ? 'دائن' : 'Cr'} ${formatCurrency(line.credit)}`}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {financialSubTab === 'vat' && (
+            <div className="bg-card rounded-xl border border-border p-5">
+              <h3 className="text-base font-semibold text-foreground mb-4">{isRTL ? 'ملخص ضريبة القيمة المضافة (VAT Summary)' : 'VAT Summary'}</h3>
+              <div className="space-y-2 max-w-md text-sm">
+                <div className="flex justify-between"><span className="text-muted-foreground">{isRTL ? 'ضريبة المخرجات (المبيعات)' : 'Output VAT (Sales)'}</span><span className="font-mono">{formatCurrency(vatSummary.outputVatSales)}</span></div>
+                <div className="flex justify-between"><span className="text-muted-foreground">{isRTL ? 'ضريبة مردودات وعكس المبيعات' : 'Output VAT Reversals & Returns'}</span><span className="font-mono text-red-600">-{formatCurrency(vatSummary.outputVatReturnsAndReversals)}</span></div>
+                <div className="flex justify-between font-medium border-t pt-1"><span>{isRTL ? 'صافي ضريبة المخرجات' : 'Net Output VAT'}</span><span className="font-mono">{formatCurrency(vatSummary.netOutputVat)}</span></div>
+                <div className="flex justify-between pt-2"><span className="text-muted-foreground">{isRTL ? 'ضريبة المدخلات (المشتريات)' : 'Input VAT (Purchases)'}</span><span className="font-mono">{formatCurrency(vatSummary.inputVatPurchases)}</span></div>
+                <div className="flex justify-between"><span className="text-muted-foreground">{isRTL ? 'عكس ضريبة المشتريات' : 'Input VAT Reversals'}</span><span className="font-mono text-red-600">-{formatCurrency(vatSummary.inputVatReversals)}</span></div>
+                <div className="flex justify-between font-medium border-t pt-1"><span>{isRTL ? 'صافي ضريبة المدخلات' : 'Net Input VAT'}</span><span className="font-mono">{formatCurrency(vatSummary.netInputVat)}</span></div>
+                <div className="flex justify-between text-base font-bold border-t border-foreground/20 pt-2">
+                  <span>{isRTL ? 'صافي ضريبة القيمة المضافة المستحقة' : 'Net VAT Payable'}</span>
+                  <span className={`font-mono ${vatSummary.netVatPayable >= 0 ? 'text-primary' : 'text-emerald-600'}`}>{formatCurrency(vatSummary.netVatPayable)}</span>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

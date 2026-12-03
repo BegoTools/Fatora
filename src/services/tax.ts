@@ -1,5 +1,5 @@
 // ============================================================
-// Easy Store ERP - محرك الضريبة المركزي (VAT Engine)
+// Fatora ERP - محرك الضريبة المركزي (VAT Engine)
 // ------------------------------------------------------------
 // قواعد:
 //  - لا ضريبة على ضريبة (no compounding).
@@ -10,15 +10,11 @@
 // كل الدوال نقية (pure) وقابلة للاختبار.
 // ============================================================
 
+import { round2 } from '@/lib/money';
 import type { Item, SaleItem, PurchaseItem } from '@/types';
 
 const DEFAULT_VAT_RATE = 0.14; // مصر 14%
 const REVERSE_CHARGE_RATE = 0.01; // خصم/إضافة 1% عند التوريد
-
-// تقريب إلى منزلتين (معالجة أخطاء الفاصلة العائمة)
-function round2(n: number): number {
-  return Math.round((n + Number.EPSILON) * 100) / 100;
-}
 
 export interface LineTaxInput {
   unitPrice: number;
@@ -64,7 +60,7 @@ export function computeLineTax(input: LineTaxInput): LineTaxResult {
     const totalInclTax = grossLine;
     const taxableAmount = round2(totalInclTax / (1 + taxRate));
     const taxAmount = round2(totalInclTax - taxableAmount);
-    return { taxable, taxableAmount, taxAmount, totalInclTax, lineNet: totalInclTax };
+    return { taxable, taxableAmount, taxAmount, totalInclTax, lineNet: taxableAmount };
   }
 
   // السعر غير شامل — أضف الضريبة
@@ -101,7 +97,7 @@ export function computeInvoiceTax<T extends { itemId: string; quantity: number; 
   const { lines, items, defaultTaxRate, pricesIncludeVat, invoiceDiscount } = input;
   const itemMap = new Map(items.map(i => [i.id, i]));
 
-  const computedLines = lines.map(line => {
+  const lineMeta = lines.map(line => {
     const item = itemMap.get(line.itemId);
     const taxable = item?.taxable ?? true;
     const taxRate = item?.taxRateOverride ?? defaultTaxRate;
@@ -115,42 +111,93 @@ export function computeInvoiceTax<T extends { itemId: string; quantity: number; 
       includesVat,
       discountMode: 'line',
     });
-    return { ...result, itemId: line.itemId };
+    // Basis on which the invoice-level discount applies for this line:
+    // inclusive lines already carry VAT in their line face price, exclusive & exempt lines do not.
+    const basis = taxable && includesVat && taxRate > 0 ? result.totalInclTax : result.taxableAmount;
+    return { ...result, itemId: line.itemId, taxRate, includesVat, basis };
   });
 
-  // مجموع القيم الخاضعة (قبل خصم الفاتورة)
-  const grossTaxable = computedLines.reduce((s, l) => s + (l.taxable ? l.taxableAmount : 0), 0);
-  const grossNonTaxable = computedLines.reduce((s, l) => s + (l.taxable ? 0 : l.taxableAmount), 0);
+  const subtotal = round2(lineMeta.reduce((s, l) => s + l.lineNet, 0));
+  const totalBasis = round2(lineMeta.reduce((s, l) => s + l.basis, 0));
+  const effectiveDiscount = round2(Math.min(Math.max(0, invoiceDiscount || 0), totalBasis));
 
-  // خصم الفاتورة يُطبّق على القاعدة الخاضعة فقط (تناسبيًا)
-  const discountRatio = grossTaxable > 0 ? Math.max(0, 1 - invoiceDiscount / grossTaxable) : 1;
-  const taxableAmount = round2(grossTaxable * discountRatio + grossNonTaxable);
+  // Distribute invoiceDiscount proportionally across ALL lines (taxable & exempt) with penny residual allocation.
+  const positiveIndices = lineMeta
+    .map((l, idx) => (l.basis > 0 ? idx : -1))
+    .filter(idx => idx >= 0);
 
-  // إعادة احتساب الضريبة على القاعدة بعد الخصم
-  let taxAmount = 0;
-  for (const l of computedLines) {
-    if (l.taxable || l.taxAmount > 0) {
-      taxAmount += round2(l.taxableAmount * (l.taxAmount > 0 ? (l.taxAmount / (l.taxableAmount || 1)) : 0) * discountRatio);
+  const lineDiscounts = new Array<number>(lineMeta.length).fill(0);
+  if (effectiveDiscount > 0 && totalBasis > 0 && positiveIndices.length > 0) {
+    let remainingDiscount = effectiveDiscount;
+    const lastIdx = positiveIndices[positiveIndices.length - 1];
+    for (const idx of positiveIndices) {
+      if (idx === lastIdx) {
+        lineDiscounts[idx] = round2(Math.min(lineMeta[idx].basis, Math.max(0, remainingDiscount)));
+      } else {
+        const share = round2(effectiveDiscount * (lineMeta[idx].basis / totalBasis));
+        const clamped = round2(Math.min(lineMeta[idx].basis, Math.max(0, share)));
+        lineDiscounts[idx] = clamped;
+        remainingDiscount = round2(remainingDiscount - clamped);
+      }
     }
   }
-  // بديل أبسط وأدق: احسب الضريبة من القاعدة بعد الخصم باستخدام النسبة الفعلية
-  taxAmount = 0;
-  const lineTaxable = computedLines.filter(l => l.taxable && l.taxableAmount > 0);
-  for (const l of lineTaxable) {
-    const rate = l.taxableAmount > 0 ? l.taxAmount / l.taxableAmount : 0;
-    taxAmount += round2(l.taxableAmount * discountRatio * rate);
-  }
-  taxAmount = round2(taxAmount);
 
-  const subtotal = round2(computedLines.reduce((s, l) => s + l.lineNet, 0));
-  const totalExclTax = taxableAmount;
-  const totalInclTax = round2(taxableAmount + taxAmount);
+  let taxableAmount = 0;
+  let taxAmount = 0;
+
+  const adjustedLines = lineMeta.map((l, idx) => {
+    const netBasis = round2(Math.max(0, l.basis - lineDiscounts[idx]));
+    if (!l.taxable || l.taxRate <= 0) {
+      taxableAmount = round2(taxableAmount + netBasis);
+      return {
+        taxable: l.taxable,
+        taxableAmount: netBasis,
+        taxAmount: 0,
+        totalInclTax: netBasis,
+        lineNet: netBasis,
+        itemId: l.itemId,
+      };
+    }
+
+    if (l.includesVat) {
+      const totalInclTax = netBasis;
+      const lineExcl = round2(totalInclTax / (1 + l.taxRate));
+      const lineTax = round2(totalInclTax - lineExcl);
+      taxableAmount = round2(taxableAmount + lineExcl);
+      taxAmount = round2(taxAmount + lineTax);
+      return {
+        taxable: l.taxable,
+        taxableAmount: lineExcl,
+        taxAmount: lineTax,
+        totalInclTax,
+        lineNet: lineExcl,
+        itemId: l.itemId,
+      };
+    }
+
+    const lineExcl = netBasis;
+    const lineTax = round2(lineExcl * l.taxRate);
+    const totalInclTax = round2(lineExcl + lineTax);
+    taxableAmount = round2(taxableAmount + lineExcl);
+    taxAmount = round2(taxAmount + lineTax);
+    return {
+      taxable: l.taxable,
+      taxableAmount: lineExcl,
+      taxAmount: lineTax,
+      totalInclTax,
+      lineNet: lineExcl,
+      itemId: l.itemId,
+    };
+  });
+
+  const totalExclTax = round2(taxableAmount);
+  const totalInclTax = round2(totalExclTax + taxAmount);
 
   return {
-    lines: computedLines,
+    lines: adjustedLines,
     subtotal,
-    taxableAmount,
-    taxAmount,
+    taxableAmount: totalExclTax,
+    taxAmount: round2(taxAmount),
     totalInclTax,
     totalExclTax,
   };

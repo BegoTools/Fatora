@@ -1,5 +1,5 @@
 // ============================================================
-// Easy Store ERP - النسخ الاحتياطي والاستعادة (Backup & Restore)
+// Fatora ERP - النسخ الاحتياطي والاستعادة (Backup & Restore)
 // ------------------------------------------------------------
 // - نسخ تلقائي يومي: يحتفظ بآخر 7 نسخ بجانب ملف البيانات.
 // - نسخ يدوي: تصدير ملف .esbak موقّع (توقيع HMAC بسيط للتحقق).
@@ -12,7 +12,8 @@ import { isTauri, getDataDir, getActiveTeamId } from './fileStore';
 
 const BACKUP_PREFIX = 'data.daily-';
 const BACKUP_COUNT = 7;
-const BACKUP_SIGNATURE_SECRET = 'easy_store_local_backup_v1';
+const BACKUP_SIGNATURE_SECRET = 'fatora_erp_local_backup_v1';
+const LEGACY_BACKUP_SIGNATURE_SECRET = 'easy_store_local_backup_v1';
 
 // ============================================================
 // توقيع بسيط (hash) للتحقق من سلامة النسخة الاحتياطية.
@@ -20,10 +21,10 @@ const BACKUP_SIGNATURE_SECRET = 'easy_store_local_backup_v1';
 // ملاحظة: هذا التوقيع للتحقق من السلامة (integrity) وليس أمانًا
 // مشفرًا قويًا — يكفي لرصد التلف/العبث العرضي.
 // ============================================================
-async function sign(content: string): Promise<string> {
+async function signWithSecret(content: string, secret: string): Promise<string> {
   try {
     if (typeof crypto !== 'undefined' && crypto.subtle) {
-      const enc = new TextEncoder().encode(BACKUP_SIGNATURE_SECRET);
+      const enc = new TextEncoder().encode(secret);
       const key = await crypto.subtle.importKey(
         'raw', enc, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
       );
@@ -35,11 +36,15 @@ async function sign(content: string): Promise<string> {
   }
   // fallback بسيط (فقط إذا لم يتوفر SubtleCrypto)
   let h = 0;
-  const s = BACKUP_SIGNATURE_SECRET + content;
+  const s = secret + content;
   for (let i = 0; i < s.length; i++) {
     h = (Math.imul(31, h) + s.charCodeAt(i)) | 0;
   }
   return `f:${(h >>> 0).toString(16)}`;
+}
+
+function sign(content: string): Promise<string> {
+  return signWithSecret(content, BACKUP_SIGNATURE_SECRET);
 }
 
 // ============================================================
@@ -47,7 +52,7 @@ async function sign(content: string): Promise<string> {
 // ============================================================
 export interface BackupEnvelope {
   version: 1;
-  app: 'easy-store-erp';
+  app: 'fatora-erp' | 'easy-store-erp' | 'fatora';
   createdAt: string;
   signature: string;
   state: AppState;
@@ -61,7 +66,7 @@ export async function createSignedBackup(state: AppState): Promise<string> {
   const signature = await sign(content);
   const envelope: BackupEnvelope = {
     version: 1,
-    app: 'easy-store-erp',
+    app: 'fatora-erp',
     createdAt: new Date().toISOString(),
     signature,
     state,
@@ -79,11 +84,18 @@ export async function restoreSignedBackup(json: string): Promise<{ ok: true; sta
   } catch {
     return { ok: false, error: 'ملف غير صالح (JSON تالف)' };
   }
-  // دعم ملف .esbak موقّع أو ملف JSON خام للحالة
-  if (parsed && typeof parsed === 'object' && ((parsed as BackupEnvelope).app === 'easy-store-erp' || (parsed as { app?: string }).app === 'fatora') && (parsed as BackupEnvelope).signature) {
+  // دعم ملف .esbak موقّع أو ملف JSON خام للحالة (مع دعم التوافق الخلفي مع النسخ الأقدم)
+  if (
+    parsed
+    && typeof parsed === 'object'
+    && ((parsed as BackupEnvelope).app === 'fatora-erp' || (parsed as BackupEnvelope).app === 'fatora' || (parsed as BackupEnvelope).app === 'easy-store-erp')
+    && (parsed as BackupEnvelope).signature
+  ) {
     const env = parsed as BackupEnvelope;
-    const expected = await sign(JSON.stringify(env.state));
-    if (expected !== env.signature) {
+    const rawState = JSON.stringify(env.state);
+    const expectedNew = await signWithSecret(rawState, BACKUP_SIGNATURE_SECRET);
+    const expectedLegacy = await signWithSecret(rawState, LEGACY_BACKUP_SIGNATURE_SECRET);
+    if (env.signature !== expectedNew && env.signature !== expectedLegacy) {
       return { ok: false, error: 'فشل التحقق من التوقيع — الملف معبث به أو تالف' };
     }
     return { ok: true, state: env.state };
@@ -105,7 +117,7 @@ export async function runDailyBackupIfNeeded(state: AppState): Promise<void> {
   if (!dir) return;
 
   const today = new Date().toISOString().split('T')[0];
-  const flagKey = `easy_store_last_daily_backup:${getActiveTeamId() || 'local'}`;
+  const flagKey = `fatora_last_daily_backup:${getActiveTeamId() || 'local'}`;
 
   // نفذ نسخًا واحدًا فقط في اليوم
   if (localStorage.getItem(flagKey) === today) return;

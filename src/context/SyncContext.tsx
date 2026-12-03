@@ -34,7 +34,8 @@ interface SyncContextType {
 
 const SyncContext = createContext<SyncContextType | undefined>(undefined);
 
-const SYNC_CONFIG_KEY = 'easystore_sync_config';
+const SYNC_CONFIG_KEY = 'fatora_sync_config';
+const LEGACY_SYNC_CONFIG_KEY = 'easystore_sync_config';
 const DEFAULT_SYNC_CONFIG: SyncConfig = { provider: 'none', autoSync: false };
 
 function hasValidEnvelope(value: unknown): value is SyncEnvelope {
@@ -58,8 +59,8 @@ function createGistTransport(config: Required<Pick<SyncConfig, 'githubToken' | '
       const response = await fetch(url, { headers });
       if (!response.ok) throw new Error(`Cloud read failed (${response.status})`);
       const gist = await response.json() as { files?: Record<string, { content?: string; truncated?: boolean }> };
-      const file = gist.files?.[SYNC_ENVELOPE_FILE];
-      if (!file) return { envelope: null, etag: response.headers.get('etag'), isLegacy: Boolean(gist.files?.['easystore_data.json']) };
+      const file = gist.files?.[SYNC_ENVELOPE_FILE] || gist.files?.['easystore_sync_operations.json'];
+      if (!file) return { envelope: null, etag: response.headers.get('etag'), isLegacy: Boolean(gist.files?.['fatora_data.json'] || gist.files?.['easystore_data.json']) };
       // A truncated manifest must never be treated as an empty or valid log.
       if (file.truncated || typeof file.content !== 'string') throw new Error('Cloud operation log is truncated or unreadable');
       try {
@@ -79,7 +80,7 @@ function createGistTransport(config: Required<Pick<SyncConfig, 'githubToken' | '
           ...(etag ? { 'If-Match': etag } : {}),
         },
         body: JSON.stringify({
-          description: 'Easy Store ERP operation log',
+          description: 'Fatora ERP operation log',
           files: { [SYNC_ENVELOPE_FILE]: { content: JSON.stringify(envelope) } },
         }),
       });
@@ -91,7 +92,7 @@ function createGistTransport(config: Required<Pick<SyncConfig, 'githubToken' | '
 /** A damaged browser value must not prevent the whole ERP from booting. */
 function loadSyncConfig(): SyncConfig {
   try {
-    const raw = localStorage.getItem(SYNC_CONFIG_KEY);
+    const raw = localStorage.getItem(SYNC_CONFIG_KEY) || localStorage.getItem(LEGACY_SYNC_CONFIG_KEY);
     if (!raw) return DEFAULT_SYNC_CONFIG;
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return DEFAULT_SYNC_CONFIG;
@@ -116,7 +117,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   const teamId = user?.teamId || 'local';
   const [config, setConfig] = useState<SyncConfig>(loadSyncConfig);
   const [isSyncing, setIsSyncing] = useState(false);
-  const [lastSyncTime, setLastSyncTime] = useState<string | null>(localStorage.getItem('easystore_last_sync'));
+  const [lastSyncTime, setLastSyncTime] = useState<string | null>(localStorage.getItem('fatora_last_sync') || localStorage.getItem('easystore_last_sync'));
   const [diagnostics, setDiagnostics] = useState<SyncRuntimeState>(() => ({ queue: [], knownVersion: 0, lastPayloadHash: null, lastError: null, conflict: null, legacyMigrationApproved: false }));
 
   const engineRef = useRef<{ token: string; gistId: string; scopeKey: string; transport: SyncTransport; engine: ReturnType<typeof createSyncEngine> } | null>(null);
@@ -171,7 +172,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       if (result.kind === 'synced' || result.kind === 'idle') {
         const now = new Date().toISOString();
         setLastSyncTime(now);
-        localStorage.setItem('easystore_last_sync', now);
+        localStorage.setItem('fatora_last_sync', now);
         if (result.kind === 'synced') toast.success('تمت المزامنة السحابية بنجاح! ☁️');
       } else if (result.kind === 'conflict') {
         toast.error('تم اكتشاف تعارض في المزامنة. لم تُستبدل البيانات السحابية.');
