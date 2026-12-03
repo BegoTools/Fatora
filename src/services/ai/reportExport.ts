@@ -9,7 +9,7 @@ import type { PlanStepResult } from '@/services/ai/actions';
 import type { AIImageAttachment } from '@/types/ai';
 import type { AppState } from '@/types';
 
-const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION = 1280;
 
 export async function exportGeneratedAIReports(
@@ -68,7 +68,10 @@ export async function exportGeneratedAIReports(
 }
 
 export async function prepareAIImageAttachment(file: File): Promise<AIImageAttachment> {
-  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+  const lowerName = file.name.toLowerCase();
+  const isAllowedMime = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif', 'image/bmp'].includes(file.type);
+  const isAllowedExt = /\.(png|jpe?g|webp|gif|bmp)$/i.test(lowerName);
+  if (!isAllowedMime && !isAllowedExt) {
     throw new Error('UNSUPPORTED_IMAGE_TYPE');
   }
   if (file.size > MAX_UPLOAD_BYTES) {

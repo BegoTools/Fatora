@@ -11,23 +11,42 @@ import {
   ChevronDown,
   Pencil,
   Trash2,
-  ImagePlus,
+  Paperclip,
+  FileText,
+  FileSpreadsheet,
+  File as FileIcon,
 } from 'lucide-react';
 import { aiManager } from '@/services/ai';
 import { buildAIContext } from '@/services/ai/context';
 import { executeActionPlan } from '@/services/ai/actions';
 import { refreshAIAssistantStatus } from '@/services/ai/providers';
-import { exportGeneratedAIReports, prepareAIImageAttachment } from '@/services/ai/reportExport';
+import { exportGeneratedAIReports } from '@/services/ai/reportExport';
+import {
+  formatFileSize,
+  MAX_AI_ATTACHMENTS,
+  prepareAIFileAttachment,
+} from '@/services/ai/fileAttachments';
 import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { AI_PERMISSIONS, ACTION_LABELS } from '@/types/ai';
-import type { AIResponse, AIActionPlan, AIImageAttachment } from '@/types/ai';
+import type { AIResponse, AIActionPlan, AIFileAttachment } from '@/types/ai';
 
 interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
-  imagePreview?: string;
+  attachments?: Array<{
+    name: string;
+    kind: AIFileAttachment['kind'];
+    previewUrl?: string;
+    metaLabel?: string;
+  }>;
   plan?: AIActionPlan;
+}
+
+function renderFileBadgeIcon(kind: AIFileAttachment['kind']) {
+  if (kind === 'spreadsheet') return <FileSpreadsheet size={15} className="shrink-0 text-emerald-500" />;
+  if (kind === 'pdf' || kind === 'document' || kind === 'text') return <FileText size={15} className="shrink-0 text-sky-500" />;
+  return <FileIcon size={15} className="shrink-0 text-amber-500" />;
 }
 
 export function AIChat() {
@@ -39,7 +58,8 @@ export function AIChat() {
   const [isOpen, setIsOpen] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
-  const [attachedImage, setAttachedImage] = useState<AIImageAttachment | null>(null);
+  const [attachments, setAttachments] = useState<AIFileAttachment[]>([]);
+  const [preparingFiles, setPreparingFiles] = useState(false);
   const [draggingOver, setDraggingOver] = useState(false);
   const [loading, setLoading] = useState(false);
   const [pendingPlan, setPendingPlan] = useState<AIActionPlan | null>(null);
@@ -51,7 +71,7 @@ export function AIChat() {
     aiManager.clearHistory();
     setMessages([]);
     setPendingPlan(null);
-    setAttachedImage(null);
+    setAttachments([]);
     if (user?.id) {
       void refreshAIAssistantStatus(true);
     }
@@ -70,61 +90,114 @@ export function AIChat() {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
 
-  const attachFile = async (file: File) => {
+  const attachFiles = async (incoming: FileList | File[]) => {
+    const list = Array.from(incoming || []);
+    if (list.length === 0) return;
+
+    const remainingSlots = MAX_AI_ATTACHMENTS - attachments.length;
+    if (remainingSlots <= 0) {
+      toast.warning(
+        isRTL
+          ? `الحد الأقصى ${MAX_AI_ATTACHMENTS} ملفات في الرسالة الواحدة.`
+          : `Maximum ${MAX_AI_ATTACHMENTS} files per message.`,
+      );
+      return;
+    }
+
+    setPreparingFiles(true);
     try {
-      const prepared = await prepareAIImageAttachment(file);
-      setAttachedImage(prepared);
-    } catch (err) {
-      const code = err instanceof Error ? err.message : '';
-      if (code === 'IMAGE_TOO_LARGE') {
-        toast.error(isRTL ? 'حجم الصورة كبير جدًا (الحد الأقصى 5 ميجابايت).' : 'Image too large (max 5MB).');
-      } else {
-        toast.error(isRTL ? 'اختر صورة PNG أو JPG أو WebP صالحة.' : 'Please select a valid PNG, JPG, or WebP image.');
+      const next: AIFileAttachment[] = [];
+      for (const file of list.slice(0, remainingSlots)) {
+        try {
+          const prepared = await prepareAIFileAttachment(file);
+          next.push(prepared);
+        } catch (err) {
+          const code = err instanceof Error ? err.message : '';
+          if (code === 'FILE_TOO_LARGE' || code === 'IMAGE_TOO_LARGE') {
+            toast.error(
+              isRTL
+                ? `حجم الملف "${file.name}" كبير جدًا (الحد الأقصى 15 ميجابايت).`
+                : `File "${file.name}" is too large (max 15MB).`,
+            );
+          } else if (code === 'EMPTY_FILE') {
+            toast.error(isRTL ? `الملف "${file.name}" فارغ.` : `File "${file.name}" is empty.`);
+          } else {
+            toast.error(
+              isRTL
+                ? `تعذّر قراءة الملف "${file.name}".`
+                : `Could not read file "${file.name}".`,
+            );
+          }
+        }
       }
+      if (next.length > 0) {
+        setAttachments((prev) => [...prev, ...next].slice(0, MAX_AI_ATTACHMENTS));
+      }
+    } finally {
+      setPreparingFiles(false);
     }
   };
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const files = e.target.files ? Array.from(e.target.files) : [];
     e.target.value = '';
-    if (file) await attachFile(file);
+    if (files.length > 0) await attachFiles(files);
   };
 
   const handlePaste = async (e: React.ClipboardEvent) => {
     const items = e.clipboardData?.items;
     if (!items) return;
+    const files: File[] = [];
     for (const item of Array.from(items)) {
-      if (item.type.startsWith('image/')) {
-        const file = item.getAsFile();
-        if (file) {
-          e.preventDefault();
-          await attachFile(file);
-          break;
-        }
+      if (item.kind === 'file') {
+        const f = item.getAsFile();
+        if (f) files.push(f);
       }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      await attachFiles(files);
     }
   };
 
   const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     setDraggingOver(false);
-    const file = e.dataTransfer?.files?.[0];
-    if (file && file.type.startsWith('image/')) {
-      await attachFile(file);
+    const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+    if (files.length > 0) {
+      await attachFiles(files);
     }
+  };
+
+  const removeAttachment = (id: string) => {
+    setAttachments((prev) => prev.filter((a) => a.id !== id));
   };
 
   const sendMessage = async (text?: string) => {
     const msg = (text || input).trim();
-    const imageToSend = attachedImage;
-    if ((!msg && !imageToSend) || loading) return;
+    const filesToSend = attachments;
+    if ((!msg && filesToSend.length === 0) || loading || preparingFiles) return;
 
-    const displayPrompt = msg || (isRTL ? 'تحليل لقطة الشاشة المرفقة' : 'Analyze attached screenshot');
+    const displayPrompt =
+      msg ||
+      (isRTL
+        ? `تحليل الملفات المرفقة (${filesToSend.map((f) => f.name).join('، ')})`
+        : `Analyze attached file(s): ${filesToSend.map((f) => f.name).join(', ')}`);
+
     setInput('');
-    setAttachedImage(null);
+    setAttachments([]);
     setMessages((prev) => [
       ...prev,
-      { role: 'user', content: displayPrompt, imagePreview: imageToSend?.previewUrl },
+      {
+        role: 'user',
+        content: displayPrompt,
+        attachments: filesToSend.map((f) => ({
+          name: f.name,
+          kind: f.kind,
+          previewUrl: f.image?.previewUrl,
+          metaLabel: f.metaLabel || formatFileSize(f.sizeBytes),
+        })),
+      },
     ]);
     setLoading(true);
 
@@ -138,7 +211,7 @@ export function AIChat() {
         displayPrompt,
         context,
         state.data,
-        imageToSend || undefined,
+        filesToSend.length > 0 ? filesToSend : undefined,
       );
 
       if (response.type === 'plan' && response.plan) {
@@ -305,7 +378,7 @@ export function AIChat() {
     setMessages([]);
     aiManager.clearHistory();
     setPendingPlan(null);
-    setAttachedImage(null);
+    setAttachments([]);
   };
 
   if (!isOpen) {
@@ -328,11 +401,11 @@ export function AIChat() {
       }}
       onDragLeave={() => setDraggingOver(false)}
       onDrop={(e) => void handleDrop(e)}
-      className={`fixed bottom-6 left-6 z-50 w-[395px] max-w-[calc(100vw-2rem)] bg-card rounded-2xl shadow-2xl border ${
+      className={`fixed bottom-6 left-6 z-50 w-[405px] max-w-[calc(100vw-2rem)] bg-card rounded-2xl shadow-2xl border ${
         draggingOver ? 'border-primary ring-2 ring-primary/40' : 'border-border'
       } flex flex-col overflow-hidden transition-all duration-300 animate-in slide-in-from-bottom-4`}
     >
-      {/* Header — Brand neutral: Bot icon + المساعد الذكي only */}
+      {/* Header */}
       <div className="bg-gradient-to-r from-primary to-[#00355f] text-primary-foreground px-4 py-3 flex items-center justify-between">
         <div className={`flex items-center gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
           <Bot size={20} />
@@ -369,8 +442,8 @@ export function AIChat() {
             </p>
             <p className="text-xs mt-1">
               {isRTL
-                ? 'يمكنك إضافة أصناف وفواتير، إنشاء تقارير، أو رفع لقطة شاشة لأي مشكلة'
-                : 'Add items & invoices, generate reports, or upload a screenshot for help'}
+                ? 'ارفع أي ملف (PDF، Excel، Word، صور، أو ملفات نصية) لتحليله أو تنفيذ أوامر منه'
+                : 'Attach any file (PDF, Excel, Word, images, or text) to analyze or import'}
             </p>
           </div>
         )}
@@ -387,12 +460,28 @@ export function AIChat() {
                   : 'bg-muted text-foreground rounded-bl-md'
               }`}
             >
-              {msg.imagePreview && (
-                <img
-                  src={msg.imagePreview}
-                  alt="screenshot"
-                  className="mb-2 max-h-40 rounded-lg border border-white/20 object-contain"
-                />
+              {msg.attachments && msg.attachments.length > 0 && (
+                <div className="mb-2 space-y-1.5">
+                  {msg.attachments.map((att, aIdx) =>
+                    att.previewUrl ? (
+                      <img
+                        key={aIdx}
+                        src={att.previewUrl}
+                        alt={att.name}
+                        className="max-h-40 rounded-lg border border-white/20 object-contain"
+                      />
+                    ) : (
+                      <div
+                        key={aIdx}
+                        className="flex items-center gap-2 rounded-lg bg-black/15 px-2.5 py-1.5 text-xs"
+                      >
+                        {renderFileBadgeIcon(att.kind)}
+                        <span className="truncate font-medium">{att.name}</span>
+                        {att.metaLabel && <span className="opacity-75 text-[10px] shrink-0">({att.metaLabel})</span>}
+                      </div>
+                    ),
+                  )}
+                </div>
               )}
               <p className="whitespace-pre-wrap">{msg.content}</p>
 
@@ -470,28 +559,44 @@ export function AIChat() {
         <div ref={messagesEndRef} />
       </div>
 
-      {/* Input & Image Preview */}
+      {/* Input & File Attachments Preview */}
       <div className="p-3 border-t border-border space-y-2">
-        {attachedImage?.previewUrl && (
-          <div className="flex items-center justify-between gap-2 p-2 rounded-xl bg-muted/40 border border-border">
-            <div className="flex items-center gap-2 min-w-0">
-              <img
-                src={attachedImage.previewUrl}
-                alt="attachment"
-                className="w-10 h-10 rounded-lg object-cover border border-border"
-              />
-              <span className="text-xs text-foreground truncate">
-                {attachedImage.name || (isRTL ? 'لقطة شاشة مرفقة' : 'Attached screenshot')}
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setAttachedImage(null)}
-              className="p-1 rounded-lg hover:bg-accent text-muted-foreground"
-              aria-label={isRTL ? 'إزالة الصورة' : 'Remove image'}
-            >
-              <X size={14} />
-            </button>
+        {attachments.length > 0 && (
+          <div className="space-y-1.5 max-h-28 overflow-y-auto">
+            {attachments.map((att) => (
+              <div
+                key={att.id}
+                className="flex items-center justify-between gap-2 p-2 rounded-xl bg-muted/40 border border-border"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  {att.image?.previewUrl ? (
+                    <img
+                      src={att.image.previewUrl}
+                      alt={att.name}
+                      className="w-9 h-9 rounded-lg object-cover border border-border shrink-0"
+                    />
+                  ) : (
+                    <div className="w-9 h-9 rounded-lg bg-background border border-border flex items-center justify-center shrink-0">
+                      {renderFileBadgeIcon(att.kind)}
+                    </div>
+                  )}
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-foreground truncate">{att.name}</p>
+                    <p className="text-[10px] text-muted-foreground truncate">
+                      {att.metaLabel || formatFileSize(att.sizeBytes)}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => removeAttachment(att.id)}
+                  className="p-1 rounded-lg hover:bg-accent text-muted-foreground shrink-0"
+                  aria-label={isRTL ? 'إزالة الملف' : 'Remove file'}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            ))}
           </div>
         )}
 
@@ -499,18 +604,18 @@ export function AIChat() {
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/png,image/jpeg,image/webp"
+            multiple
             onChange={(e) => void handleFileChange(e)}
             className="hidden"
           />
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            disabled={loading}
-            title={isRTL ? 'رفع صورة أو لقطة شاشة' : 'Upload image or screenshot'}
+            disabled={loading || preparingFiles}
+            title={isRTL ? 'إرفاق أي ملف (PDF, Excel, Word, صورة...)' : 'Attach any file (PDF, Excel, Word, image...)'}
             className="p-2.5 border border-border bg-muted/40 text-foreground rounded-xl hover:bg-accent disabled:opacity-50 transition-colors flex items-center justify-center"
           >
-            <ImagePlus size={18} />
+            {preparingFiles ? <Loader2 size={18} className="animate-spin" /> : <Paperclip size={18} />}
           </button>
           <input
             ref={inputRef}
@@ -521,13 +626,13 @@ export function AIChat() {
             onKeyDown={(e) => {
               if (e.key === 'Enter') void sendMessage();
             }}
-            placeholder={isRTL ? 'اسأل، اطلب إجراءً، أو الصق صورة...' : 'Ask, command, or paste screenshot...'}
+            placeholder={isRTL ? 'اسأل، اطلب إجراءً، أو اسحب أي ملف...' : 'Ask, command, or drop any file...'}
             className="flex-1 px-4 py-2.5 bg-muted/50 border border-border rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent"
             disabled={loading}
           />
           <button
             onClick={() => void sendMessage()}
-            disabled={loading || (!input.trim() && !attachedImage)}
+            disabled={loading || preparingFiles || (!input.trim() && attachments.length === 0)}
             className="p-2.5 bg-primary text-primary-foreground rounded-xl hover:bg-primary/90 disabled:opacity-50 disabled:cursor-not-allowed transition-colors flex items-center justify-center"
           >
             <Send size={18} />
@@ -535,8 +640,8 @@ export function AIChat() {
         </div>
         <p className="text-[10px] text-muted-foreground text-center">
           {isRTL
-            ? 'يمكنك طلب إضافة صنف، فاتورة، تقرير Excel، أو إرفاق لقطة شاشة'
-            : 'Request items, invoices, Excel reports, or attach a screenshot'}
+            ? 'يدعم إرفاق PDF وExcel وCSV وWord والصور والملفات النصية أو أي ملف'
+            : 'Supports PDF, Excel, CSV, Word, images, text files, or any file'}
         </p>
       </div>
     </div>

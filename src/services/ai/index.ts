@@ -4,7 +4,8 @@ import { GatewayAIProvider } from './providers';
 import { buildFatoraSystemPrompt } from './knowledge';
 import { PERMISSION_MODULES, normalizePermissions } from '@/types/permissions';
 import type { RolePermissions } from '@/types/permissions';
-import type { AIResponse, AIAction, AIImageAttachment } from '@/types/ai';
+import type { AIResponse, AIAction, AIImageAttachment, AIFileAttachment } from '@/types/ai';
+import { formatAttachmentsForPrompt } from './fileAttachments';
 import { parseLocally, handleOfflineQuery } from './localParser';
 
 export type AssistantType =
@@ -18,7 +19,7 @@ export type AssistantType =
 
 const ACTION_SYSTEM_PROMPT = `
 You are the AI Assistant for **Fatora (فاتورة)**, a professional retail and inventory ERP system.
-You can answer questions, analyze screenshots of Fatora, generate reports, AND perform safe creation actions in Fatora on the user's behalf.
+You can answer questions, analyze screenshots AND uploaded files (PDF, Excel/CSV, Word DOCX, text/JSON, or any file), generate reports, AND perform safe creation actions in Fatora on the user's behalf.
 
 ${buildFatoraSystemPrompt()}
 
@@ -106,11 +107,25 @@ export class AIAssistantManager {
     message: string,
     contextData?: string,
     state?: AppState,
-    image?: AIImageAttachment,
+    attachmentOrImage?: AIImageAttachment | AIFileAttachment | AIFileAttachment[],
   ): Promise<AIResponse> {
     const currentState: AppState = state || getDefaultState();
 
-    if (!this.provider.isAvailable() && !image) {
+    const fileList: AIFileAttachment[] = Array.isArray(attachmentOrImage)
+      ? attachmentOrImage
+      : attachmentOrImage && 'kind' in attachmentOrImage
+        ? [attachmentOrImage]
+        : [];
+    const legacyImage: AIImageAttachment | undefined =
+      attachmentOrImage && !Array.isArray(attachmentOrImage) && !('kind' in attachmentOrImage)
+        ? attachmentOrImage
+        : undefined;
+
+    const { textBlock: filesTextBlock, primaryImage } = formatAttachmentsForPrompt(fileList);
+    const effectiveImage = primaryImage || legacyImage;
+    const hasAttachments = fileList.length > 0 || Boolean(effectiveImage);
+
+    if (!this.provider.isAvailable() && !hasAttachments) {
       const localResult = parseLocally(message, currentState);
       if (localResult) {
         localResult.messageAr = `⚠️ [وضع محلي - بدون اتصال]: ${localResult.messageAr}`;
@@ -121,8 +136,23 @@ export class AIAssistantManager {
     }
 
     try {
-      const userPromptText = message.trim() || (image ? 'حلل هذه الصورة من برنامج Fatora وساعدني في حل المشكلة الظاهرة.' : '');
-      this.conversationHistory.push({ role: 'user', content: userPromptText });
+      const basePrompt =
+        message.trim() ||
+        (fileList.length > 0
+          ? `حلل الملفات المرفقة (${fileList.map((f) => f.name).join('، ')}) ولخّص محتواها أو استخرج منها البيانات المطلوبة.`
+          : effectiveImage
+            ? 'حلل هذه الصورة من برنامج Fatora وساعدني في حل المشكلة الظاهرة.'
+            : '');
+
+      const historySummary =
+        fileList.length > 0
+          ? `${basePrompt} [مرفقات: ${fileList.map((f) => f.name).join(', ')}]`
+          : basePrompt;
+      this.conversationHistory.push({ role: 'user', content: historySummary });
+
+      const userPromptText = filesTextBlock
+        ? `${basePrompt}\n\n## Attached Files Content:\n${filesTextBlock}`
+        : basePrompt;
 
       const systemContext = this.getSystemContext();
       const fullContext = `
@@ -144,7 +174,7 @@ export class AIAssistantManager {
       const response = await this.provider.generateResponse(
         userPromptText,
         fullContext,
-        image ? { base64: image.base64, mimeType: image.mimeType } : undefined,
+        effectiveImage ? { base64: effectiveImage.base64, mimeType: effectiveImage.mimeType } : undefined,
       );
 
       this.conversationHistory.push({ role: 'assistant', content: response });
@@ -159,7 +189,7 @@ export class AIAssistantManager {
         };
       }
       console.warn('AI gateway error, falling back to local parser:', error);
-      if (!image) {
+      if (!hasAttachments) {
         const localResult = parseLocally(message, currentState);
         if (localResult) {
           localResult.messageAr = `⚠️ [وضع محلي]: ${localResult.messageAr}`;
@@ -170,8 +200,8 @@ export class AIAssistantManager {
       }
       return {
         type: 'error',
-        message: 'Could not analyze the attached image right now. Please try again shortly.',
-        messageAr: 'تعذر تحليل الصورة المرفقة حاليًا. يرجى المحاولة مرة أخرى بعد قليل.',
+        message: 'Could not analyze the attached file(s) right now. Please try again shortly.',
+        messageAr: 'تعذر تحليل الملفات المرفقة حاليًا. يرجى المحاولة مرة أخرى بعد قليل.',
       };
     }
   }

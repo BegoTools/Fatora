@@ -9,7 +9,7 @@
 import type { AppState, CompanySettings, TreasuryAccount, InvoiceDesign } from '@/types';
 import { createInvoiceSpreadsheetTemplate } from '@/components/invoice/invoiceSpreadsheetTemplate';
 import { idbGet, idbSet } from './idb';
-import { loadFromFile, saveToFile, getFileCache, setFileCache, isTauri, clearFileStore, setActiveTeamId, getActiveTeamId, flushDurableLocalState } from './fileStore';
+import { loadFromFile, saveToFile, getFileCache, setFileCache, isTauri, clearFileStore, setActiveTeamId, getActiveTeamId, flushDurableLocalState, forceOverwriteTenantState } from './fileStore';
 import { z } from 'zod';
 import { getDefaultWarehouses } from '@/services/warehouse';
 
@@ -82,7 +82,7 @@ function defaultTreasuryAccounts(): TreasuryAccount[] {
 // ============================================================
 export function getDefaultState(): AppState {
   return {
-    company: defaultCompany,
+    company: { ...defaultCompany },
     invoiceDesign: getDefaultInvoiceDesign(),
     categories: [],
     items: [],
@@ -160,7 +160,7 @@ export async function saveStateDurable(
   return flushDurableLocalState(state);
 }
 
-export { flushDurableLocalState };
+export { flushDurableLocalState, forceOverwriteTenantState };
 
 // ============================================================
 // التحميل غير المتزامن من طبقة التخزين عند بدء التطبيق.

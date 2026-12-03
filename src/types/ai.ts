@@ -18,6 +18,19 @@ export interface AIImageAttachment {
   name?: string;
 }
 
+export type AIFileKind = 'image' | 'pdf' | 'spreadsheet' | 'document' | 'text' | 'binary';
+
+export interface AIFileAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  kind: AIFileKind;
+  image?: AIImageAttachment;
+  extractedText?: string;
+  metaLabel?: string;
+}
+
 export interface AIAction {
   type: AIActionType;
   data: Record<string, unknown>;

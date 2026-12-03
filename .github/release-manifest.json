@@ -1,15 +1,15 @@
 {
-  "version": "1.0.4",
+  "version": "1.0.5",
   "channel": "stable",
   "update_type": "normal",
   "min_compatible_version": "",
   "deadline_utc": "",
-  "title_ar": "تحديث نظام التراخيص السحابي، تفعيل الفرق بالكامل، وإشعارات التحديث الفورية",
-  "title_en": "Cloud Licensing, Team-Wide Lifetime Activation & Instant Update Alerts",
-  "features_ar": "دعم أكواد التفعيل السريعة (FTR-XXXX-XXXX-XXXX) وتفعيل الفريق بالكامل بمفتاح واحد يُزامَن تلقائيًا لجميع أجهزة الموظفين | دعم مفاتيح التفعيل مدى الحياة مع إظهار معرّف الفريق وبصمة الجهاز بسهولة في الإعدادات | فتح نافذة إشعار التحديث الجديد تلقائيًا مع فحص دوري وتجاوز الكاش لوصول التحديثات فور صدورها",
-  "features_en": "Added short activation codes (FTR-XXXX-XXXX-XXXX) and team-wide licenses synced automatically across all team devices | Added lifetime license support with copyable Device Fingerprint and Team ID in Settings | Automatic What's New update modal, periodic background checks, and CDN cache-busting for faster release delivery",
-  "fixes_ar": "إضافة رسائل حالة فورية وواضحة داخل بطاقة تفعيل الترخيص مع استخراج تلقائي للكود عند لصق رسالة كاملة | تحسين توافق ومزامنة حالة الترخيص والتحديثات دون التأثير على العمل أوفلاين",
-  "fixes_en": "Added prominent inline error and success alerts in License Settings plus smart key extraction when pasting full messages | Hardened offline-safe license sync and update discovery",
+  "title_ar": "دعم رفع جميع الملفات للمساعد الذكي وإصلاح تصفير بيانات الشركة بالكامل",
+  "title_en": "Universal AI File Uploads & Reliable Company Database Reset",
+  "features_ar": "ترقية المساعد الذكي لاستقبال وتحليل جميع أنواع الملفات (PDF، Excel، CSV، Word DOCX، الملفات النصية، الصور، والملفات المضغوطة) بالسحب والإفلات أو الإرفاق المتعدد من الدردشة أو شريط الصفحات | نافذة تأكيد واضحة وآمنة لزر «تصفير كل البيانات» في الإعدادات مع خيار الإبقاء على بيانات الشركة وتصميم الفاتورة",
+  "features_en": "Upgraded AI Assistant to accept and analyze all file types (PDF, Excel, CSV, Word DOCX, text/JSON, images, and archives) via drag-and-drop or multi-attach in both AI Chat and inline page assistant | Added safe in-app confirmation modal for Reset All Data with option to preserve company profile and invoice design",
+  "fixes_ar": "إصلاح زر «تصفير كل البيانات» ليحذف بيانات الشركة بالكامل محليًا وعلى قاعدة البيانات السحابية Supabase بشكل متزامن ومؤكد دون عودة البيانات القديمة بعد إعادة التحميل مع الحفاظ التام على ترخيص الفريق وحسابات الدخول",
+  "fixes_en": "Fixed Reset All Data to atomically wipe both local storage and Supabase cloud team_data before completing, preventing stale cloud data from reappearing while safely preserving team licenses and user accounts",
   "support_url": "https://t.me/ahmed_mabrouk10",
   "support_contact": "ahmed.mabrouk.dev@gmail.com | Telegram: @ahmed_mabrouk10"
 }

@@ -6,7 +6,7 @@ import { parseWeightScaleBarcode } from './weightScale';
 import { performCashAudit } from './cashAudit';
 import { createMaintenanceReceipt, updateMaintenanceStatus, getTechnicianLedger } from './maintenance';
 import { simulateEInvoicePackage, generateUUID } from './einvoice';
-import { clearTransactionsOnly } from './databaseMaintenance';
+import { clearTransactionsOnly, buildCleanCompanyState } from './databaseMaintenance';
 
 describe('Journal Engine (postJournalEntry)', () => {
   it('posts a balanced journal entry successfully', () => {
@@ -150,5 +150,34 @@ describe('Database Maintenance', () => {
     expect(cleaned.customers[0].balance).toBe(0);
     expect(cleaned.salesInvoices).toHaveLength(0);
     expect(cleaned.customerTransactions).toEqual([]);
+  });
+
+  it('builds clean zeroed company state while preserving teamLicenseKey and optional company profile', () => {
+    const state = getDefaultState();
+    state.company.name = 'AZ PHARM';
+    state.company.nameAr = 'صيدلية النور';
+    state.teamLicenseKey = 'signed-team-token.abc';
+    state.items.push({ id: 'i1', name: 'Panadol', stockQuantity: 12 } as any);
+    state.customers.push({ id: 'c1', name: 'Ali', balance: 300 } as any);
+    state.suppliers.push({ id: 'sup1', name: 'Supplier 1', balance: 500 } as any);
+    state.salesInvoices.push({ id: 'inv1', total: 100 } as any);
+    state.treasuryAccounts[0].balance = 9500;
+    state.employees.push({ id: 'emp1', name: 'Sara' } as any);
+    state.journalEntries = [{ id: 'jr1' } as any];
+
+    const keptProfile = buildCleanCompanyState(state, { preserveCompanyProfile: true });
+    expect(keptProfile.items).toEqual([]);
+    expect(keptProfile.customers).toEqual([]);
+    expect(keptProfile.suppliers).toEqual([]);
+    expect(keptProfile.salesInvoices).toEqual([]);
+    expect(keptProfile.employees).toEqual([]);
+    expect(keptProfile.journalEntries).toEqual([]);
+    expect(keptProfile.treasuryAccounts.every(a => a.balance === 0)).toBe(true);
+    expect(keptProfile.teamLicenseKey).toBe('signed-team-token.abc');
+    expect(keptProfile.company.name).toBe('AZ PHARM');
+
+    const factory = buildCleanCompanyState(state, { preserveCompanyProfile: false });
+    expect(factory.company.name).toBe('My Store');
+    expect(factory.teamLicenseKey).toBe('signed-team-token.abc');
   });
 });

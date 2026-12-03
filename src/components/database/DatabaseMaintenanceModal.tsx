@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { FocusTrap } from '@/components/ui/FocusTrap';
 import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
-import { clearTransactionsOnly, resetEntireDatabase } from '@/services/databaseMaintenance';
+import { clearTransactionsOnly, resetCompanyDatabaseAsync } from '@/services/databaseMaintenance';
 import { Database, AlertOctagon, RefreshCw, Trash2 } from 'lucide-react';
 
 export function DatabaseMaintenanceModal({ isOpen, onClose }: { isOpen: boolean; onClose: () => void }) {
@@ -13,10 +13,13 @@ export function DatabaseMaintenanceModal({ isOpen, onClose }: { isOpen: boolean;
   const [confirmText, setConfirmText] = useState('');
   const [mode, setMode] = useState<'transactions' | 'entire' | null>(null);
   const [preserveBalances, setPreserveBalances] = useState(true);
+  const [preserveCompanyProfile, setPreserveCompanyProfile] = useState(true);
+  const [busy, setBusy] = useState(false);
 
   if (!isOpen) return null;
 
-  const handleExecute = () => {
+  const handleExecute = async () => {
+    if (busy) return;
     if (!isOwner) {
       showToast('صلاحية المالك مطلوبة لتنفيذ هذه العملية.', 'error');
       return;
@@ -30,6 +33,7 @@ export function DatabaseMaintenanceModal({ isOpen, onClose }: { isOpen: boolean;
       return;
     }
 
+    setBusy(true);
     try {
       const actor = { isOwner, readOnly, actorName: user?.name || 'Owner' };
       if (mode === 'transactions') {
@@ -37,15 +41,22 @@ export function DatabaseMaintenanceModal({ isOpen, onClose }: { isOpen: boolean;
         dispatch({ type: 'SET_STATE', payload: cleaned });
         showToast(t('database.transactionsCleared'), 'success');
       } else if (mode === 'entire') {
-        const fresh = resetEntireDatabase(actor);
-        dispatch({ type: 'SET_STATE', payload: fresh });
-        showToast(t('database.factoryResetSuccess'), 'success');
+        const res = await resetCompanyDatabaseAsync(state.data, actor, { preserveCompanyProfile });
+        dispatch({ type: 'SET_STATE', payload: res.state });
+        showToast(
+          res.cloudSynced
+            ? 'تم تصفير جميع بيانات الشركة محليًا وعلى قاعدة البيانات السحابية بنجاح.'
+            : t('database.factoryResetSuccess'),
+          'success',
+        );
       }
       setMode(null);
       setConfirmText('');
       onClose();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'تعذر تنفيذ عملية الصيانة.', 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -116,6 +127,18 @@ export function DatabaseMaintenanceModal({ isOpen, onClose }: { isOpen: boolean;
               </label>
             )}
 
+            {mode === 'entire' && (
+              <label className="flex items-center gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={preserveCompanyProfile}
+                  onChange={e => setPreserveCompanyProfile(e.target.checked)}
+                  className="rounded border-slate-400"
+                />
+                <span>الإبقاء على اسم وإعدادات الشركة وتصميم الفاتورة مع تصفير كل البيانات الأخرى</span>
+              </label>
+            )}
+
             <div>
               <label className="block text-gray-700 font-medium mb-1">
                 {t('database.typeWord')} <span className="font-bold text-rose-600">"{t('database.confirmWord')}"</span> {t('database.toContinue')}:
@@ -133,20 +156,22 @@ export function DatabaseMaintenanceModal({ isOpen, onClose }: { isOpen: boolean;
 
         <div className="flex justify-end gap-2 pt-3 border-t">
           <button
+            disabled={busy}
             onClick={() => {
               setMode(null);
               onClose();
             }}
-            className="px-4 py-2 text-gray-600 bg-gray-100 rounded-xl text-sm"
+            className="px-4 py-2 text-gray-600 bg-gray-100 rounded-xl text-sm disabled:opacity-50"
           >
             إلغاء
           </button>
           {isOwner && mode && (
             <button
-              onClick={handleExecute}
-              className="px-5 py-2 text-white bg-rose-600 hover:bg-rose-700 rounded-xl text-sm font-bold transition"
+              disabled={busy}
+              onClick={() => void handleExecute()}
+              className="px-5 py-2 text-white bg-rose-600 hover:bg-rose-700 rounded-xl text-sm font-bold transition disabled:opacity-50"
             >
-              {t('database.confirmExecution')}
+              {busy ? (i18n.language === 'ar' ? 'جاري التصفير...' : 'Resetting...') : t('database.confirmExecution')}
             </button>
           )}
         </div>

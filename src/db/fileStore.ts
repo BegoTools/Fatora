@@ -433,6 +433,122 @@ export async function clearFileStore(teamId?: string | null): Promise<void> {
   await idbDeleteMany([stateKey(targetTeamId), pendingKey(targetTeamId), versionKey(targetTeamId)]);
 }
 
+/**
+ * Authoritatively overwrites both local durable storage and Supabase `team_data`
+ * for the active tenant (used by Reset-to-Zero so old cloud data never returns on reload).
+ */
+export async function forceOverwriteTenantState(
+  state: AppState,
+  expectedTeamId?: string | null,
+): Promise<{ ok: boolean; cloudSynced: boolean; error?: string }> {
+  await writeQueue.catch(() => { /* drain pending writes */ });
+
+  const user = await getCurrentUser().catch(() => null);
+  const scopedTeamId = expectedTeamId !== undefined ? expectedTeamId : (activeTeamId ?? user?.teamId ?? null);
+
+  fileCache = state;
+  pendingGeneration += 1;
+  hasUnsyncedConflict = false;
+
+  await idbSetMany(
+    [
+      [stateKey(scopedTeamId), state],
+      [pendingKey(scopedTeamId), Boolean(user?.teamId)],
+    ],
+    true,
+  );
+
+  if (!user || !user.teamId) {
+    await idbSetMany([[pendingKey(scopedTeamId), false]], true);
+    lastLocalSaveStatus = {
+      ok: true,
+      generation: pendingGeneration,
+      savedAt: new Date().toISOString(),
+      errorCode: null,
+      pendingCloudSync: false,
+    };
+    return { ok: true, cloudSynced: false };
+  }
+
+  if (scopedTeamId && scopedTeamId !== user.teamId) {
+    return { ok: false, cloudSynced: false, error: 'Cross-tenant reset blocked' };
+  }
+
+  const teamId = user.teamId;
+  emitSyncStatus('syncing');
+
+  try {
+    const { data: existingRow, error: readErr } = await supabase
+      .from('team_data')
+      .select('version')
+      .eq('team_id', teamId)
+      .maybeSingle();
+
+    if (readErr) {
+      emitSyncStatus('error');
+      return { ok: true, cloudSynced: false, error: readErr.message };
+    }
+
+    const nowIso = new Date().toISOString();
+    let nextVersion = 1;
+
+    if (existingRow) {
+      const currentVer = typeof existingRow.version === 'number' ? existingRow.version : 1;
+      nextVersion = currentVer + 1;
+      const { error: updErr } = await supabase
+        .from('team_data')
+        .update({
+          state_json: state,
+          version: nextVersion,
+          updated_at: nowIso,
+        })
+        .eq('team_id', teamId);
+      if (updErr) {
+        emitSyncStatus('error');
+        return { ok: true, cloudSynced: false, error: updErr.message };
+      }
+    } else {
+      const { error: insErr } = await supabase
+        .from('team_data')
+        .insert({
+          team_id: teamId,
+          state_json: state,
+          version: 1,
+          updated_at: nowIso,
+        });
+      if (insErr) {
+        emitSyncStatus('error');
+        return { ok: true, cloudSynced: false, error: insErr.message };
+      }
+    }
+
+    knownRemoteVersion = nextVersion;
+    await idbSetMany(
+      [
+        [pendingKey(teamId), false],
+        [versionKey(teamId), nextVersion],
+      ],
+      true,
+    );
+    lastLocalSaveStatus = {
+      ok: true,
+      generation: pendingGeneration,
+      savedAt: nowIso,
+      errorCode: null,
+      pendingCloudSync: false,
+    };
+    emitSyncStatus('success');
+    return { ok: true, cloudSynced: true };
+  } catch (err) {
+    emitSyncStatus('error');
+    return {
+      ok: true,
+      cloudSynced: false,
+      error: err instanceof Error ? err.message : 'Cloud sync failed',
+    };
+  }
+}
+
 export async function getDataDir(): Promise<string | null> {
   if (!isTauri()) return null;
   try {

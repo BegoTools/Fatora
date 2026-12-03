@@ -6,7 +6,8 @@ import { Save, Upload, Download, RotateCcw, Building2, Globe, Database, Users, S
 import { LicenseSettings } from '@/components/settings/LicenseSettings';
 import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
-import { resetToZero, exportState, importState } from '@/db';
+import { exportState, importState } from '@/db';
+import { resetCompanyDatabaseAsync } from '@/services/databaseMaintenance';
 import { restoreSignedBackup } from '@/db/backup';
 import { getPlatformAdminStatus } from '@/services/ai/providers';
 import { PlatformAdminAIPanel } from '@/components/settings/PlatformAdminAIPanel';
@@ -55,6 +56,9 @@ export function Settings() {
   const [showSectorModal, setShowSectorModal] = useState(false);
   const [showDbMaintenanceModal, setShowDbMaintenanceModal] = useState(false);
   const [showCashAuditModal, setShowCashAuditModal] = useState(false);
+  const [showResetToZeroModal, setShowResetToZeroModal] = useState(false);
+  const [resettingToZero, setResettingToZero] = useState(false);
+  const [preserveCompanyOnReset, setPreserveCompanyOnReset] = useState(true);
 
   const [showRoleModal, setShowRoleModal] = useState(false);
   const [editingRole, setEditingRole] = useState<RoleDefinition | null>(null);
@@ -180,12 +184,42 @@ export function Settings() {
   };
   const handleResetToZero = () => {
     if (!isOwner) { toast.error(t('settings.errForbidden')); return; }
-    if (readOnly) { toast.warning('التطبيق في وضع القراءة فقط.'); return; }
-    if (window.confirm(t('settings.resetToZeroConfirm'))) {
-      const fresh = resetToZero();
-      dispatch({ type: 'SET_STATE', payload: fresh });
-      toast.success(t('settings.resetToZeroDone'));
-      window.location.reload();
+    if (readOnly) { toast.warning(isRTL ? 'التطبيق في وضع القراءة فقط.' : 'Application is in read-only mode.'); return; }
+    setShowResetToZeroModal(true);
+  };
+
+  const confirmResetToZero = async () => {
+    if (resettingToZero) return;
+    if (!isOwner) { toast.error(t('settings.errForbidden')); return; }
+    if (readOnly) { toast.warning(isRTL ? 'التطبيق في وضع القراءة فقط.' : 'Application is in read-only mode.'); return; }
+    setResettingToZero(true);
+    try {
+      const res = await resetCompanyDatabaseAsync(
+        state.data,
+        { isOwner, readOnly, actorName: currentUser?.name || 'Owner' },
+        { preserveCompanyProfile: preserveCompanyOnReset },
+      );
+      dispatch({ type: 'SET_STATE', payload: res.state });
+      setCompanyForm({ ...res.state.company });
+      setDesignForm(res.state.invoiceDesign);
+      setShowResetToZeroModal(false);
+      if (res.cloudSynced) {
+        toast.success(
+          isRTL
+            ? 'تم تصفير كل بيانات الشركة محليًا وعلى قاعدة البيانات السحابية بنجاح.'
+            : 'All company data was reset locally and in the cloud database.',
+        );
+      } else {
+        toast.success(t('settings.resetToZeroDone'));
+      }
+    } catch (err) {
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : (isRTL ? 'تعذر تصفير البيانات.' : 'Failed to reset data.'),
+      );
+    } finally {
+      setResettingToZero(false);
     }
   };
 
@@ -1116,6 +1150,78 @@ export function Settings() {
               <div className={`flex justify-end gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
                 <button onClick={() => setShowImportModal(false)} className="px-4 py-2 border border-border rounded-lg text-sm text-muted-foreground">{t('common.cancel')}</button>
                 <button onClick={handleImport} disabled={!importText.trim()} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50">{t('settings.restoreData')}</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Reset to Zero Confirmation Modal */}
+      {showResetToZeroModal && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
+          <div className="bg-card rounded-2xl shadow-xl border border-border w-full max-w-md overflow-hidden">
+            <div className={`p-5 border-b border-border flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
+              <div className="flex items-center gap-2 text-rose-600 dark:text-rose-400">
+                <RotateCcw size={20} />
+                <h3 className="text-lg font-bold">{t('settings.resetToZero')}</h3>
+              </div>
+              <button
+                type="button"
+                disabled={resettingToZero}
+                onClick={() => setShowResetToZeroModal(false)}
+                className="p-1.5 rounded hover:bg-accent disabled:opacity-50"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="p-5 space-y-4">
+              <p className="text-sm text-foreground leading-relaxed">
+                {t('settings.resetToZeroConfirm')}
+              </p>
+              <div className="rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 p-3 text-xs text-rose-800 dark:text-rose-200 space-y-1">
+                <p className="font-semibold">
+                  {isRTL
+                    ? 'سيتم مسح جميع الأصناف والفئات والعملاء والموردين والفواتير والمخزون والخزينة والقيود والموظفين محليًا وعلى السحابة.'
+                    : 'All items, categories, customers, suppliers, invoices, stock, treasury, journals, and HR records will be cleared locally and in the cloud.'}
+                </p>
+                <p>
+                  {isRTL
+                    ? 'لن يتأثر حساب الدخول أو أعضاء الفريق أو الترخيص المفعّل.'
+                    : 'Your login account, team members, and active license will remain intact.'}
+                </p>
+              </div>
+              <label className={`flex items-center gap-2.5 p-3 rounded-xl border border-border bg-muted/30 text-xs text-foreground cursor-pointer ${isRTL ? 'flex-row-reverse text-right' : ''}`}>
+                <input
+                  type="checkbox"
+                  checked={preserveCompanyOnReset}
+                  onChange={(e) => setPreserveCompanyOnReset(e.target.checked)}
+                  disabled={resettingToZero}
+                  className="rounded border-border"
+                />
+                <span>
+                  {isRTL
+                    ? 'الإبقاء على اسم وإعدادات الشركة وتصميم الفاتورة (موصى به عند إعادة البدء بمنتجات جديدة)'
+                    : 'Keep company profile settings and invoice design (recommended when starting fresh)'}
+                </span>
+              </label>
+              <div className={`flex justify-end gap-2 pt-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                <button
+                  type="button"
+                  disabled={resettingToZero}
+                  onClick={() => setShowResetToZeroModal(false)}
+                  className="px-4 py-2 border border-border rounded-xl text-sm text-muted-foreground hover:bg-accent disabled:opacity-50"
+                >
+                  {t('common.cancel')}
+                </button>
+                <button
+                  type="button"
+                  disabled={resettingToZero}
+                  onClick={() => void confirmResetToZero()}
+                  className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-sm font-bold disabled:opacity-50 flex items-center gap-2"
+                >
+                  <RotateCcw size={15} className={resettingToZero ? 'animate-spin' : ''} />
+                  <span>{resettingToZero ? (isRTL ? 'جاري التصفير...' : 'Resetting...') : t('settings.resetToZero')}</span>
+                </button>
               </div>
             </div>
           </div>

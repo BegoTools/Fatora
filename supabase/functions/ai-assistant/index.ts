@@ -510,7 +510,7 @@ Deno.serve(async (req: Request) => {
   }
 
   let systemPrompt = SERVER_SECURITY_GUARD;
-  let userPrompt = String(body.prompt || "").slice(0, 12000);
+  let userPrompt = String(body.prompt || "").slice(0, 28000);
   const jsonMode = action !== "test_provider";
 
   if (action === "test_provider") {
@@ -520,7 +520,7 @@ Deno.serve(async (req: Request) => {
     systemPrompt = `${SERVER_SECURITY_GUARD}\n\nحلل شكل نموذج الفاتورة المرفق وحوله إلى تخطيط جدول قابل للتحرير.\nأعد JSON فقط بلا Markdown وبالهيكل التالي:\n{"columnWidths":[120],"rowHeights":[28],"cells":[{"row":0,"column":0,"value":"نص أو {{invoice.number}}","rowSpan":1,"columnSpan":1,"style":{"bold":true,"align":"right","verticalAlign":"top","border":true,"borderWidth":1,"borderStyle":"solid","fontSize":13,"color":"#111111","backgroundColor":"#ffffff"}}]}\nالقواعد: 1-12 أعمدة و1-120 صفًا، وأرقام الصفوف/الأعمدة تبدأ من صفر. لا تنشئ HTML أو JavaScript أو روابط. حافظ على النصوص المرئية، واستخدم فقط حقول Fatora المعروفة مثل {{company.name}} و{{invoice.number}} و{{customer.name}} و{{invoice.total}} و{{item.0.name}} عندما يكون مكانها واضحًا.`;
     userPrompt = "Analyze the attached invoice template and output JSON only.";
   } else {
-    const contextText = String(body.context || "").slice(0, 16000);
+    const contextText = String(body.context || "").slice(0, 28000);
     systemPrompt = `${SERVER_SECURITY_GUARD}\n\n${contextText}`;
   }
 

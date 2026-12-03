@@ -1,13 +1,13 @@
 // ============================================================
 // Fatora ERP - أدوات صيانة وتنظيف قاعدة البيانات (Section 7.4)
 // ------------------------------------------------------------
-// 1. مسح وإعادة ضبط الكل (Clear All / Reset to Zero).
+// 1. مسح وإعادة ضبط الكل (Clear All / Reset to Zero) محليًا وسحابيًا.
 // 2. مسح الحركات المالية فقط والإبقاء على بطاقات الأصناف والعملاء والموردين (Clear Transactions Only)
 //    لبداية سنة مالية جديدة نظيفة مع خيار ترحيل الأرصدة الافتتاحية.
 // ============================================================
 
 import type { AppState, CustomerTransaction, JournalEntry, Transaction } from '@/types';
-import { getDefaultState, saveState } from '@/db';
+import { forceOverwriteTenantState, getDefaultState, saveState } from '@/db';
 import { round2 } from '@/lib/money';
 import { toLocalDateKey } from '@/services/reporting';
 
@@ -26,14 +26,78 @@ function assertMaintenanceAuthorized(actor?: MaintenanceActorContext): void {
   }
 }
 
-/**
- * إعادة تصفير قاعدة البيانات بالكامل (Clean Reset)
- */
-export function resetEntireDatabase(actor?: MaintenanceActorContext): AppState {
-  assertMaintenanceAuthorized(actor);
+export function buildCleanCompanyState(
+  currentState?: AppState,
+  options?: { preserveCompanyProfile?: boolean },
+): AppState {
   const fresh = getDefaultState();
+  if (currentState?.teamLicenseKey) {
+    fresh.teamLicenseKey = currentState.teamLicenseKey;
+  }
+  if (options?.preserveCompanyProfile && currentState) {
+    if (currentState.company) {
+      fresh.company = { ...currentState.company };
+    }
+    if (currentState.invoiceDesign) {
+      fresh.invoiceDesign = { ...currentState.invoiceDesign };
+    }
+    if (currentState.sectorProfile) {
+      fresh.sectorProfile = { ...currentState.sectorProfile };
+    }
+  }
+  return fresh;
+}
+
+function clearLocalOperationalDrafts(): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      if (!k) continue;
+      if (
+        k.startsWith('fatora.pos.suspended-sales.') ||
+        k.startsWith('easy-store.pos.suspended-sales.')
+      ) {
+        keysToRemove.push(k);
+      }
+    }
+    for (const k of keysToRemove) {
+      window.localStorage.removeItem(k);
+    }
+  } catch {
+    /* ignore storage cleanup errors */
+  }
+}
+
+/**
+ * إعادة تصفير قاعدة البيانات بالكامل (متزامن — للتوافق الخلفي والاختبارات)
+ */
+export function resetEntireDatabase(actor?: MaintenanceActorContext, currentState?: AppState): AppState {
+  assertMaintenanceAuthorized(actor);
+  const fresh = buildCleanCompanyState(currentState, { preserveCompanyProfile: false });
   saveState(fresh);
   return fresh;
+}
+
+/**
+ * إعادة تصفير بيانات الشركة بالكامل محليًا وعلى قاعدة البيانات السحابية Supabase بشكل مؤكد
+ * مع الحفاظ التام على الترخيص وحسابات المستخدمين (وخيار الإبقاء على بيانات الشركة وتصميم الفاتورة).
+ */
+export async function resetCompanyDatabaseAsync(
+  currentState: AppState,
+  actor?: MaintenanceActorContext,
+  options?: { preserveCompanyProfile?: boolean },
+): Promise<{ state: AppState; cloudSynced: boolean; cloudError?: string }> {
+  assertMaintenanceAuthorized(actor);
+  const fresh = buildCleanCompanyState(currentState, options);
+  clearLocalOperationalDrafts();
+  const syncRes = await forceOverwriteTenantState(fresh);
+  return {
+    state: fresh,
+    cloudSynced: syncRes.cloudSynced,
+    cloudError: syncRes.error,
+  };
 }
 
 /**
