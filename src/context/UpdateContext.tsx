@@ -176,6 +176,7 @@ export function UpdateProvider({
 
   const inFlightCheckRef = useRef(false);
   const inFlightInstallRef = useRef(false);
+  const autoOpenedVersionsRef = useRef<Set<string>>(new Set());
 
   const reportIncident = useCallback(
     async (stage: UpdateIncidentStage, errorCode: string | null, targetVersion?: string | null, existingRef?: string | null) => {
@@ -286,7 +287,8 @@ export function UpdateProvider({
       setLastErrorCode(null);
 
       try {
-        const res = await fetch(DEFAULT_UPDATE_CONFIG.catalogUrl, { cache: 'no-store' });
+        const sep = DEFAULT_UPDATE_CONFIG.catalogUrl.includes('?') ? '&' : '?';
+        const res = await fetch(`${DEFAULT_UPDATE_CONFIG.catalogUrl}${sep}t=${Date.now()}`, { cache: 'no-store' });
         if (!res.ok) {
           throw new Error(`HTTP ${res.status}`);
         }
@@ -338,6 +340,12 @@ export function UpdateProvider({
             await runPreUpdateSafetyGate();
           }
           setWhatsNewOpen(true);
+        } else if (
+          snoozedVersion !== decision.release.version &&
+          !autoOpenedVersionsRef.current.has(decision.release.version)
+        ) {
+          autoOpenedVersionsRef.current.add(decision.release.version);
+          setWhatsNewOpen(true);
         }
       } catch (err) {
         const code = classifyErrorCode(err);
@@ -353,14 +361,18 @@ export function UpdateProvider({
         inFlightCheckRef.current = false;
       }
     },
-    [arch, channel, currentVersion, lastCheckedAt, platform, reportIncident],
+    [arch, channel, currentVersion, lastCheckedAt, platform, reportIncident, snoozedVersion],
   );
 
-  // Non-blocking startup check + throttled online check & incident flush
+  // Non-blocking startup check + periodic 15m check + online check & incident flush
   useEffect(() => {
     const timer = window.setTimeout(() => {
       void checkForUpdates({ manual: false });
     }, 2500);
+
+    const periodicTimer = window.setInterval(() => {
+      void checkForUpdates({ manual: false });
+    }, 15 * 60 * 1000);
 
     const handleOnline = () => {
       void flushPendingUpdateIncidents();
@@ -371,6 +383,7 @@ export function UpdateProvider({
     window.addEventListener('online', handleOnline);
     return () => {
       window.clearTimeout(timer);
+      window.clearInterval(periodicTimer);
       window.removeEventListener('online', handleOnline);
     };
   }, [checkForUpdates]);

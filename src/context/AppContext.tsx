@@ -80,6 +80,7 @@ type Action =
   | { type: 'ADD_MAINTENANCE_RECEIPT'; payload: MaintenanceReceipt }
   | { type: 'UPDATE_MAINTENANCE_STATUS'; payload: { id: string; status: MaintenanceStatus; finalCost?: number; collectBalance?: boolean; payCommission?: boolean; paymentMethod?: PaymentMethod } }
   | { type: 'ADD_CUSTOMER_TRANSACTION'; payload: CustomerTransaction }
+  | { type: 'SET_TEAM_LICENSE_KEY'; payload: string | undefined }
   | { type: 'RESET_DEMO' };
 
 // ─── State Shape ───────────────────────────────────────────────
@@ -2751,6 +2752,15 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
       return { ...state, data: newData };
     }
 
+    case 'SET_TEAM_LICENSE_KEY': {
+      newData = {
+        ...state.data,
+        teamLicenseKey: action.payload,
+      };
+      saveState(newData);
+      return { ...state, data: newData };
+    }
+
     case 'RESET_DEMO': {
       const fresh = getDefaultState();
       saveState(fresh);
@@ -2779,7 +2789,7 @@ interface AppContextValue {
 const AppContext = createContext<AppContextValue | null>(null);
 
 // الإجراءات المسموح بها في وضع القراءة فقط (تنقل/قراءة) — لا تعديل للبيانات
-const READ_ONLY_ALLOWED_ACTIONS = new Set<Action['type']>(['SET_STATE', 'SET_MODULE', 'MARK_NOTIFICATION_READ']);
+const READ_ONLY_ALLOWED_ACTIONS = new Set<Action['type']>(['SET_STATE', 'SET_MODULE', 'MARK_NOTIFICATION_READ', 'SET_TEAM_LICENSE_KEY']);
 
 // ─── Provider ──────────────────────────────────────────────────
 

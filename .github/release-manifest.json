@@ -1,15 +1,15 @@
 {
-  "version": "1.0.3",
+  "version": "1.0.4",
   "channel": "stable",
   "update_type": "normal",
   "min_compatible_version": "",
   "deadline_utc": "",
-  "title_ar": "تحديث المحاسبة المتقدمة، ضريبة القيمة المضافة، كشف حساب الموردين، والترخيص",
-  "title_en": "Advanced Accounting, Full VAT Engine, Supplier Statements & Licensing",
-  "features_ar": "تفعيل منظومة ضريبة القيمة المضافة الكاملة (المدخلات والمخرجات) في المبيعات والمشتريات والمرتجعات والاستبدال مع إعدادات النسبة والأسعار الشاملة للضريبة | إضافة التقارير المالية الكاملة: ميزان المراجعة، الميزانية العمومية، دفتر اليومية مع البحث، وملخص ضريبة القيمة المضافة | إضافة كشف حساب الموردين التفصيلي ودعم وحدات التعبئة المتعددة في فواتير المبيعات والمشتريات | إضافة تبويب الترخيص والتفعيل داخل الإعدادات وتوحيد هوية Fatora ERP مع نافذة سطح مكتب أوسع",
-  "features_en": "Full Input & Output VAT engine across Sales, Purchases, Returns, and Exchanges with configurable VAT rate and tax-inclusive pricing | Added comprehensive Financial Reports: Trial Balance, Balance Sheet, searchable Journal Entries ledger, and VAT Summary | Added detailed Supplier Account Statement and multi-unit pack support in Sales & Purchases | Added License & Activation settings tab and unified Fatora ERP branding with improved desktop window dimensions",
-  "fixes_ar": "تشديد دقة المحاسبة والخزينة: توحيد إشارات المصروفات ومنع السحب على المكشوف وعزل الرصيد السابق للعميل عن متبقي الفاتورة ومنع الآجل للعميل النقدي | تحسين معالجة الرواتب والسلف وتسوية الصيانة وفروق الجرد وإغلاق الفترة المالية مع تغطية اختبارات شاملة",
-  "fixes_en": "Hardened accounting & treasury controls: symmetric rounding, unified outflow signs, overdraft protection, isolated previous customer balance, walk-in credit blocking, and credit limit enforcement | Improved payroll/advance FIFO deductions, maintenance commission accounting, stock count variance posting, and period rollover with full audit regression tests",
+  "title_ar": "تحديث نظام التراخيص السحابي، تفعيل الفرق بالكامل، وإشعارات التحديث الفورية",
+  "title_en": "Cloud Licensing, Team-Wide Lifetime Activation & Instant Update Alerts",
+  "features_ar": "دعم أكواد التفعيل السريعة (FTR-XXXX-XXXX-XXXX) وتفعيل الفريق بالكامل بمفتاح واحد يُزامَن تلقائيًا لجميع أجهزة الموظفين | دعم مفاتيح التفعيل مدى الحياة مع إظهار معرّف الفريق وبصمة الجهاز بسهولة في الإعدادات | فتح نافذة إشعار التحديث الجديد تلقائيًا مع فحص دوري وتجاوز الكاش لوصول التحديثات فور صدورها",
+  "features_en": "Added short activation codes (FTR-XXXX-XXXX-XXXX) and team-wide licenses synced automatically across all team devices | Added lifetime license support with copyable Device Fingerprint and Team ID in Settings | Automatic What's New update modal, periodic background checks, and CDN cache-busting for faster release delivery",
+  "fixes_ar": "إضافة رسائل حالة فورية وواضحة داخل بطاقة تفعيل الترخيص مع استخراج تلقائي للكود عند لصق رسالة كاملة | تحسين توافق ومزامنة حالة الترخيص والتحديثات دون التأثير على العمل أوفلاين",
+  "fixes_en": "Added prominent inline error and success alerts in License Settings plus smart key extraction when pasting full messages | Hardened offline-safe license sync and update discovery",
   "support_url": "https://t.me/ahmed_mabrouk10",
   "support_contact": "ahmed.mabrouk.dev@gmail.com | Telegram: @ahmed_mabrouk10"
 }

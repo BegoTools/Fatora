@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.0.3';
+export const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.0.4';
 
 export type ReleasePlatform = 'windows' | 'android' | 'ios';
 export type ReleaseArch = 'x86_64' | 'aarch64' | 'universal';
@@ -57,7 +57,7 @@ export const DEFAULT_UPDATE_CONFIG = {
     import.meta.env.VITE_SUPPORT_URL ||
     'https://github.com/BegoTools/BegoTools-Fatora-Releases/issues',
   supportContact: import.meta.env.VITE_SUPPORT_CONTACT || '',
-  checkCooldownMs: 15 * 60 * 1000,
+  checkCooldownMs: 2 * 60 * 1000,
 } as const;
 
 const SEMVER_RE =

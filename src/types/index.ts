@@ -777,6 +777,8 @@ export interface AppState {
   bundleAssemblies?: import('../services/warehouse').BundleAssembly[];
   paymentAllocations?: PaymentAllocation[];
   lockedTreasuryAccounts?: Record<string, TreasuryShiftLock>;
+  /** Shared signed license token synced across all members of the active team. */
+  teamLicenseKey?: string;
 }
 
 // ============================================================

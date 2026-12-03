@@ -1,29 +1,16 @@
 #!/usr/bin/env node
 // ============================================================
-// Fatora ERP - مولّد مفاتيح الترخيص (License Key Generator)
+// Fatora ERP - مولّد مفاتيح الترخيص (License Key Generator CLI)
 // ------------------------------------------------------------
-// أداة جانبية تُستخدم بواسطة المطوّر/البائع لتوليد مفاتيح ترخيص
-// للعملاء. تعمل offline بالكامل (لا سيرفر) وتُنتج مفتاحًا موقّعًا
-// HMAC مرتبطًا ببصمة جهاز العميل.
-//
+// يدعم التفعيل لجهاز واحد أو لفريق كامل، وبمدة محددة أو مدى الحياة.
 // الاستخدام:
-//   node scripts/generate-license.mjs <deviceFingerprint> <customerName> [expiryYYYY-MM-DD]
-//
-// مثال:
-//   node scripts/generate-license.mjs a1b2c3... "متجر النور" 2026-12-31
-//
-// للحصول على بصمة الجهاز: افتح التطبيق → الإعدادات → الترخيص →
-// «بصمة هذا الجهاز».
+//   node scripts/generate-license.mjs <deviceOrTeamId> <customerName> [expiryYYYY-MM-DD | lifetime] [--scope team]
 // ============================================================
 
 import { webcrypto } from 'node:crypto';
 
 const LICENSE_SIGNING_SECRET = 'fatora_erp_license_signing_v1';
-
-async function sha256(input) {
-  const buf = await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
-  return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
-}
+const LIFETIME_COMPAT_EXPIRY = '2099-12-31T23:59:59.000Z';
 
 async function signLicense(message) {
   const enc = new TextEncoder().encode(LICENSE_SIGNING_SECRET);
@@ -37,34 +24,46 @@ function toBase64(str) {
 }
 
 async function main() {
-  const [device, customerName, expiryArg] = process.argv.slice(2);
+  const rawArgs = process.argv.slice(2);
+  let scope = 'device';
+  const positional = [];
 
-  if (!device || !customerName) {
-    console.error('الاستخدام: node scripts/generate-license.mjs <deviceFingerprint> <customerName> [expiryYYYY-MM-DD]');
-    console.error('مثال: node scripts/generate-license.mjs a1b2c3... "متجر النور" 2026-12-31');
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    if (rawArgs[i] === '--scope' && rawArgs[i + 1]) {
+      scope = rawArgs[i + 1] === 'team' ? 'team' : 'device';
+      i += 1;
+    } else if (rawArgs[i] === '--team') {
+      scope = 'team';
+    } else {
+      positional.push(rawArgs[i]);
+    }
+  }
+
+  const [targetId, customerName, expiryArg] = positional;
+
+  if (!targetId || !customerName) {
+    console.error('الاستخدام: node scripts/generate-license.mjs <deviceOrTeamId> <customerName> [expiryYYYY-MM-DD | lifetime] [--scope team]');
     process.exit(1);
   }
 
-  let expiryAt;
-  if (expiryArg) {
+  const isLifetime = !expiryArg || expiryArg.toLowerCase() === 'lifetime';
+  let expiryAt = LIFETIME_COMPAT_EXPIRY;
+  if (!isLifetime) {
     expiryAt = new Date(`${expiryArg}T23:59:59Z`).toISOString();
     if (Number.isNaN(new Date(expiryAt).getTime())) {
-      console.error('تاريخ انتهاء غير صالح. استخدم صيغة YYYY-MM-DD');
+      console.error('تاريخ انتهاء غير صالح. استخدم صيغة YYYY-MM-DD أو lifetime');
       process.exit(1);
     }
-  } else {
-    // افتراضيًا: سنة من اليوم
-    const d = new Date();
-    d.setFullYear(d.getFullYear() + 1);
-    expiryAt = d.toISOString();
   }
 
   const payload = {
-    device,
+    type: 'license',
+    scope,
+    ...(scope === 'team' ? { teamId: targetId } : { device: targetId }),
     customerName,
     issuedAt: new Date().toISOString(),
+    lifetime: isLifetime,
     expiryAt,
-    type: 'license',
   };
 
   const payloadStr = JSON.stringify(payload);
@@ -76,11 +75,10 @@ async function main() {
   console.log('  Fatora ERP — مفتاح الترخيص');
   console.log('========================================');
   console.log(`العميل:    ${customerName}`);
-  console.log(`بصمة الجهاز: ${device}`);
-  console.log(`الإصدار:   ${payload.issuedAt}`);
-  console.log(`الانتهاء:  ${expiryAt}`);
+  console.log(`النطاق:    ${scope === 'team' ? 'الفريق بالكامل' : 'جهاز محدد'}`);
+  console.log(`المعرّف:   ${targetId}`);
+  console.log(`الصلاحية:  ${isLifetime ? 'مدى الحياة' : expiryAt}`);
   console.log('----------------------------------------');
-  console.log('مفتاح الترخيص:');
   console.log(licenseKey);
   console.log('========================================');
 }
