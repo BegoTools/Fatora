@@ -8,7 +8,7 @@ const resources = {
       app: {
         name: 'Fatora ERP',
         tagline: 'Retail ERP System',
-        version: 'v1.0.5',
+        version: 'v1.0.6',
       },
       nav: {
         dashboard: 'Dashboard',
@@ -902,7 +902,7 @@ const resources = {
       app: {
         name: 'Fatora ERP',
         tagline: 'نظام إدارة المخازن والحسابات',
-        version: 'v1.0.5',
+        version: 'v1.0.6',
       },
       nav: {
         dashboard: 'لوحة التحكم',

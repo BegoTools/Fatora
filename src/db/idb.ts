@@ -67,17 +67,35 @@ export async function idbGet<T>(key: string, strict = false): Promise<T | null> 
         try {
           const req = indexedDB.open(LEGACY_DB_NAME, DB_VERSION);
           req.onupgradeneeded = () => {
-            if (!req.result.objectStoreNames.contains(STORE)) req.result.createObjectStore(STORE);
+            req.transaction?.abort();
           };
           req.onsuccess = () => {
+            const ldb = req.result;
             try {
-              const ldb = req.result;
-              if (!ldb.objectStoreNames.contains(STORE)) { resolve(null); return; }
+              if (!ldb.objectStoreNames.contains(STORE)) {
+                ldb.close();
+                resolve(null);
+                return;
+              }
               const tx = ldb.transaction(STORE, 'readonly');
               const getReq = tx.objectStore(STORE).get(key);
-              getReq.onsuccess = () => resolve((getReq.result ?? null) as T | null);
-              getReq.onerror = () => resolve(null);
-            } catch { resolve(null); }
+              getReq.onsuccess = () => {
+                const res = (getReq.result ?? null) as T | null;
+                ldb.close();
+                resolve(res);
+              };
+              getReq.onerror = () => {
+                ldb.close();
+                resolve(null);
+              };
+              tx.onabort = () => {
+                ldb.close();
+                resolve(null);
+              };
+            } catch {
+              ldb.close();
+              resolve(null);
+            }
           };
           req.onerror = () => resolve(null);
         } catch { resolve(null); }
@@ -120,11 +138,114 @@ export async function idbDelete(key: string): Promise<void> {
   return idbDeleteMany([key]);
 }
 
+async function deleteLegacyKeys(keys: string[]): Promise<void> {
+  if (keys.length === 0 || typeof indexedDB === 'undefined') return;
+  try {
+    if (typeof indexedDB.databases === 'function') {
+      const dbs = await indexedDB.databases();
+      if (!dbs.some((entry) => entry.name === LEGACY_DB_NAME)) return;
+    }
+    await new Promise<void>((resolve) => {
+      try {
+        const req = indexedDB.open(LEGACY_DB_NAME, DB_VERSION);
+        req.onupgradeneeded = () => {
+          req.transaction?.abort();
+        };
+        req.onsuccess = () => {
+          const ldb = req.result;
+          try {
+            if (!ldb.objectStoreNames.contains(STORE)) {
+              ldb.close();
+              resolve();
+              return;
+            }
+            const tx = ldb.transaction(STORE, 'readwrite');
+            const store = tx.objectStore(STORE);
+            for (const key of keys) {
+              store.delete(key);
+            }
+            tx.oncomplete = () => {
+              ldb.close();
+              resolve();
+            };
+            tx.onerror = () => {
+              ldb.close();
+              resolve();
+            };
+            tx.onabort = () => {
+              ldb.close();
+              resolve();
+            };
+          } catch {
+            ldb.close();
+            resolve();
+          }
+        };
+        req.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  } catch {
+    /* ignore legacy cleanup failures */
+  }
+}
+
+async function clearLegacyDB(): Promise<void> {
+  if (typeof indexedDB === 'undefined') return;
+  try {
+    if (typeof indexedDB.databases === 'function') {
+      const dbs = await indexedDB.databases();
+      if (!dbs.some((entry) => entry.name === LEGACY_DB_NAME)) return;
+    }
+    await new Promise<void>((resolve) => {
+      try {
+        const req = indexedDB.open(LEGACY_DB_NAME, DB_VERSION);
+        req.onupgradeneeded = () => {
+          req.transaction?.abort();
+        };
+        req.onsuccess = () => {
+          const ldb = req.result;
+          try {
+            if (!ldb.objectStoreNames.contains(STORE)) {
+              ldb.close();
+              resolve();
+              return;
+            }
+            const tx = ldb.transaction(STORE, 'readwrite');
+            tx.objectStore(STORE).clear();
+            tx.oncomplete = () => {
+              ldb.close();
+              resolve();
+            };
+            tx.onerror = () => {
+              ldb.close();
+              resolve();
+            };
+            tx.onabort = () => {
+              ldb.close();
+              resolve();
+            };
+          } catch {
+            ldb.close();
+            resolve();
+          }
+        };
+        req.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  } catch {
+    /* ignore legacy cleanup failures */
+  }
+}
+
 export async function idbDeleteMany(keys: string[]): Promise<void> {
   if (keys.length === 0) return;
   try {
     const db = await openDB();
-    return new Promise((resolve, reject) => {
+    await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE, 'readwrite');
       const store = tx.objectStore(STORE);
       for (const key of keys) {
@@ -136,12 +257,13 @@ export async function idbDeleteMany(keys: string[]): Promise<void> {
   } catch (err) {
     console.warn('idbDeleteMany fallback:', err);
   }
+  await deleteLegacyKeys(keys);
 }
 
 export async function idbClear(): Promise<void> {
   try {
     const db = await openDB();
-    return new Promise((resolve, reject) => {
+    await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE, 'readwrite');
       tx.objectStore(STORE).clear();
       tx.oncomplete = () => resolve();
@@ -150,4 +272,5 @@ export async function idbClear(): Promise<void> {
   } catch (err) {
     console.warn('idbClear fallback:', err);
   }
+  await clearLegacyDB();
 }

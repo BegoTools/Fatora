@@ -1,15 +1,15 @@
 {
-  "version": "1.0.5",
+  "version": "1.0.6",
   "channel": "stable",
   "update_type": "normal",
   "min_compatible_version": "",
   "deadline_utc": "",
-  "title_ar": "دعم رفع جميع الملفات للمساعد الذكي وإصلاح تصفير بيانات الشركة بالكامل",
-  "title_en": "Universal AI File Uploads & Reliable Company Database Reset",
-  "features_ar": "ترقية المساعد الذكي لاستقبال وتحليل جميع أنواع الملفات (PDF، Excel، CSV، Word DOCX، الملفات النصية، الصور، والملفات المضغوطة) بالسحب والإفلات أو الإرفاق المتعدد من الدردشة أو شريط الصفحات | نافذة تأكيد واضحة وآمنة لزر «تصفير كل البيانات» في الإعدادات مع خيار الإبقاء على بيانات الشركة وتصميم الفاتورة",
-  "features_en": "Upgraded AI Assistant to accept and analyze all file types (PDF, Excel, CSV, Word DOCX, text/JSON, images, and archives) via drag-and-drop or multi-attach in both AI Chat and inline page assistant | Added safe in-app confirmation modal for Reset All Data with option to preserve company profile and invoice design",
-  "fixes_ar": "إصلاح زر «تصفير كل البيانات» ليحذف بيانات الشركة بالكامل محليًا وعلى قاعدة البيانات السحابية Supabase بشكل متزامن ومؤكد دون عودة البيانات القديمة بعد إعادة التحميل مع الحفاظ التام على ترخيص الفريق وحسابات الدخول",
-  "fixes_en": "Fixed Reset All Data to atomically wipe both local storage and Supabase cloud team_data before completing, preventing stale cloud data from reappearing while safely preserving team licenses and user accounts",
+  "title_ar": "إصلاح المزامنة السحابية متعددة الأجهزة وإزالة إشعارات التحديث القديمة",
+  "title_en": "Multi-Device Cloud Sync Reliability & Stale Update Banner Fix",
+  "features_ar": "سحب تلقائي لآخر بيانات الشركة من السحابة عند العودة لنافذة التطبيق أو عودة الاتصال | تحويل شارة المزامنة في الشريط العلوي إلى زر تفاعلي للتحديث الفوري وحل تعارضات المزامنة باختيار نسخة السحابة أو الجهاز",
+  "features_en": "Automatic cloud refresh on window focus and reconnect | Clickable top-bar Sync badge for manual cloud refresh plus an interactive Sync Conflict resolution modal to choose cloud or local data",
+  "fixes_ar": "إصلاح تعلّق الأجهزة على نسخة محلية قديمة عند فتح نفس الحساب من جهاز آخر مع تعافٍ تلقائي فوري لبيانات السحابة | إزالة الكتابة غير الضرورية عند إغلاق النافذة (beforeunload) | إصلاح بقاء إشعار التحديث القديم (1.0.2 إلى 1.0.3) على الإصدارات الأحدث عبر مقارنة SemVer وتنظيف قاعدة IndexedDB القديمة",
+  "fixes_en": "Fixed devices getting stuck on stale local cache across multi-device logins with automatic cloud recovery | Removed redundant beforeunload saveState that left stale dirty flags | Fixed stale update recovery banner reappearing on newer versions via SemVer comparison and legacy IndexedDB cleanup",
   "support_url": "https://t.me/ahmed_mabrouk10",
   "support_contact": "ahmed.mabrouk.dev@gmail.com | Telegram: @ahmed_mabrouk10"
 }

@@ -5,12 +5,18 @@ import {
   BarChart3, Users, Settings, ChevronLeft, ChevronRight, Bell,
   Search, Menu, X, LogOut, Globe, Moon, Sun, HelpCircle,
   UserSquare2, RotateCcw, ArrowLeftRight, PlusCircle, Wallet,
-  LifeBuoy, Download, KeyRound
+  LifeBuoy, Download, KeyRound, AlertTriangle, RefreshCw
 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { useLicense } from '@/context/LicenseContext';
 import { useUpdates } from '@/context/UpdateContext';
+import {
+  getSyncStatus,
+  pullLatestFromCloud,
+  resolveTenantSyncConflict,
+  type SyncStatus,
+} from '@/db/fileStore';
 import type { ModuleId } from '@/types';
 import { Toaster } from './ui/sonner';
 import { toast } from 'sonner';
@@ -65,25 +71,34 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [darkMode, setDarkMode] = useState(false);
-  const [syncStatus, setSyncStatus] = useState<'success' | 'syncing' | 'error' | 'offline' | 'conflict'>('success');
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>(() => getSyncStatus());
+  const [syncConflictModalOpen, setSyncConflictModalOpen] = useState(false);
+  const [resolvingConflict, setResolvingConflict] = useState(false);
+  const [manualPulling, setManualPulling] = useState(false);
   const notificationsRef = useRef<HTMLDivElement>(null);
   const profileRef = useRef<HTMLDivElement>(null);
 
   const isRTL = i18n.language === 'ar';
 
   useEffect(() => {
+    const initialStatus = getSyncStatus();
+    setSyncStatus(initialStatus);
+    if (initialStatus === 'conflict') {
+      toast.error(isRTL ? 'تعارض في المزامنة: توجد بيانات مختلفة على السحابة. انقر على شارة المزامنة للحل.' : 'Sync conflict: cloud data differs from this device. Click the sync badge to resolve.');
+    }
+
     const handleSync = (event: Event) => {
-      const status = (event as CustomEvent<typeof syncStatus>).detail;
+      const status = (event as CustomEvent<SyncStatus>).detail;
       if (status === 'success' || status === 'syncing' || status === 'error' || status === 'offline' || status === 'conflict') {
         setSyncStatus(status);
         if (status === 'conflict') {
-          toast.error(isRTL ? 'تعارض في المزامنة: تم تحديث البيانات على جهاز آخر. أعد تحميل الصفحة قبل الحفظ.' : 'Sync conflict: newer data exists on another device. Reload before saving.');
+          toast.error(isRTL ? 'تعارض في المزامنة: تم تحديث البيانات على جهاز آخر. انقر على شارة المزامنة للحل.' : 'Sync conflict: newer data exists on another device. Click the sync badge to resolve.');
         }
       }
     };
     const handleOnline = () => {
       setSyncStatus('syncing');
-      import('@/db/fileStore').then(({ forceSync }) => forceSync());
+      void pullLatestFromCloud();
     };
     const handleOffline = () => setSyncStatus('offline');
     
@@ -167,6 +182,52 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
   const handleLogout = () => {
     void logout();
+  };
+
+  const handleSyncBadgeClick = async () => {
+    if (syncStatus === 'conflict') {
+      setSyncConflictModalOpen(true);
+      return;
+    }
+    if (manualPulling) return;
+    setManualPulling(true);
+    setSyncStatus('syncing');
+    try {
+      const result = await pullLatestFromCloud(user?.teamId);
+      if (result.status === 'updated') {
+        toast.success(isRTL ? 'تم تحديث البيانات من السحابة بنجاح.' : 'Data updated from cloud.');
+      } else if (result.status === 'up_to_date') {
+        toast.info(isRTL ? 'بياناتك محدثة بالفعل مع السحابة.' : 'Already up to date with cloud.');
+      } else if (result.status === 'conflict') {
+        setSyncConflictModalOpen(true);
+      } else {
+        toast.error(isRTL ? 'تعذّر الاتصال بالسحابة للمزامنة.' : 'Could not reach cloud to sync.');
+      }
+    } finally {
+      setManualPulling(false);
+      setSyncStatus(getSyncStatus());
+    }
+  };
+
+  const handleResolveConflict = async (strategy: 'accept_cloud' | 'keep_local') => {
+    if (resolvingConflict) return;
+    setResolvingConflict(true);
+    try {
+      const res = await resolveTenantSyncConflict(strategy);
+      if (res.ok) {
+        setSyncConflictModalOpen(false);
+        setSyncStatus(getSyncStatus());
+        toast.success(
+          strategy === 'accept_cloud'
+            ? (isRTL ? 'تم اعتماد بيانات السحابة وتحديث الجهاز بنجاح.' : 'Cloud data applied to this device.')
+            : (isRTL ? 'تم إرسال بيانات هذا الجهاز إلى السحابة بنجاح.' : 'Local device data pushed to cloud.'),
+        );
+      } else {
+        toast.error(res.error || (isRTL ? 'تعذّر حل تعارض المزامنة.' : 'Failed to resolve sync conflict.'));
+      }
+    } finally {
+      setResolvingConflict(false);
+    }
   };
 
   const displayName = user?.name || '';
@@ -386,20 +447,38 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 </button>
               )}
               {/* Sync Status Indicator */}
-              <div className="flex items-center gap-1.5 px-2 py-1 bg-muted rounded-full" title={syncStatus === 'error' ? (isRTL ? 'توجد تغييرات لم تُحفظ في السحابة. انقر للمحاولة.' : 'Unsaved changes. Click to retry.') : ''}>
+              <button
+                type="button"
+                onClick={() => void handleSyncBadgeClick()}
+                disabled={manualPulling}
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full transition-colors cursor-pointer ${
+                  syncStatus === 'conflict'
+                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 border border-amber-500/40'
+                    : 'bg-muted hover:bg-accent'
+                }`}
+                title={
+                  syncStatus === 'conflict'
+                    ? (isRTL ? 'انقر لحل تعارض المزامنة' : 'Click to resolve sync conflict')
+                    : (isRTL ? 'انقر لتحديث البيانات من السحابة' : 'Click to sync with cloud')
+                }
+              >
                 {syncStatus === 'syncing' && <span className="flex h-2 w-2 rounded-full bg-blue-500 animate-pulse"></span>}
                 {syncStatus === 'success' && <span className="flex h-2 w-2 rounded-full bg-emerald-500"></span>}
-                {syncStatus === 'error' && <button onClick={() => import('@/db/fileStore').then(({ forceSync }) => forceSync())} className="flex h-2 w-2 rounded-full bg-red-500 hover:bg-red-600 cursor-pointer"></button>}
+                {syncStatus === 'error' && <span className="flex h-2 w-2 rounded-full bg-red-500"></span>}
                 {syncStatus === 'conflict' && <span className="flex h-2 w-2 rounded-full bg-amber-500 animate-pulse"></span>}
                 {syncStatus === 'offline' && <span className="flex h-2 w-2 rounded-full bg-gray-400"></span>}
-                <span className="text-[10px] text-muted-foreground hidden sm:block font-medium">
+                <span className={`text-[10px] font-medium ${
+                  syncStatus === 'conflict'
+                    ? 'text-amber-800 dark:text-amber-200 font-semibold'
+                    : 'text-muted-foreground hidden sm:block'
+                }`}>
                   {syncStatus === 'syncing' ? (isRTL ? 'جاري المزامنة...' : 'Syncing...') :
                    syncStatus === 'success' ? (isRTL ? 'متزامن' : 'Synced') :
-                   syncStatus === 'conflict' ? (isRTL ? 'تعارض مزامنة' : 'Sync Conflict') :
+                   syncStatus === 'conflict' ? (isRTL ? 'تعارض مزامنة — انقر للحل' : 'Sync Conflict — Resolve') :
                    syncStatus === 'error' ? (isRTL ? 'خطأ في المزامنة' : 'Sync Error') :
                    (isRTL ? 'غير متصل' : 'Offline')}
                 </span>
-              </div>
+              </button>
               <div className="relative">
                 <button
                   onClick={() => setSearchOpen(!searchOpen)}
@@ -555,6 +634,73 @@ export function Layout({ children }: { children: React.ReactNode }) {
       </div>
 
       <Suspense fallback={null}><AIChat /></Suspense>
+      {syncConflictModalOpen && (
+        <FocusTrap>
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={isRTL ? 'حل تعارض المزامنة' : 'Resolve Sync Conflict'}
+            className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+            onKeyDown={e => { if (e.key === 'Escape' && !resolvingConflict) setSyncConflictModalOpen(false); }}
+          >
+            <div className="bg-card rounded-2xl shadow-xl border border-border w-full max-w-md overflow-hidden">
+              <div className={`p-5 border-b border-border flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
+                <div className={`flex items-center gap-2 text-amber-600 dark:text-amber-400 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                  <AlertTriangle size={20} />
+                  <h3 className="text-base font-bold text-foreground">
+                    {isRTL ? 'تعارض في المزامنة السحابية' : 'Cloud Sync Conflict'}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  disabled={resolvingConflict}
+                  onClick={() => setSyncConflictModalOpen(false)}
+                  className="p-1.5 rounded hover:bg-accent text-muted-foreground disabled:opacity-50"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+              <div className={`p-5 space-y-3 text-sm text-muted-foreground ${isRTL ? 'text-right' : 'text-left'}`}>
+                <p>
+                  {isRTL
+                    ? 'توجد تغييرات محلية على هذا الجهاز لم تُرفع بعد، بينما تم تحديث بيانات الشركة على السحابة من جهاز آخر.'
+                    : 'This device has unsynced local changes, while newer company data exists on the cloud from another device.'}
+                </p>
+                <p className="text-xs text-foreground font-medium">
+                  {isRTL
+                    ? 'اختر النسخة التي تريد اعتمادها:'
+                    : 'Choose which version to keep:'}
+                </p>
+              </div>
+              <div className="p-4 border-t border-border flex flex-col gap-2">
+                <button
+                  type="button"
+                  disabled={resolvingConflict}
+                  onClick={() => void handleResolveConflict('accept_cloud')}
+                  className="w-full px-4 py-2.5 rounded-xl bg-primary text-primary-foreground text-sm font-semibold hover:bg-primary/90 disabled:opacity-50 flex items-center justify-center gap-2"
+                >
+                  <RefreshCw size={16} className={resolvingConflict ? 'animate-spin' : ''} />
+                  <span>
+                    {isRTL
+                      ? 'اعتماد بيانات السحابة (تحديث من الأجهزة الأخرى)'
+                      : 'Accept Cloud Data (Update from other devices)'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={resolvingConflict}
+                  onClick={() => void handleResolveConflict('keep_local')}
+                  className="w-full px-4 py-2.5 rounded-xl border border-border text-sm font-medium text-foreground hover:bg-accent disabled:opacity-50"
+                >
+                  {isRTL
+                    ? 'إرسال بيانات هذا الجهاز للسحابة'
+                    : 'Push This Device Data to Cloud'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </FocusTrap>
+      )}
       {helpOpen && <FocusTrap><div role="dialog" aria-modal="true" aria-label={isRTL ? 'المساعدة' : 'Help'} className="fixed inset-0 z-[60] flex items-center justify-center bg-black/40 p-4" onKeyDown={e => { if (e.key === 'Escape') setHelpOpen(false); }}><div className="max-w-lg rounded-xl bg-card p-6 space-y-4 shadow-xl">
         <h2 className="text-lg font-bold">{isRTL ? 'دليل الاستخدام السريع' : 'Quick help'}</h2>
         <p>{isRTL ? 'الفاتورة الجديدة تُحفظ كمسودة. من قائمة فواتير المبيعات اختر اعتماد ثم ترحيل لتسجيل أثرها في المخزون والخزينة وكشف العميل والتقارير.' : 'New invoices are drafts. In Sales invoices, choose Approve then Post to record their effect on inventory, treasury, customer balances and reports.'}</p>

@@ -38,6 +38,7 @@ vi.mock('@/services/supabase', () => ({
           mode = 'update';
           return chain;
         }),
+        insert: vi.fn(async () => ({ data: null, error: null })),
         eq: vi.fn((col: string) => {
           if (col === 'version') hasVersionFilter = true;
           return chain;
@@ -60,8 +61,11 @@ import {
   getActiveTeamId,
   getFileCache,
   getKnownRemoteVersion,
+  getSyncStatus,
   loadFromFile,
+  pullLatestFromCloud,
   resetFileStoreSession,
+  resolveTenantSyncConflict,
   saveToFile,
 } from './fileStore';
 
@@ -116,5 +120,119 @@ describe('fileStore tenant isolation & versioned sync', () => {
     const synced = await forceSync();
     expect(synced).toBe(false);
     expect(idbStore.get('hasPendingSync:team-a')).toBe(true);
+  });
+
+  it('auto-heals spurious dirty flag when local matches syncedHash and remote version advanced', async () => {
+    const baseState = { ...getDefaultState(), company: { ...getDefaultState().company, name: 'Old Co' } };
+    const cloudState = {
+      ...getDefaultState(),
+      company: { ...getDefaultState().company, name: 'AZ PHARM' },
+      items: [{
+        id: 'item-1', name: 'Paracetamol', nameAr: 'باراسيتامول', barcode: '123',
+        categoryId: 'cat-1', unit: 'box', purchasePrice: 3, salePrice: 5,
+        stockQuantity: 10, minStockLevel: 2, createdAt: '2026-12-04T00:00:00.000Z', updatedAt: '2026-12-04T00:00:00.000Z',
+      }],
+    };
+
+    currentUserMock = { id: 'u1', teamId: 'team-a' };
+    await applyRemoteStateToCache('team-a', baseState, 1);
+    idbStore.set('hasPendingSync:team-a', true);
+    resetFileStoreSession();
+
+    supabaseHandler.selectResult = { data: { state_json: cloudState, version: 41 }, error: null };
+    const loaded = await loadFromFile('team-a');
+
+    expect(loaded?.company.name).toBe('AZ PHARM');
+    expect(loaded?.items).toHaveLength(1);
+    expect(idbStore.get('hasPendingSync:team-a')).toBe(false);
+    expect(getKnownRemoteVersion()).toBe(41);
+    expect(getSyncStatus()).toBe('success');
+  });
+
+  it('auto-heals abandoned empty local state when cloud has populated newer data (no syncedHash)', async () => {
+    const emptyLocal = getDefaultState();
+    const cloudState = {
+      ...getDefaultState(),
+      company: { ...getDefaultState().company, name: 'AZ PHARM' },
+      items: [{
+        id: 'item-1', name: 'Vitamin C', nameAr: 'فيتامين سي', barcode: '456',
+        categoryId: 'cat-1', unit: 'box', purchasePrice: 1, salePrice: 2,
+        stockQuantity: 50, minStockLevel: 5, createdAt: '2026-12-04T00:00:00.000Z', updatedAt: '2026-12-04T00:00:00.000Z',
+      }],
+    };
+
+    currentUserMock = { id: 'u1', teamId: 'team-a' };
+    idbStore.set('state:team-a', emptyLocal);
+    idbStore.set('hasPendingSync:team-a', true);
+    idbStore.set('stateVersion:team-a', 1);
+
+    supabaseHandler.selectResult = { data: { state_json: cloudState, version: 41 }, error: null };
+    const loaded = await loadFromFile('team-a');
+
+    expect(loaded?.company.name).toBe('AZ PHARM');
+    expect(loaded?.items).toHaveLength(1);
+    expect(idbStore.get('hasPendingSync:team-a')).toBe(false);
+    expect(getKnownRemoteVersion()).toBe(41);
+    expect(getSyncStatus()).toBe('success');
+  });
+
+  it('surfaces conflict when non-empty local data diverges from advanced remote, and resolves via accept_cloud', async () => {
+    const localDivergent = {
+      ...getDefaultState(),
+      company: { ...getDefaultState().company, name: 'Local Store' },
+      items: [{
+        id: 'item-local', name: 'Local Item', nameAr: 'صنف محلي', barcode: '999',
+        categoryId: 'cat-1', unit: 'pcs', purchasePrice: 5, salePrice: 10,
+        stockQuantity: 3, minStockLevel: 1, createdAt: '2026-12-04T00:00:00.000Z', updatedAt: '2026-12-04T00:00:00.000Z',
+      }],
+    };
+    const cloudState = {
+      ...getDefaultState(),
+      company: { ...getDefaultState().company, name: 'AZ PHARM' },
+      items: [{
+        id: 'item-cloud', name: 'Cloud Item', nameAr: 'صنف سحابي', barcode: '888',
+        categoryId: 'cat-1', unit: 'pcs', purchasePrice: 8, salePrice: 15,
+        stockQuantity: 20, minStockLevel: 2, createdAt: '2026-12-04T00:00:00.000Z', updatedAt: '2026-12-04T00:00:00.000Z',
+      }],
+    };
+
+    currentUserMock = { id: 'u1', teamId: 'team-a' };
+    idbStore.set('state:team-a', localDivergent);
+    idbStore.set('hasPendingSync:team-a', true);
+    idbStore.set('stateVersion:team-a', 5);
+
+    supabaseHandler.selectResult = { data: { state_json: cloudState, version: 12 }, error: null };
+    const loaded = await loadFromFile('team-a');
+
+    expect(loaded?.company.name).toBe('Local Store');
+    expect(getSyncStatus()).toBe('conflict');
+
+    const resolved = await resolveTenantSyncConflict('accept_cloud');
+    expect(resolved.ok).toBe(true);
+    expect(resolved.state?.company.name).toBe('AZ PHARM');
+    expect(getSyncStatus()).toBe('success');
+    expect(getKnownRemoteVersion()).toBe(12);
+    expect(idbStore.get('hasPendingSync:team-a')).toBe(false);
+  });
+
+  it('pullLatestFromCloud fetches newer cloud version and updates local cache', async () => {
+    const initial = { ...getDefaultState(), company: { ...getDefaultState().company, name: 'Initial' } };
+    const newerCloud = {
+      ...getDefaultState(),
+      company: { ...getDefaultState().company, name: 'AZ PHARM Updated' },
+    };
+
+    currentUserMock = { id: 'u1', teamId: 'team-a' };
+    await applyRemoteStateToCache('team-a', initial, 10);
+
+    supabaseHandler.selectResult = { data: { state_json: newerCloud, version: 15 }, error: null };
+    const res = await pullLatestFromCloud('team-a');
+
+    expect(res.status).toBe('updated');
+    if (res.status === 'updated') {
+      expect(res.state.company.name).toBe('AZ PHARM Updated');
+    }
+    expect(getKnownRemoteVersion()).toBe(15);
+    expect(getFileCache()?.company.name).toBe('AZ PHARM Updated');
   });
 });

@@ -1,4 +1,5 @@
 import { idbDelete, idbGet, idbSet } from '@/db/idb';
+import { compareSemVer, isValidSemVer } from '@/services/updateCatalog';
 
 export const UPDATE_ATTEMPT_KEY = 'fatora.update.attempt.v1';
 
@@ -116,6 +117,18 @@ export async function reconcileFirstRun(params: {
       deleteIdb: params.deleteIdb,
     });
     return { status: 'verified', attempt };
+  }
+
+  if (
+    isValidSemVer(params.currentVersion) &&
+    isValidSemVer(attempt.targetVersion) &&
+    compareSemVer(params.currentVersion, attempt.targetVersion) > 0
+  ) {
+    await clearInstallAttempt({
+      storage: params.storage,
+      deleteIdb: params.deleteIdb,
+    });
+    return { status: 'none' };
   }
 
   return { status: 'install_incomplete', attempt };

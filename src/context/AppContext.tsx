@@ -2,8 +2,8 @@ import React, { createContext, useContext, useReducer, useCallback, useEffect, u
 import { toast } from 'sonner';
 import type { RealtimeChannel } from '@supabase/supabase-js';
 import type { AppState, ModuleId, Item, Category, Supplier, Customer, SaleInvoice, PurchaseInvoice, ReturnInvoice, ExchangeInvoice, CustomerAdjustment, CreditDebitNote, AuditLogEntry, TreasuryAccount, Transaction, Employee, AttendanceRecord, PayrollRecord, EmployeeAdvance, Installment, FixedAsset, CompanySettings, InvoiceDesign, AppNotification, User, JournalEntry, JournalLine, SectorProfile, MaintenanceReceipt, MaintenanceStatus, CustomerTransaction, SaleItem, FinancialDocumentStatus, TenderAllocation, PaymentMethod } from '@/types';
-import { getDefaultState, loadStateAsync, saveState, generateId } from '@/db';
-import { applyRemoteStateToCache } from '@/db/fileStore';
+import { getDefaultState, loadStateAsync, migrate, saveState, generateId } from '@/db';
+import { applyRemoteStateToCache, getKnownRemoteVersion, hasSyncConflict, pullLatestFromCloud } from '@/db/fileStore';
 import { runDailyBackupIfNeeded } from '@/db/backup';
 import { round2, computeInvoiceTax } from '@/services/tax';
 import { customerLedger } from '@/services/customerStatement';
@@ -2869,10 +2869,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'team_data', filter: `team_id=eq.${teamId}` },
           (payload) => {
             const nextRow = payload.new as { state_json?: AppState; version?: number };
+            const knownVersion = getKnownRemoteVersion();
+            if (typeof nextRow.version === 'number' && knownVersion !== null && nextRow.version <= knownVersion) {
+              return;
+            }
+            if (hasSyncConflict()) {
+              return;
+            }
             const newState = nextRow.state_json;
             if (newState && Object.keys(newState).length > 0) {
-              void applyRemoteStateToCache(teamId, newState, nextRow.version);
-              rawDispatch({ type: 'SET_STATE', payload: newState });
+              const migrated = migrate(newState);
+              void applyRemoteStateToCache(teamId, migrated, nextRow.version);
+              rawDispatch({ type: 'SET_STATE', payload: migrated });
             }
           },
         ).subscribe();
@@ -2885,6 +2893,41 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           if (channel) supabase.removeChannel(channel);
         });
       }
+    };
+  }, [bootStatus, authenticatedUser?.teamId]);
+
+  // استقبال تحديثات السحابة الفورية (بعد السحب اليدوي أو عند العودة للنافذة أو حل التعارض)
+  useEffect(() => {
+    if (bootStatus !== 'ready' || !authenticatedUser?.teamId) return;
+    const teamId = authenticatedUser.teamId;
+
+    const handleRemoteStateUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<{ teamId?: string; state?: AppState }>).detail;
+      if (!detail || detail.teamId !== teamId || !detail.state) return;
+      rawDispatch({ type: 'SET_STATE', payload: migrate(detail.state) });
+    };
+
+    let lastPullAt = 0;
+    const triggerCloudPull = () => {
+      const now = Date.now();
+      if (now - lastPullAt < 10_000) return;
+      lastPullAt = now;
+      void pullLatestFromCloud(teamId);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        triggerCloudPull();
+      }
+    };
+
+    window.addEventListener('remote-state-updated', handleRemoteStateUpdated);
+    window.addEventListener('focus', triggerCloudPull);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.removeEventListener('remote-state-updated', handleRemoteStateUpdated);
+      window.removeEventListener('focus', triggerCloudPull);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [bootStatus, authenticatedUser?.teamId]);
 
@@ -2913,16 +2956,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const clearToast = useCallback(() => {
     toast.dismiss();
   }, []);
-
-  // Persist on unload only when state booted cleanly
-  useEffect(() => {
-    if (bootStatus !== 'ready') return;
-    const handleBeforeUnload = () => {
-      saveState(state.data);
-    };
-    window.addEventListener('beforeunload', handleBeforeUnload);
-    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [bootStatus, state.data]);
 
   const value: AppContextValue = {
     state,
