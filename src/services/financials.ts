@@ -9,8 +9,65 @@
 //   قائمة الدخل (Income Statement / P&L)، والمركز المالي (Balance Sheet).
 // ============================================================
 
-import type { AppState, FixedAsset, Transaction } from '@/types';
+import type { AppState, FixedAsset, SaleInvoice, SaleItem, Transaction } from '@/types';
 import { round2 } from '@/lib/money';
+import { computeInvoiceTax } from '@/services/tax';
+
+export interface ExchangePreviewTotals {
+  returnedSubtotal: number;
+  returnedTaxAmount: number;
+  returnedTotal: number;
+  newSubtotal: number;
+  newTaxAmount: number;
+  newTotal: number;
+  priceDifference: number;
+  taxRate: number;
+  pricesIncludeVat: boolean;
+}
+
+export function previewExchangeTotals(
+  state: AppState,
+  originalInvoice: Pick<SaleInvoice, 'taxRate' | 'pricesIncludeVat'> | null | undefined,
+  returnedItems: Array<Pick<SaleItem, 'itemId' | 'quantity' | 'unitPrice' | 'discount'>>,
+  newItems: Array<Pick<SaleItem, 'itemId' | 'quantity' | 'unitPrice' | 'discount'>>,
+): ExchangePreviewTotals {
+  const taxRate = Math.max(0, Number(originalInvoice?.taxRate ?? state.company?.vatRate ?? 0.14) || 0);
+  const pricesIncludeVat = Boolean(originalInvoice?.pricesIncludeVat ?? state.company?.pricesIncludeVat ?? false);
+
+  const retTax = returnedItems.length > 0
+    ? computeInvoiceTax({
+        lines: returnedItems.map(i => ({ itemId: i.itemId, quantity: i.quantity, unitPrice: i.unitPrice, discount: i.discount || 0 })),
+        items: state.items,
+        defaultTaxRate: taxRate,
+        pricesIncludeVat,
+        invoiceDiscount: 0,
+      })
+    : { subtotal: 0, taxAmount: 0, totalInclTax: 0 };
+
+  const newTax = newItems.length > 0
+    ? computeInvoiceTax({
+        lines: newItems.map(i => ({ itemId: i.itemId, quantity: i.quantity, unitPrice: i.unitPrice, discount: i.discount || 0 })),
+        items: state.items,
+        defaultTaxRate: taxRate,
+        pricesIncludeVat,
+        invoiceDiscount: 0,
+      })
+    : { subtotal: 0, taxAmount: 0, totalInclTax: 0 };
+
+  const returnedTotal = round2(retTax.totalInclTax);
+  const newTotal = round2(newTax.totalInclTax);
+  return {
+    returnedSubtotal: round2(retTax.subtotal),
+    returnedTaxAmount: round2(retTax.taxAmount),
+    returnedTotal,
+    newSubtotal: round2(newTax.subtotal),
+    newTaxAmount: round2(newTax.taxAmount),
+    newTotal,
+    priceDifference: round2(newTotal - returnedTotal),
+    taxRate,
+    pricesIncludeVat,
+  };
+}
 
 export interface Cheque {
   id: string;
@@ -151,6 +208,7 @@ const NON_OPERATING_EXPENSE_CATEGORIES = new Set([
   'Advances',
   'Treasury Transfer',
   'Opening Balance',
+  'Owner Drawing',
   'Notes',
   'Supplier Payment',
   'Maintenance Deposit Refund',
@@ -163,6 +221,7 @@ const NON_OPERATING_INCOME_CATEGORIES = new Set([
   'Exchange',
   'Advances',
   'Opening Balance',
+  'Owner Capital',
   'Treasury Transfer',
   'Notes',
   'Customer Receipt',
@@ -283,69 +342,112 @@ export function generateIncomeStatement(
     costOfGoodsSold -= documentCost(exchange.returnedItems);
   }
   costOfGoodsSold = round2(costOfGoodsSold);
-  const grossProfit = round2(totalSalesRevenue - costOfGoodsSold);
 
-  // 3. الإيرادات التشغيلية الأخرى والمصروفات التشغيلية (من معاملات الخزينة حسب t.date || t.createdAt + قيود الصيانة وتلف المخزون)
-  const journalMaintenanceRevenue = (state.journalEntries || [])
-    .filter(j => isInPeriod(j.date))
-    .reduce((sum, j) => sum + j.lines.filter(l => l.accountId === 'acc-maintenance-revenue').reduce((s, l) => s + (l.credit || 0) - (l.debit || 0), 0), 0);
+  // 3. الإيرادات التشغيلية الأخرى والمصروفات التشغيلية
+  // عند وجود قيود يومية، نطابق حسابات الإيرادات والمصروفات الدفترية (بما يشمل تسويات الجرد، التأمينات الاجتماعية، ورواتب الموظفين المعتمدة)
+  // لضمان تطابق صافي ربح قائمة الدخل تماماً مع صافي ربح الميزانية العمومية.
+  const periodJournals = (state.journalEntries || []).filter(j => isInPeriod(j.date));
 
-  const journalMaintenanceCommission = (state.journalEntries || [])
-    .filter(j => isInPeriod(j.date))
-    .reduce((sum, j) => sum + j.lines.filter(l => l.accountId === 'acc-maintenance-commission-expense').reduce((s, l) => s + (l.debit || 0) - (l.credit || 0), 0), 0);
+  let otherOperatingIncome: number;
+  let totalOperatingExpenses: number;
+  let effectiveSalesRevenue = totalSalesRevenue;
+  let effectiveCogs = costOfGoodsSold;
 
-  const journalInventoryDamage = (state.journalEntries || [])
-    .filter(j => isInPeriod(j.date))
-    .reduce((sum, j) => sum + j.lines.filter(l => l.accountId === 'acc-inventory-damage-expense').reduce((s, l) => s + (l.debit || 0) - (l.credit || 0), 0), 0);
+  if (periodJournals.length > 0) {
+    const inferAccountKind = (accountId: string, name: string): 'revenue' | 'expense' | 'other' => {
+      const lower = `${accountId} ${name}`.toLowerCase();
+      if (lower.includes('equity') || lower.includes('capital') || lower.includes('drawings') || lower.includes('payable') || lower.includes('vat-') || lower.includes('accrued') || lower.includes('liability')) {
+        return 'other';
+      }
+      if (lower.includes('revenue') || lower.includes('surplus') || lower.includes('other-income')) return 'revenue';
+      if (lower.includes('expense') || lower.includes('cogs') || lower.includes('deficit') || lower.includes('salaries') || lower.includes('return') || lower.includes('adjustment') || lower.includes('commission')) {
+        return 'expense';
+      }
+      return 'other';
+    };
 
-  const otherOperatingIncome = round2(
-    state.transactions
-      .filter(t => isInPeriod(t.date || t.createdAt) && isOperatingIncomeTransaction(state, t))
-      .reduce((sum, t) => sum + t.amount, 0)
-    + journalMaintenanceRevenue,
-  );
+    let journalSalesRev = 0;
+    let journalSalesReturns = 0;
+    let journalCogs = 0;
+    let journalOtherIncome = 0;
+    let journalOpEx = 0;
 
-  const totalOperatingExpenses = round2(
-    state.transactions
-      .filter(t => isInPeriod(t.date || t.createdAt) && isOperatingExpenseTransaction(state, t))
-      .reduce((sum, t) => sum + t.amount, 0)
-    + journalMaintenanceCommission
-    + journalInventoryDamage,
-  );
+    for (const j of periodJournals) {
+      for (const l of j.lines) {
+        const netCredit = round2((l.credit || 0) - (l.debit || 0));
+        const netDebit = round2((l.debit || 0) - (l.credit || 0));
+        if (l.accountId === 'acc-sales-revenue') {
+          journalSalesRev = round2(journalSalesRev + netCredit);
+        } else if (l.accountId === 'acc-sales-returns') {
+          journalSalesReturns = round2(journalSalesReturns + netDebit);
+        } else if (l.accountId === 'acc-cogs') {
+          journalCogs = round2(journalCogs + netDebit);
+        } else {
+          const kind = inferAccountKind(l.accountId, l.accountName);
+          if (kind === 'revenue') {
+            journalOtherIncome = round2(journalOtherIncome + netCredit);
+          } else if (kind === 'expense') {
+            journalOpEx = round2(journalOpEx + netDebit);
+          }
+        }
+      }
+    }
 
-  // 4. إهلاك الأصول الموزّع نسبيًا على فترة التقرير فقط
+    effectiveSalesRevenue = round2(journalSalesRev - journalSalesReturns);
+    effectiveCogs = round2(journalCogs);
+    otherOperatingIncome = round2(journalOtherIncome);
+    totalOperatingExpenses = round2(journalOpEx);
+  } else {
+    otherOperatingIncome = round2(
+      state.transactions
+        .filter(t => isInPeriod(t.date || t.createdAt) && isOperatingIncomeTransaction(state, t))
+        .reduce((sum, t) => sum + t.amount, 0),
+    );
+
+    totalOperatingExpenses = round2(
+      state.transactions
+        .filter(t => isInPeriod(t.date || t.createdAt) && isOperatingExpenseTransaction(state, t))
+        .reduce((sum, t) => sum + t.amount, 0),
+    );
+  }
+
+  const finalGrossProfit = round2(effectiveSalesRevenue - effectiveCogs);
+
+  // 4. إهلاك الأصول الموزّع نسبيًا على فترة التقرير فقط (عند عدم وجود قيود إهلاك مسجلة)
   const start = startDay ? new Date(`${startDay}T00:00:00Z`).getTime() : 0;
   const end = endDay ? new Date(`${endDay}T23:59:59Z`).getTime() : Infinity;
   const effectivePeriodEnd = Number.isFinite(end) ? end : Date.now();
   let assetDepreciationExpense = 0;
-  for (const asset of state.fixedAssets) {
-    if (!asset.isActive) continue;
-    const purchaseMs = new Date(asset.purchaseDate).getTime();
-    if (!Number.isFinite(purchaseMs) || purchaseMs > effectivePeriodEnd) continue;
+  if (periodJournals.length === 0) {
+    for (const asset of state.fixedAssets) {
+      if (!asset.isActive) continue;
+      const purchaseMs = new Date(asset.purchaseDate).getTime();
+      if (!Number.isFinite(purchaseMs) || purchaseMs > effectivePeriodEnd) continue;
 
-    const dep = calculateAssetDepreciation(asset, new Date(effectivePeriodEnd).toISOString());
-    const maxDepreciable = Math.max(0, asset.purchasePrice - (asset.salvageValue || 0));
-    const effectiveStart = startDate ? Math.max(purchaseMs, start) : Math.max(purchaseMs, effectivePeriodEnd - MS_PER_YEAR);
-    if (effectivePeriodEnd <= effectiveStart) continue;
+      const dep = calculateAssetDepreciation(asset, new Date(effectivePeriodEnd).toISOString());
+      const maxDepreciable = Math.max(0, asset.purchasePrice - (asset.salvageValue || 0));
+      const effectiveStart = startDate ? Math.max(purchaseMs, start) : Math.max(purchaseMs, effectivePeriodEnd - MS_PER_YEAR);
+      if (effectivePeriodEnd <= effectiveStart) continue;
 
-    const periodYears = (effectivePeriodEnd - effectiveStart) / MS_PER_YEAR;
-    const priorYears = Math.max(0, (effectiveStart - purchaseMs) / MS_PER_YEAR);
-    const priorAccumulated = Math.min(maxDepreciable, dep.annualDepreciation * priorYears);
-    const remainingDepreciable = Math.max(0, maxDepreciable - priorAccumulated);
-    const periodDep = Math.min(remainingDepreciable, dep.annualDepreciation * periodYears);
-    assetDepreciationExpense += periodDep;
+      const periodYears = (effectivePeriodEnd - effectiveStart) / MS_PER_YEAR;
+      const priorYears = Math.max(0, (effectiveStart - purchaseMs) / MS_PER_YEAR);
+      const priorAccumulated = Math.min(maxDepreciable, dep.annualDepreciation * priorYears);
+      const remainingDepreciable = Math.max(0, maxDepreciable - priorAccumulated);
+      const periodDep = Math.min(remainingDepreciable, dep.annualDepreciation * periodYears);
+      assetDepreciationExpense += periodDep;
+    }
   }
   assetDepreciationExpense = round2(assetDepreciationExpense);
 
-  const netProfit = round2(grossProfit + otherOperatingIncome - totalOperatingExpenses - assetDepreciationExpense);
+  const netProfit = round2(finalGrossProfit + otherOperatingIncome - totalOperatingExpenses - assetDepreciationExpense);
 
   return {
     periodStart: startDate || 'Beginning',
     periodEnd: endDate || new Date().toISOString().split('T')[0],
-    totalSalesRevenue,
+    totalSalesRevenue: effectiveSalesRevenue,
     otherOperatingIncome,
-    costOfGoodsSold,
-    grossProfit,
+    costOfGoodsSold: effectiveCogs,
+    grossProfit: finalGrossProfit,
     totalOperatingExpenses,
     assetDepreciationExpense,
     netProfit,

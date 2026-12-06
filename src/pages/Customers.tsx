@@ -4,7 +4,7 @@ import { toast } from 'sonner';
 import { Plus, Search, Pencil, Trash2, X, Wallet, FileText, ArrowLeft, ArrowRight, Eye, Download, Printer } from 'lucide-react';
 import { hasCustomerReferences, useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
-import { generateId } from '@/db';
+import { generateId, saveStateNow } from '@/db';
 import type { Customer, AuditLogEntry, CustomerAdjustment, SaleInvoice } from '@/types';
 import { InvoiceView } from '@/components/invoice/InvoiceView';
 import { exportCustomerStatement } from '@/services/exportReports';
@@ -13,6 +13,7 @@ import { buildCustomerStatement } from '@/services/customerStatement';
 import { inDateRange, isPosted } from '@/services/reporting';
 import { postPartyVoucher } from '@/services/treasuryControls';
 import { round2 } from '@/lib/money';
+import { isValidEmail, isValidPhone } from '@/lib/validation';
 
 const emptyForm = { name: '', nameAr: '', phone: '', email: '', address: '', creditLimit: 0, notes: '' };
 const inp = 'w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary bg-card text-foreground';
@@ -83,7 +84,18 @@ export function Customers() {
   };
 
   const saveCustomer = () => {
-    if (!form.name.trim()) return;
+    if (!form.name.trim()) {
+      toast.error(isRTL ? 'أدخل اسم العميل' : 'Customer name is required');
+      return;
+    }
+    if (!isValidPhone(form.phone)) {
+      toast.error(isRTL ? 'رقم الهاتف غير صالح' : 'Please enter a valid phone number');
+      return;
+    }
+    if (!isValidEmail(form.email)) {
+      toast.error(isRTL ? 'صيغة البريد الإلكتروني غير صالحة' : 'Please enter a valid email address');
+      return;
+    }
     if (editing) {
       const updated: Customer = {
         ...editing,
@@ -158,16 +170,23 @@ export function Customers() {
     setAdjustTarget(null); setAdjustAmount(''); setAdjustReason('');
   };
 
-  const saveReceipt = () => {
+  const saveReceipt = async () => {
     if (!receiptTarget) return;
     try {
       const result = postPartyVoucher(state.data, {
         kind: 'receipt', accountId: receiptForm.accountId, customerId: receiptTarget.id, amount: receiptForm.amount,
         referenceNumber: receiptForm.referenceNumber || `RV-${Date.now()}`, description: receiptForm.description || 'Customer settlement', createdBy: user?.name || 'System',
       });
-      dispatch({ type: 'SET_STATE', payload: result.updatedState });
+      dispatch({ type: 'COMMIT_STATE', payload: result.updatedState });
+      const persist = await saveStateNow(result.updatedState);
       setReceiptTarget(null); setReceiptForm({ accountId: '', amount: 0, referenceNumber: '', description: '' });
-      toast.success('Receipt voucher posted.');
+      if (persist.conflict) {
+        toast.error(isRTL ? 'تعارض في المزامنة — تم حفظ الإيصال محليًا فقط.' : 'Sync conflict — receipt saved locally only.');
+      } else if (!persist.cloudOk) {
+        toast.warning(isRTL ? 'تم حفظ إيصال القبض محليًا وفي انتظار المزامنة.' : 'Receipt voucher saved locally; pending cloud sync.');
+      } else {
+        toast.success(isRTL ? 'تم ترحيل وحفظ سند القبض بنجاح.' : 'Receipt voucher posted and saved.');
+      }
     } catch (error) { toast.error(error instanceof Error ? error.message : 'Receipt voucher could not be posted.'); }
   };
 

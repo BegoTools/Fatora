@@ -9,7 +9,9 @@ import { generateId } from '@/db';
 import { round2 } from '@/services/tax';
 import { CashAuditModal } from '@/components/cashAudit/CashAuditModal';
 import type { TreasuryAccount } from '@/types';
-import { closeTreasuryShift, createTreasuryAccountWithOpeningBalance, isTreasuryAccountLocked, isTreasuryOutflow, postPartyVoucher, reopenTreasuryShift, transferTreasuryFunds, TREASURY_INFLOW_TYPES } from '@/services/treasuryControls';
+import { closeTreasuryShift, createTreasuryAccountWithOpeningBalance, isTreasuryAccountLocked, isTreasuryOutflow, postEquityVoucher, postPartyVoucher, reopenTreasuryShift, transferTreasuryFunds } from '@/services/treasuryControls';
+import { saveStateNow } from '@/db';
+import type { FixedAsset } from '@/types';
 
 export function Treasury() {
   const { t, i18n } = useTranslation();
@@ -39,7 +41,7 @@ export function Treasury() {
   const [accountForm, setAccountForm] = useState(emptyAccountForm);
 
   const [transactionForm, setTransactionForm] = useState({
-    accountId: '', type: 'income' as 'income' | 'expense', amount: 0,
+    accountId: '', type: 'income' as 'income' | 'expense' | 'owner_capital' | 'owner_drawing', amount: 0,
     description: '', referenceNumber: '', category: '', partyType: 'none' as 'none' | 'customer' | 'supplier', partyId: '',
   });
   const [shiftForm, setShiftForm] = useState({ accountId: '', countedBalance: 0, notes: '', referenceNumber: '' });
@@ -47,6 +49,16 @@ export function Treasury() {
 
   const [transferForm, setTransferForm] = useState({
     fromAccountId: '', toAccountId: '', amount: 0, description: '',
+  });
+  const [showAssetModal, setShowAssetModal] = useState(false);
+  const [assetForm, setAssetForm] = useState({
+    name: '',
+    nameAr: '',
+    category: 'Equipment',
+    purchaseDate: new Date().toISOString().split('T')[0],
+    purchasePrice: 0,
+    salvageValue: 0,
+    usefulLife: 5,
   });
 
   const formatCurrency = (val: number) => `${val.toLocaleString(undefined, { minimumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
@@ -64,39 +76,58 @@ export function Treasury() {
 
   const filteredTransactions = useMemo(() => {
     let result = transactions.filter(transaction => !activeBranchId || !transaction.branchId || transaction.branchId === activeBranchId);
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase();
+    const q = searchQuery.trim().toLowerCase();
+    if (q) {
       result = result.filter(t =>
         t.description.toLowerCase().includes(q) ||
         t.referenceNumber.toLowerCase().includes(q)
       );
     }
-    return result.slice().sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    return result.slice().sort((a, b) => (b.createdAt || b.date).localeCompare(a.createdAt || a.date));
   }, [transactions, searchQuery, activeBranchId]);
 
-  const handleAddTransaction = () => {
+  const handleAddTransaction = async () => {
     try {
       const account = branchAccounts.find(candidate => candidate.id === transactionForm.accountId);
-      if (!account) throw new Error('Choose a treasury account in the active branch.');
-      if (transactionForm.type === 'expense' && account.balance < transactionForm.amount) {
+      if (!account) throw new Error(isRTL ? 'اختر حساب خزينة في الفرع النشط.' : 'Choose a treasury account in the active branch.');
+      if ((transactionForm.type === 'expense' || transactionForm.type === 'owner_drawing') && account.balance < transactionForm.amount) {
         throw new Error(isRTL ? 'رصيد الخزينة أو الحساب غير كافٍ لتنفيذ الصرف.' : 'Insufficient balance in the selected treasury account.');
       }
-      const result = postPartyVoucher(state.data, {
-        kind: transactionForm.type === 'income' ? 'receipt' : 'payment', accountId: transactionForm.accountId,
-        amount: transactionForm.amount, description: transactionForm.description,
-        referenceNumber: transactionForm.referenceNumber || generateId(transactionForm.type === 'income' ? 'RV' : 'PV'),
-        createdBy: user?.name || 'System',
-        ...(transactionForm.partyType === 'customer' ? { customerId: transactionForm.partyId } : {}),
-        ...(transactionForm.partyType === 'supplier' ? { supplierId: transactionForm.partyId } : {}),
-      });
-      dispatch({ type: 'SET_STATE', payload: result.updatedState });
+      const isEquity = transactionForm.type === 'owner_capital' || transactionForm.type === 'owner_drawing';
+      const result = isEquity
+        ? postEquityVoucher(state.data, {
+            kind: transactionForm.type === 'owner_capital' ? 'owner_capital' : 'owner_drawing',
+            accountId: transactionForm.accountId,
+            amount: transactionForm.amount,
+            description: transactionForm.description,
+            referenceNumber: transactionForm.referenceNumber || generateId(transactionForm.type === 'owner_capital' ? 'CAP' : 'DRW'),
+            createdBy: user?.name || 'System',
+          })
+        : postPartyVoucher(state.data, {
+            kind: transactionForm.type === 'income' ? 'receipt' : 'payment',
+            accountId: transactionForm.accountId,
+            amount: transactionForm.amount,
+            description: transactionForm.description,
+            referenceNumber: transactionForm.referenceNumber || generateId(transactionForm.type === 'income' ? 'RV' : 'PV'),
+            createdBy: user?.name || 'System',
+            ...(transactionForm.partyType === 'customer' ? { customerId: transactionForm.partyId } : {}),
+            ...(transactionForm.partyType === 'supplier' ? { supplierId: transactionForm.partyId } : {}),
+          });
+      dispatch({ type: 'COMMIT_STATE', payload: result.updatedState });
+      const persist = await saveStateNow(result.updatedState);
       setShowTransactionModal(false);
       setTransactionForm({ accountId: '', type: 'income', amount: 0, description: '', referenceNumber: '', category: '', partyType: 'none', partyId: '' });
-      toast.success(t('notifications.itemAdded'));
+      if (persist.conflict) {
+        toast.error(isRTL ? 'تعارض في المزامنة — تم الحفظ محليًا فقط. اضغط حل التعارض.' : 'Sync conflict — saved locally only. Resolve conflict to sync.');
+      } else if (!persist.cloudOk) {
+        toast.warning(isRTL ? 'تم ترحيل السند محليًا وسيتم رفعه عند عودة الاتصال.' : 'Voucher posted locally; pending cloud sync.');
+      } else {
+        toast.success(isRTL ? 'تم ترحيل وحفظ السند بنجاح.' : 'Voucher posted and saved.');
+      }
     } catch (error) { toast.error(error instanceof Error ? error.message : 'Voucher could not be posted.'); }
   };
 
-  const handleTransfer = () => {
+  const handleTransfer = async () => {
     if (!transferForm.fromAccountId || !transferForm.toAccountId || transferForm.amount <= 0) return;
     if (transferForm.fromAccountId === transferForm.toAccountId) return;
 
@@ -105,14 +136,21 @@ export function Treasury() {
       if (!fromAccount || !branchAccounts.some(account => account.id === transferForm.toAccountId)) throw new Error('Transfers must use accounts in the active branch.');
       if (fromAccount.balance < transferForm.amount) throw new Error(isRTL ? 'رصيد الحساب المحوَّل منه غير كافٍ.' : 'Insufficient balance in the source account.');
       const result = transferTreasuryFunds(state.data, { ...transferForm, referenceNumber: generateId('TV'), createdBy: user?.name || 'System' });
-      dispatch({ type: 'SET_STATE', payload: result.updatedState });
+      dispatch({ type: 'COMMIT_STATE', payload: result.updatedState });
+      const persist = await saveStateNow(result.updatedState);
       setShowTransferModal(false);
       setTransferForm({ fromAccountId: '', toAccountId: '', amount: 0, description: '' });
-      toast.success(t('notifications.itemAdded'));
+      if (persist.conflict) {
+        toast.error(isRTL ? 'تعارض في المزامنة — تم التحويل محليًا فقط.' : 'Sync conflict — transfer saved locally only.');
+      } else if (!persist.cloudOk) {
+        toast.warning(isRTL ? 'تم التحويل محليًا وفي انتظار المزامنة السحابية.' : 'Transfer saved locally; pending cloud sync.');
+      } else {
+        toast.success(isRTL ? 'تم تنفيذ التحويل وحفظه بنجاح.' : 'Funds transferred and saved.');
+      }
     } catch (error) { toast.error(error instanceof Error ? error.message : 'Transfer could not be posted.'); }
   };
 
-  const handleAddAccount = () => {
+  const handleAddAccount = async () => {
     if (!accountForm.name.trim() && !accountForm.nameAr.trim()) return;
     const newAccount: TreasuryAccount = {
       id: generateId('acc'),
@@ -127,28 +165,88 @@ export function Treasury() {
       branchId: activeBranchId,
     };
     try {
-      dispatch({ type: 'SET_STATE', payload: createTreasuryAccountWithOpeningBalance(state.data, newAccount, user?.name || 'System') });
+      const nextState = createTreasuryAccountWithOpeningBalance(state.data, newAccount, user?.name || 'System');
+      dispatch({ type: 'COMMIT_STATE', payload: nextState });
+      const persist = await saveStateNow(nextState);
       setShowAccountModal(false);
       setAccountForm(emptyAccountForm);
-      toast.success(t('notifications.itemAdded'));
+      if (persist.cloudOk) {
+        toast.success(isRTL ? 'تم إنشاء حساب الخزينة وحفظه.' : 'Treasury account created and saved.');
+      } else {
+        toast.warning(isRTL ? 'تم إنشاء الحساب محليًا وفي انتظار المزامنة.' : 'Account created locally; pending cloud sync.');
+      }
     } catch (error) { toast.error(error instanceof Error ? error.message : 'Account could not be created.'); }
   };
 
-  const handleCloseShift = () => {
+  const handleCloseShift = async () => {
     try {
-      dispatch({ type: 'SET_STATE', payload: closeTreasuryShift(state.data, { ...shiftForm, referenceNumber: shiftForm.referenceNumber || `SC-${Date.now()}`, createdBy: user?.name || 'System' }) });
-      setShowShiftModal(false); toast.success('Treasury shift closed.');
+      const nextState = closeTreasuryShift(state.data, { ...shiftForm, referenceNumber: shiftForm.referenceNumber || `SC-${Date.now()}`, createdBy: user?.name || 'System' });
+      dispatch({ type: 'COMMIT_STATE', payload: nextState });
+      await saveStateNow(nextState);
+      setShowShiftModal(false);
+      toast.success(isRTL ? 'تم إغلاق الوردية بنجاح.' : 'Treasury shift closed.');
     } catch (error) { toast.error(error instanceof Error ? error.message : 'Shift could not be closed.'); }
   };
-  const handleReopenShift = () => {
+  const handleReopenShift = async () => {
     try {
-      dispatch({ type: 'SET_STATE', payload: reopenTreasuryShift(state.data, { ...reopenForm, referenceNumber: reopenForm.referenceNumber || `SR-${Date.now()}`, createdBy: user?.name || 'System', authorized: isOwner }) });
-      setShowReopenModal(false); toast.success('Treasury shift reopened.');
+      const nextState = reopenTreasuryShift(state.data, { ...reopenForm, referenceNumber: reopenForm.referenceNumber || `SR-${Date.now()}`, createdBy: user?.name || 'System', authorized: isOwner });
+      dispatch({ type: 'COMMIT_STATE', payload: nextState });
+      await saveStateNow(nextState);
+      setShowReopenModal(false);
+      toast.success(isRTL ? 'تم إعادة فتح الوردية.' : 'Treasury shift reopened.');
     } catch (error) { toast.error(error instanceof Error ? error.message : 'Shift could not be reopened.'); }
   };
 
-  const totalIncome = round2(filteredTransactions.filter(t => TREASURY_INFLOW_TYPES.has(t.type)).reduce((sum, t) => sum + (t.amount ?? 0), 0));
-  const totalExpense = round2(filteredTransactions.filter(t => isTreasuryOutflow(t.type)).reduce((sum, t) => sum + (t.amount ?? 0), 0));
+  const handleAddFixedAsset = () => {
+    const cleanName = assetForm.name.trim() || assetForm.nameAr.trim();
+    if (!cleanName) {
+      toast.error(isRTL ? 'أدخل اسم الأصل الثابت' : 'Asset name is required');
+      return;
+    }
+    if (!Number.isFinite(assetForm.purchasePrice) || assetForm.purchasePrice <= 0) {
+      toast.error(isRTL ? 'أدخل قيمة شراء موجبة للأصل' : 'Purchase price must be greater than zero');
+      return;
+    }
+    if (!Number.isFinite(assetForm.usefulLife) || assetForm.usefulLife <= 0) {
+      toast.error(isRTL ? 'العمر الإنتاجي يجب أن يكون أكبر من صفر' : 'Useful life must be greater than zero');
+      return;
+    }
+    const maxDep = Math.max(0, round2(assetForm.purchasePrice - (assetForm.salvageValue || 0)));
+    const annualDepreciation = round2(maxDep / assetForm.usefulLife);
+    const asset: FixedAsset = {
+      id: generateId('asset'),
+      name: cleanName,
+      nameAr: assetForm.nameAr.trim() || cleanName,
+      category: assetForm.category.trim() || 'Equipment',
+      purchaseDate: assetForm.purchaseDate,
+      purchasePrice: round2(assetForm.purchasePrice),
+      salvageValue: round2(Math.max(0, assetForm.salvageValue || 0)),
+      usefulLife: assetForm.usefulLife,
+      depreciationMethod: 'straight_line',
+      annualDepreciation,
+      accumulatedDepreciation: 0,
+      netBookValue: round2(assetForm.purchasePrice),
+      isActive: true,
+    };
+    dispatch({ type: 'ADD_FIXED_ASSET', payload: asset });
+    setShowAssetModal(false);
+    setAssetForm({
+      name: '',
+      nameAr: '',
+      category: 'Equipment',
+      purchaseDate: new Date().toISOString().split('T')[0],
+      purchasePrice: 0,
+      salvageValue: 0,
+      usefulLife: 5,
+    });
+    toast.success(isRTL ? 'تمت إضافة الأصل الثابت بنجاح' : 'Fixed asset added successfully');
+  };
+
+  // L15: Exclude internal transfer_in and transfer_out from Income/Expense KPI totals.
+  const isCashInflowKpi = (type: string) => type === 'income' || type === 'opening_balance' || type === 'loan';
+  const isCashOutflowKpi = (type: string) => type === 'expense' || type === 'tax' || type === 'drawing';
+  const totalIncome = round2(filteredTransactions.filter(t => isCashInflowKpi(t.type)).reduce((sum, t) => sum + (t.amount ?? 0), 0));
+  const totalExpense = round2(filteredTransactions.filter(t => isCashOutflowKpi(t.type)).reduce((sum, t) => sum + (t.amount ?? 0), 0));
   const totalTxPages = Math.max(1, Math.ceil(filteredTransactions.length / itemsPerPage));
   const safeTxPage = Math.min(currentPage, totalTxPages);
   const paginatedTransactions = filteredTransactions.slice((safeTxPage - 1) * itemsPerPage, safeTxPage * itemsPerPage);
@@ -300,9 +398,9 @@ export function Treasury() {
                     <td className="px-4 py-3 font-mono text-xs text-primary">{tr.referenceNumber}</td>
                     <td className="px-4 py-3">{tr.description}</td>
                     <td className="px-4 py-3 text-muted-foreground">{tr.accountName}</td>
-                    <td className="px-4 py-3"><span className={`text-xs px-2 py-0.5 rounded-full ${TREASURY_INFLOW_TYPES.has(tr.type) ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400' : isTreasuryOutflow(tr.type) ? 'bg-red-50 dark:bg-red-950/50 text-red-600 dark:text-red-400' : 'bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400'}`}>{t(`treasury.${tr.type}`)}</span></td>
-                    <td className={`px-4 py-3 font-mono font-medium ${TREASURY_INFLOW_TYPES.has(tr.type) ? 'text-emerald-600 dark:text-emerald-400' : isTreasuryOutflow(tr.type) ? 'text-red-600 dark:text-red-400' : 'text-amber-600 dark:text-amber-400'}`}>
-                      {TREASURY_INFLOW_TYPES.has(tr.type) ? '+' : isTreasuryOutflow(tr.type) ? '-' : ''}{formatCurrency(tr.amount)}
+                    <td className="px-4 py-3"><span className={`text-xs px-2 py-0.5 rounded-full ${isCashInflowKpi(tr.type) || tr.type === 'transfer_in' ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400' : isCashOutflowKpi(tr.type) || tr.type === 'transfer_out' ? 'bg-red-50 dark:bg-red-950/50 text-red-600 dark:text-red-400' : 'bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400'}`}>{tr.type === 'opening_balance' ? (isRTL ? 'رأس مال / افتتاحي' : (tr.category || 'Capital')) : tr.type === 'drawing' ? (isRTL ? 'مسحوبات المالك' : 'Owner Drawing') : t(`treasury.${tr.type}`)}</span></td>
+                    <td className={`px-4 py-3 font-mono font-medium ${isCashInflowKpi(tr.type) || tr.type === 'transfer_in' ? 'text-emerald-600 dark:text-emerald-400' : isCashOutflowKpi(tr.type) || tr.type === 'transfer_out' ? 'text-red-600 dark:text-red-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                      {isCashInflowKpi(tr.type) || tr.type === 'transfer_in' ? '+' : isTreasuryOutflow(tr.type) ? '-' : ''}{formatCurrency(tr.amount)}
                     </td>
                   </tr>
                 ))}
@@ -322,6 +420,13 @@ export function Treasury() {
       {/* Fixed Assets View */}
       {view === 'assets' && (
         <div className="bg-card rounded-xl border border-border overflow-hidden">
+          {can('treasury', 'create') && (
+            <div className={`p-3 border-b border-border flex ${isRTL ? 'justify-start' : 'justify-end'}`}>
+              <button onClick={() => setShowAssetModal(true)} className="flex items-center gap-1.5 px-3 py-1.5 bg-primary text-primary-foreground rounded-lg text-xs font-medium hover:bg-primary/90">
+                <Plus size={14} /> {isRTL ? 'إضافة أصل ثابت' : 'Add Fixed Asset'}
+              </button>
+            </div>
+          )}
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead><tr className="bg-muted/50">
@@ -368,9 +473,14 @@ export function Treasury() {
               <div>
                 <label className="block text-xs font-medium text-muted-foreground mb-1">{t('treasury.transactionType')}</label>
                 <div className="grid grid-cols-2 gap-2">
-                  {(['income', 'expense'] as const).map(type => (
-                    <button key={type} onClick={() => setTransactionForm({ ...transactionForm, type })} className={`py-2 rounded-lg text-sm font-medium border transition-colors ${transactionForm.type === type ? 'bg-primary text-primary-foreground border-primary' : 'border-border text-muted-foreground hover:bg-accent'}`}>
-                      {t(`treasury.${type}`)}
+                  {([
+                    { id: 'income', label: t('treasury.income') },
+                    { id: 'expense', label: t('treasury.expense') },
+                    { id: 'owner_capital', label: isRTL ? 'رأس مال المالك' : 'Owner Capital' },
+                    { id: 'owner_drawing', label: isRTL ? 'مسحوبات المالك' : 'Owner Drawing' },
+                  ] as const).map(opt => (
+                    <button key={opt.id} onClick={() => setTransactionForm({ ...transactionForm, type: opt.id, ...(opt.id === 'owner_capital' || opt.id === 'owner_drawing' ? { partyType: 'none', partyId: '' } : {}) })} className={`py-2 rounded-lg text-sm font-medium border transition-colors ${transactionForm.type === opt.id ? 'bg-primary text-primary-foreground border-primary' : 'border-border text-muted-foreground hover:bg-accent'}`}>
+                      {opt.label}
                     </button>
                   ))}
                 </div>
@@ -379,14 +489,16 @@ export function Treasury() {
                 <label className="block text-xs font-medium text-muted-foreground mb-1">{t('common.amount')}</label>
                 <input type="number" value={transactionForm.amount} onChange={e => setTransactionForm({ ...transactionForm, amount: Number(e.target.value) })} min={0} step={0.01} className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono focus:ring-2 focus:ring-primary" />
               </div>
-              <div>
-                <label className="block text-xs font-medium text-muted-foreground mb-1">Settlement party (optional)</label>
-                <select value={transactionForm.partyType} onChange={e => setTransactionForm({ ...transactionForm, partyType: e.target.value as 'none' | 'customer' | 'supplier', partyId: '' })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary bg-card">
-                  <option value="none">No party — general ledger voucher</option>
-                  <option value="customer" disabled={transactionForm.type !== 'income'}>Customer receipt</option>
-                  <option value="supplier" disabled={transactionForm.type !== 'expense'}>Supplier payment</option>
-                </select>
-              </div>
+              {transactionForm.type !== 'owner_capital' && transactionForm.type !== 'owner_drawing' && (
+                <div>
+                  <label className="block text-xs font-medium text-muted-foreground mb-1">{isRTL ? 'الطرف (اختياري)' : 'Settlement party (optional)'}</label>
+                  <select value={transactionForm.partyType} onChange={e => setTransactionForm({ ...transactionForm, partyType: e.target.value as 'none' | 'customer' | 'supplier', partyId: '' })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary bg-card">
+                    <option value="none">{isRTL ? 'بدون طرف — سند عام' : 'No party — general ledger voucher'}</option>
+                    <option value="customer" disabled={transactionForm.type !== 'income'}>{isRTL ? 'تحصيل من عميل' : 'Customer receipt'}</option>
+                    <option value="supplier" disabled={transactionForm.type !== 'expense'}>{isRTL ? 'سداد لمورد' : 'Supplier payment'}</option>
+                  </select>
+                </div>
+              )}
               {transactionForm.partyType !== 'none' && (
                 <div>
                   <label className="block text-xs font-medium text-muted-foreground mb-1">{transactionForm.partyType === 'customer' ? 'Customer' : 'Supplier'}</label>
@@ -403,7 +515,7 @@ export function Treasury() {
               <div><label className="block text-xs font-medium text-muted-foreground mb-1">{t('treasury.reference')}</label><input value={transactionForm.referenceNumber} onChange={e => setTransactionForm({ ...transactionForm, referenceNumber: e.target.value })} placeholder="Auto-generated if empty" className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono focus:ring-2 focus:ring-primary" /></div>
               <div className={`flex justify-end gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
                 <button onClick={() => setShowTransactionModal(false)} className="px-4 py-2 border border-border rounded-lg text-sm text-muted-foreground">{t('common.cancel')}</button>
-                <button onClick={handleAddTransaction} disabled={!transactionForm.accountId || transactionForm.amount <= 0 || (transactionForm.partyType !== 'none' && !transactionForm.partyId)} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50">Post voucher</button>
+                <button onClick={() => void handleAddTransaction()} disabled={!transactionForm.accountId || transactionForm.amount <= 0 || (transactionForm.partyType !== 'none' && !transactionForm.partyId)} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50">Post voucher</button>
               </div>
             </div>
           </div>
@@ -445,7 +557,7 @@ export function Treasury() {
               </div>
               <div className={`flex justify-end gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
                 <button onClick={() => setShowTransferModal(false)} className="px-4 py-2 border border-border rounded-lg text-sm text-muted-foreground">{t('common.cancel')}</button>
-                <button onClick={handleTransfer} disabled={!transferForm.fromAccountId || !transferForm.toAccountId || transferForm.amount <= 0 || transferForm.fromAccountId === transferForm.toAccountId} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50">{t('common.save')}</button>
+                <button onClick={() => void handleTransfer()} disabled={!transferForm.fromAccountId || !transferForm.toAccountId || transferForm.amount <= 0 || transferForm.fromAccountId === transferForm.toAccountId} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50">{t('common.save')}</button>
               </div>
             </div>
           </div>
@@ -499,7 +611,7 @@ export function Treasury() {
               )}
               <div className={`flex justify-end gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
                 <button onClick={() => setShowAccountModal(false)} className="px-4 py-2 border border-border rounded-lg text-sm text-muted-foreground">{t('common.cancel')}</button>
-                <button onClick={handleAddAccount} disabled={!accountForm.name.trim() && !accountForm.nameAr.trim()} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50">{t('common.save')}</button>
+                <button onClick={() => void handleAddAccount()} disabled={!accountForm.name.trim() && !accountForm.nameAr.trim()} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50">{t('common.save')}</button>
               </div>
             </div>
           </div>
@@ -516,7 +628,7 @@ export function Treasury() {
             </select>
             <input type="number" min={0} step={0.01} value={shiftForm.countedBalance} onChange={e => setShiftForm({ ...shiftForm, countedBalance: Number(e.target.value) })} aria-label="Counted balance" className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono" />
             <input value={shiftForm.notes} onChange={e => setShiftForm({ ...shiftForm, notes: e.target.value })} placeholder="Closing notes" className="w-full px-3 py-2 border border-border rounded-lg text-sm" />
-            <div className="flex justify-end gap-3"><button onClick={() => setShowShiftModal(false)} className="px-4 py-2 border border-border rounded-lg text-sm">{t('common.cancel')}</button><button onClick={handleCloseShift} disabled={!shiftForm.accountId} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm disabled:opacity-50">Close shift</button></div>
+            <div className="flex justify-end gap-3"><button onClick={() => setShowShiftModal(false)} className="px-4 py-2 border border-border rounded-lg text-sm">{t('common.cancel')}</button><button onClick={() => void handleCloseShift()} disabled={!shiftForm.accountId} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm disabled:opacity-50">Close shift</button></div>
           </div>
         </div>
       )}
@@ -530,7 +642,59 @@ export function Treasury() {
               {treasuryAccounts.filter(account => isTreasuryAccountLocked(state.data, account.id)).map(account => <option key={account.id} value={account.id}>{isRTL ? account.nameAr : account.name}</option>)}
             </select>
             <input value={reopenForm.reason} onChange={e => setReopenForm({ ...reopenForm, reason: e.target.value })} placeholder="Authorization reason" className="w-full px-3 py-2 border border-border rounded-lg text-sm" />
-            <div className="flex justify-end gap-3"><button onClick={() => setShowReopenModal(false)} className="px-4 py-2 border border-border rounded-lg text-sm">{t('common.cancel')}</button><button onClick={handleReopenShift} disabled={!reopenForm.accountId || !reopenForm.reason.trim()} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm disabled:opacity-50">Reopen</button></div>
+            <div className="flex justify-end gap-3"><button onClick={() => setShowReopenModal(false)} className="px-4 py-2 border border-border rounded-lg text-sm">{t('common.cancel')}</button><button onClick={() => void handleReopenShift()} disabled={!reopenForm.accountId || !reopenForm.reason.trim()} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm disabled:opacity-50">Reopen</button></div>
+          </div>
+        </div>
+      )}
+
+      {/* Add Fixed Asset Modal */}
+      {showAssetModal && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
+          <div className="bg-card rounded-xl shadow-xl w-full max-w-md p-5 space-y-4">
+            <div className={`flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
+              <h3 className="text-lg font-semibold">{isRTL ? 'إضافة أصل ثابت' : 'Add Fixed Asset'}</h3>
+              <button onClick={() => setShowAssetModal(false)} className="p-1.5 rounded hover:bg-accent"><X size={18} /></button>
+            </div>
+            <div className="space-y-3 text-sm">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-muted-foreground mb-1">{t('common.name')} EN</label>
+                  <input value={assetForm.name} onChange={e => setAssetForm({ ...assetForm, name: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg bg-card" />
+                </div>
+                <div>
+                  <label className="block text-xs text-muted-foreground mb-1">{t('common.name')} AR</label>
+                  <input value={assetForm.nameAr} onChange={e => setAssetForm({ ...assetForm, nameAr: e.target.value })} dir="rtl" className="w-full px-3 py-2 border border-border rounded-lg bg-card" />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-muted-foreground mb-1">{t('hr.fields.category')}</label>
+                  <input value={assetForm.category} onChange={e => setAssetForm({ ...assetForm, category: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg bg-card" />
+                </div>
+                <div>
+                  <label className="block text-xs text-muted-foreground mb-1">{t('common.date')}</label>
+                  <input type="date" value={assetForm.purchaseDate} onChange={e => setAssetForm({ ...assetForm, purchaseDate: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg bg-card" />
+                </div>
+              </div>
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs text-muted-foreground mb-1">{isRTL ? 'سعر الشراء' : 'Purchase Price'}</label>
+                  <input type="number" min={0} step={0.01} value={assetForm.purchasePrice} onChange={e => setAssetForm({ ...assetForm, purchasePrice: Number(e.target.value) })} className="w-full px-3 py-2 border border-border rounded-lg font-mono bg-card" />
+                </div>
+                <div>
+                  <label className="block text-xs text-muted-foreground mb-1">{isRTL ? 'قيمة الخردة' : 'Salvage Value'}</label>
+                  <input type="number" min={0} step={0.01} value={assetForm.salvageValue} onChange={e => setAssetForm({ ...assetForm, salvageValue: Number(e.target.value) })} className="w-full px-3 py-2 border border-border rounded-lg font-mono bg-card" />
+                </div>
+                <div>
+                  <label className="block text-xs text-muted-foreground mb-1">{isRTL ? 'العمر (سنوات)' : 'Life (Years)'}</label>
+                  <input type="number" min={1} step={1} value={assetForm.usefulLife} onChange={e => setAssetForm({ ...assetForm, usefulLife: Number(e.target.value) })} className="w-full px-3 py-2 border border-border rounded-lg font-mono bg-card" />
+                </div>
+              </div>
+              <div className={`flex justify-end gap-2 pt-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                <button onClick={() => setShowAssetModal(false)} className="px-4 py-2 border border-border rounded-lg text-sm">{t('common.cancel')}</button>
+                <button onClick={handleAddFixedAsset} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90">{t('common.save')}</button>
+              </div>
+            </div>
           </div>
         </div>
       )}

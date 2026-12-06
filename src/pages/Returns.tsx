@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Plus, X, RotateCcw } from 'lucide-react';
 
@@ -6,6 +6,7 @@ import { cashAvailableForSale, useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { generateId, generateInvoiceNumber } from '@/db';
 import { round2 } from '@/lib/money';
+import { getInvoiceEffectiveRemaining } from '@/services/treasuryControls';
 import type { ReturnInvoice, SaleItem, AuditLogEntry } from '@/types';
 
 const inp = 'w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary bg-card text-foreground';
@@ -21,6 +22,7 @@ export function Returns() {
   const [invoiceId, setInvoiceId] = useState('');
   const [qtys, setQtys] = useState<Record<string, number>>({});
   const [refund, setRefund] = useState('');
+  const [refundManuallyEdited, setRefundManuallyEdited] = useState(false);
   const [notes, setNotes] = useState('');
 
   const formatCurrency = (v: number) => `${(v || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
@@ -63,9 +65,19 @@ export function Returns() {
     ? round2(merchandiseReturnTotal + returnTaxAmt)
     : merchandiseReturnTotal;
   const maxCashRefund = selectedInvoice ? round2(Math.min(returnTotal, cashAvailableForSale(state.data, selectedInvoice))) : 0;
+  const isUnpaidCreditInvoice = Boolean(
+    selectedInvoice
+      && cashAvailableForSale(state.data, selectedInvoice) <= 0
+      && getInvoiceEffectiveRemaining(state.data, selectedInvoice) > 0,
+  );
+
+  useEffect(() => {
+    if (!showModal || refundManuallyEdited) return;
+    setRefund(maxCashRefund > 0 ? String(maxCashRefund) : '0');
+  }, [showModal, maxCashRefund, refundManuallyEdited]);
 
   const openNew = () => {
-    setInvoiceId(''); setQtys({}); setRefund(''); setNotes(''); setShowModal(true);
+    setInvoiceId(''); setQtys({}); setRefund(''); setRefundManuallyEdited(false); setNotes(''); setShowModal(true);
   };
 
   const save = () => {
@@ -151,7 +163,7 @@ export function Returns() {
             <div className="p-5 space-y-4 overflow-y-auto">
               <div>
                 <label className="block text-xs text-muted-foreground mb-1">{t('returns.originalInvoice')}</label>
-                <select value={invoiceId} onChange={e => { setInvoiceId(e.target.value); setQtys({}); }} className={inp}>
+                <select value={invoiceId} onChange={e => { setInvoiceId(e.target.value); setQtys({}); setRefundManuallyEdited(false); }} className={inp}>
                   <option value="">{t('returns.selectInvoice')}</option>
                   {salesInvoices
                     .filter(i => (i.lifecycleStatus || 'posted') === 'posted' && (!state.data.activeBranchId || !i.branchId || i.branchId === state.data.activeBranchId))
@@ -212,6 +224,7 @@ export function Returns() {
                   disabled={maxCashRefund <= 0}
                   value={maxCashRefund <= 0 ? '0' : refund}
                   onChange={e => {
+                    setRefundManuallyEdited(true);
                     const v = Math.max(0, Math.min(maxCashRefund, Number(e.target.value) || 0));
                     setRefund(e.target.value === '' ? '' : String(v));
                   }}
@@ -219,7 +232,7 @@ export function Returns() {
                   className={`${inp} font-mono disabled:opacity-50`}
                 />
                 <p className="text-[11px] text-muted-foreground mt-1">
-                  {maxCashRefund <= 0 && selectedInvoice
+                  {isUnpaidCreditInvoice
                     ? (isRTL ? 'الفاتورة أصلها آجل غير مدفوع — قيمة المرتجع تُخصم تلقائياً من رصيد العميل دون صرف نقدية.' : 'Original sale was unpaid credit — return reduces customer balance with no cash disbursement.')
                     : t('returns.refundHint')}
                 </p>

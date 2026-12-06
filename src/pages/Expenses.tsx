@@ -1,9 +1,9 @@
 import { useState, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
-import { Plus, Search, Wallet, Trash2, Receipt, TrendingDown } from 'lucide-react';
+import { Plus, Search, Wallet, Trash2, Receipt, TrendingDown, Lock } from 'lucide-react';
 
-import { useApp } from '@/context/AppContext';
+import { isManagedFinancialTransaction, useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { generateId } from '@/db';
 import type { Transaction } from '@/types';
@@ -56,11 +56,19 @@ export function Expenses() {
   const filtered = useMemo(() => expenses.filter(tr => {
     const q = searchQuery.trim().toLowerCase();
     if (q && !tr.description.toLowerCase().includes(q) && !tr.referenceNumber.toLowerCase().includes(q)) return false;
-    if (categoryFilter !== 'all' && tr.category !== categoryFilter) return false;
+    if (categoryFilter !== 'all' && (tr.category || '').toLowerCase() !== categoryFilter.toLowerCase()) return false;
     if (period === 'month' && !tr.date.startsWith(monthKey)) return false;
     if (period === 'today' && tr.date.slice(0, 10) !== todayKey) return false;
     return true;
   }), [expenses, searchQuery, categoryFilter, period, monthKey, todayKey]);
+
+  const translateCategory = (cat: string) => {
+    if (!cat || cat === '—') return '—';
+    const norm = cat.trim().toLowerCase();
+    const key = `expenses.cat.${norm}`;
+    const res = t(key);
+    return res === key ? cat : res;
+  };
 
   const totalFiltered = filtered.reduce((s, tr) => s + tr.amount, 0);
   const totalMonth = expenses.filter(tr => tr.date.startsWith(monthKey)).reduce((s, tr) => s + tr.amount, 0);
@@ -115,12 +123,18 @@ export function Expenses() {
     } else {
       dispatch({ type: 'ADD_TRANSACTION', payload: newTr });
     }
+    toast.success(t('notifications.saved'));
     setShowModal(false);
   };
 
-  const handleDelete = (id: string) => {
+  const handleDelete = (tr: Transaction) => {
+    if (isManagedFinancialTransaction(state.data, tr)) {
+      toast.warning(isRTL ? 'لا يمكن حذف القيود المُدارة آلياً من شاشة المصروفات.' : 'System-managed financial entries cannot be deleted from Expenses.');
+      return;
+    }
     if (!window.confirm(t('expenses.confirmDelete'))) return;
-    dispatch({ type: 'DELETE_TRANSACTION', payload: id });
+    dispatch({ type: 'DELETE_TRANSACTION', payload: tr.id });
+    toast.success(isRTL ? 'تم حذف المصروف.' : 'Expense deleted.');
   };
 
   const accountName = (id: string) => state.data.treasuryAccounts.find(a => a.id === id)?.name || '—';
@@ -152,7 +166,7 @@ export function Expenses() {
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <StatCard label={t('expenses.periodTotal')} value={formatCurrency(totalFiltered)} icon={<Wallet />} accent="text-primary" />
         <StatCard label={t('expenses.monthTotal')} value={formatCurrency(totalMonth)} icon={<TrendingDown />} accent="text-destructive" />
-        <StatCard label={t('expenses.topCategory')} value={t(`expenses.cat.${topCategory}`)} icon={<Receipt />} accent="text-secondary" />
+        <StatCard label={t('expenses.topCategory')} value={translateCategory(topCategory)} icon={<Receipt />} accent="text-secondary" />
       </div>
 
       <div className="bg-card rounded-xl shadow-sm border border-border p-4 flex flex-wrap items-center gap-3">
@@ -207,7 +221,7 @@ export function Expenses() {
                   <td className="px-4 py-3 font-numeric text-muted-foreground whitespace-nowrap">{new Date(tr.date).toLocaleDateString(isRTL ? 'ar-EG' : 'en-US')}</td>
                   <td className="px-4 py-3">
                     <span className="bg-secondary-container text-on-secondary-container px-3 py-1 rounded-full text-xs font-medium">
-                      {t(`expenses.cat.${tr.category}`)}
+                      {translateCategory(tr.category)}
                     </span>
                   </td>
                   <td className="px-4 py-3 text-foreground">{tr.description || '—'}</td>
@@ -215,9 +229,18 @@ export function Expenses() {
                   <td className={`px-4 py-3 font-numeric font-semibold text-destructive ${isRTL ? 'text-left' : 'text-right'}`}>{formatCurrency(tr.amount)}</td>
                   {can('expenses', 'delete') && (
                     <td className="px-4 py-3 text-center">
-                      <button onClick={() => handleDelete(tr.id)} className="p-1.5 text-destructive hover:bg-error-container rounded transition-colors" title={t('common.delete')}>
-                        <Trash2 size={18} />
-                      </button>
+                      {isManagedFinancialTransaction(state.data, tr) ? (
+                        <span
+                          className="inline-flex p-1.5 text-muted-foreground/60 cursor-not-allowed"
+                          title={isRTL ? 'قيد نظامي مُدار لا يمكن حذفه من المصروفات' : 'System-managed entry cannot be deleted here'}
+                        >
+                          <Lock size={15} />
+                        </span>
+                      ) : (
+                        <button onClick={() => handleDelete(tr)} className="p-1.5 text-destructive hover:bg-error-container rounded transition-colors" title={t('common.delete')}>
+                          <Trash2 size={18} />
+                        </button>
+                      )}
                     </td>
                   )}
                 </tr>

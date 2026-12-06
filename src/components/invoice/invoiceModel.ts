@@ -17,8 +17,10 @@ import type {
 export interface NormalizedInvoiceItem {
   itemName: string;
   itemId: string;
+  barcode?: string;
   quantity: number;
   unitPrice: number;
+  discount?: number;
   total: number;
 }
 
@@ -30,6 +32,7 @@ export interface NormalizedInvoice {
   items: NormalizedInvoiceItem[];
   subtotal: number;
   discount: number;
+  taxAmount?: number;
   extraCharges: { description: string; amount: number }[];
   total: number;
   paid: number;
@@ -46,6 +49,7 @@ export function normalizeInvoice(
   party?: Customer | Supplier,
   previousBalance?: number,
   company?: { ownerName1?: string; ownerName2?: string },
+  catalogItems?: Array<{ id: string; barcode?: string }>,
 ): NormalizedInvoice {
   const partyName =
     'customerName' in invoice ? invoice.customerName : invoice.supplierName;
@@ -54,6 +58,7 @@ export function normalizeInvoice(
     ? invoice.downPayment
     : (invoice.paid ?? 0);
   const netAmount = invoice.total + prevBal - downPayment;
+  const barcodeMap = catalogItems ? new Map(catalogItems.map(i => [i.id, i.barcode || ''])) : null;
   return {
     invoiceNumber: invoice.invoiceNumber,
     partyName: partyName || '',
@@ -62,12 +67,15 @@ export function normalizeInvoice(
     items: invoice.items.map(it => ({
       itemName: it.itemName,
       itemId: it.itemId,
+      ...(barcodeMap?.get(it.itemId) ? { barcode: barcodeMap.get(it.itemId) } : {}),
       quantity: it.quantity,
       unitPrice: it.unitPrice,
+      discount: it.discount || 0,
       total: it.total ?? it.unitPrice * it.quantity,
     })),
     subtotal: invoice.subtotal,
     discount: invoice.discount,
+    taxAmount: 'taxAmount' in invoice ? (invoice.taxAmount || 0) : 0,
     extraCharges: (invoice.extraCharges || []).filter(c => c.amount > 0),
     total: invoice.total,
     paid: invoice.paid,

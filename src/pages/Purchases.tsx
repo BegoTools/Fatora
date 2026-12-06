@@ -11,6 +11,7 @@ import { exportTableReport } from '@/services/exportReports';
 import { getInvoiceEffectiveRemaining, isTreasuryAccountLocked } from '@/services/treasuryControls';
 import { computeInvoiceTax, round2 } from '@/services/tax';
 import { buildSupplierStatement } from '@/services/supplierStatement';
+import { isValidEmail, isValidPhone } from '@/lib/validation';
 
 export function Purchases() {
   const { t, i18n } = useTranslation();
@@ -53,10 +54,11 @@ export function Purchases() {
   const formatCurrency = (val: number) => `${val.toLocaleString(undefined, { minimumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
 
   const filteredInvoices = useMemo(() => {
-    if (!searchQuery) return branchPurchaseInvoices;
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return branchPurchaseInvoices;
     return branchPurchaseInvoices.filter(inv =>
-      inv.invoiceNumber.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      inv.supplierName.toLowerCase().includes(searchQuery.toLowerCase())
+      inv.invoiceNumber.toLowerCase().includes(q) ||
+      inv.supplierName.toLowerCase().includes(q)
     );
   }, [branchPurchaseInvoices, searchQuery]);
 
@@ -64,9 +66,27 @@ export function Purchases() {
   const paginatedInvoices = filteredInvoices.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
 
   const handleAddOrder = () => {
-    if (!selectedSupplier || orderItems.length === 0) return;
+    if (!selectedSupplier) {
+      toast.error(isRTL ? 'اختر المورد أولاً.' : 'Please select a supplier.');
+      return;
+    }
+    if (orderItems.length === 0) {
+      toast.error(isRTL ? 'أضف صنفاً واحداً على الأقل.' : 'Please add at least one item line.');
+      return;
+    }
+    if (orderItems.some(oi => !oi.itemId || !Number.isFinite(oi.quantity) || oi.quantity <= 0 || !Number.isFinite(oi.unitPrice) || oi.unitPrice < 0)) {
+      toast.error(isRTL ? 'تأكد من صحة الكميات (> 0) والأسعار (>= 0) لكل سطر.' : 'Ensure every line has quantity > 0 and unit price >= 0.');
+      return;
+    }
+    if (!Number.isFinite(shippingCost) || shippingCost < 0 || extraCharges.some(ec => !Number.isFinite(ec.amount) || ec.amount < 0)) {
+      toast.error(isRTL ? 'مصاريف الشحن والمصاريف الإضافية يجب أن تكون قيماً غير سالبة.' : 'Shipping and extra charges cannot be negative.');
+      return;
+    }
     const supplier = suppliers.find(s => s.id === selectedSupplier);
-    if (!supplier) return;
+    if (!supplier) {
+      toast.error(isRTL ? 'المورد غير موجود.' : 'Selected supplier not found.');
+      return;
+    }
 
     const mappedItems = orderItems.map(oi => {
       const item = items.find(i => i.id === oi.itemId);
@@ -143,7 +163,7 @@ export function Purchases() {
         createdById: user?.id,
       };
       dispatch({ type: 'ADD_PURCHASE', payload: newInvoice });
-      toast.success(t('notifications.itemAdded'));
+      toast.success(isRTL ? `تم إنشاء مسودة أمر الشراء #${newInvoice.invoiceNumber}.` : `Purchase order draft #${newInvoice.invoiceNumber} created.`);
     }
 
     setShowAddModal(false);
@@ -215,6 +235,14 @@ export function Purchases() {
   const advanceLifecycle = (invoice: PurchaseInvoice) => {
     const next = invoice.lifecycleStatus === 'draft' ? 'approved' : invoice.lifecycleStatus === 'approved' ? 'posted' : null;
     if (!next) return;
+    if (next === 'posted') {
+      const ok = window.confirm(
+        isRTL
+          ? `ترحيل أمر الشراء #${invoice.invoiceNumber} بمبلغ ${formatCurrency(invoice.total)}؟ سيتم تحديث المخزون وحساب المورد.`
+          : `Post purchase order #${invoice.invoiceNumber} for ${formatCurrency(invoice.total)}? This will update stock and supplier balance.`,
+      );
+      if (!ok) return;
+    }
     dispatch({
       type: 'UPDATE_PURCHASE',
       payload: {
@@ -224,14 +252,49 @@ export function Purchases() {
         ...(next === 'approved' ? { approvedAt: new Date().toISOString(), approvedBy: user?.name || 'System' } : { postedAt: new Date().toISOString(), postedBy: user?.name || 'System' }),
       },
     });
+    toast.success(
+      next === 'approved'
+        ? (isRTL ? `تم اعتماد أمر الشراء #${invoice.invoiceNumber}.` : `Purchase order #${invoice.invoiceNumber} approved.`)
+        : (isRTL ? `تم ترحيل أمر الشراء #${invoice.invoiceNumber} وتحديث المخزون.` : `Purchase order #${invoice.invoiceNumber} posted and stock updated.`),
+    );
   };
 
   const handleAddSupplier = () => {
-    if (!supplierForm.name) return;
+    const cleanName = (supplierForm.name || '').trim();
+    const cleanNameAr = (supplierForm.nameAr || '').trim() || cleanName;
+    if (!cleanName) {
+      toast.error(isRTL ? 'اسم المورد مطلوب.' : 'Supplier name is required.');
+      return;
+    }
+    const dupSupplier = suppliers.some(s =>
+      s.id !== editingSupplier?.id &&
+      (s.name.trim().toLowerCase() === cleanName.toLowerCase() || (s.nameAr && s.nameAr.trim().toLowerCase() === cleanNameAr.toLowerCase())),
+    );
+    if (dupSupplier) {
+      toast.error(isRTL ? 'يوجد مورد بنفس الاسم بالفعل.' : 'A supplier with this name already exists.');
+      return;
+    }
+    if (!isValidPhone(supplierForm.phone || '')) {
+      toast.error(isRTL ? 'رقم هاتف المورد غير صالح (7 إلى 20 رقماً).' : 'Invalid supplier phone number.');
+      return;
+    }
+    if (!isValidEmail(supplierForm.email || '')) {
+      toast.error(isRTL ? 'البريد الإلكتروني للمورد غير صالح.' : 'Invalid supplier email address.');
+      return;
+    }
+    const payload = {
+      ...supplierForm,
+      name: cleanName,
+      nameAr: cleanNameAr,
+      phone: (supplierForm.phone || '').trim(),
+      email: (supplierForm.email || '').trim(),
+    };
     if (editingSupplier) {
-      dispatch({ type: 'UPDATE_SUPPLIER', payload: { ...editingSupplier, ...supplierForm } as Supplier });
+      dispatch({ type: 'UPDATE_SUPPLIER', payload: { ...editingSupplier, ...payload } as Supplier });
+      toast.success(t('notifications.saved'));
     } else {
-      dispatch({ type: 'ADD_SUPPLIER', payload: { ...supplierForm, id: generateId('sup'), createdAt: new Date().toISOString() } as Supplier });
+      dispatch({ type: 'ADD_SUPPLIER', payload: { ...payload, id: generateId('sup'), createdAt: new Date().toISOString() } as Supplier });
+      toast.success(isRTL ? 'تمت إضافة المورد بنجاح.' : 'Supplier added successfully.');
     }
     setShowSupplierModal(false);
     setEditingSupplier(null);
@@ -239,7 +302,11 @@ export function Purchases() {
   };
 
   const addOrderItem = () => {
-    setOrderItems([...orderItems, { itemId: items[0]?.id || '', quantity: 1, unitPrice: 0 }]);
+    const firstItem = items[0];
+    setOrderItems([
+      ...orderItems,
+      { itemId: firstItem?.id || '', quantity: 1, unitPrice: firstItem?.purchasePrice || firstItem?.averageCost || 0 },
+    ]);
   };
 
   const updateOrderItem = (index: number, field: string, value: string | number) => {
@@ -247,7 +314,7 @@ export function Purchases() {
       if (i === index) {
         if (field === 'itemId') {
           const item = items.find(it => it.id === value);
-          return { ...oi, itemId: value as string, unitPrice: item?.purchasePrice || 0 };
+          return { ...oi, itemId: value as string, unitFactor: 1, unitPrice: item?.purchasePrice || item?.averageCost || 0 };
         }
         return { ...oi, [field]: value };
       }

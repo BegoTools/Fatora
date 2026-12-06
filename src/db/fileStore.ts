@@ -2,6 +2,12 @@ import type { AppState } from '@/types';
 import { supabase } from '@/services/supabase';
 import { getCurrentUser } from '@/services/auth';
 import { idbGet, idbSetMany, idbDeleteMany } from './idb';
+import {
+  computeNextInvoiceNumbers,
+  getRegisteredConflictReplayHandler,
+  summarizeSyncDivergence,
+  type SyncConflictSummary,
+} from '@/services/saleReplay';
 
 export type SyncStatus = 'syncing' | 'success' | 'error' | 'conflict' | 'offline';
 
@@ -182,11 +188,103 @@ export async function applyRemoteStateToCache(teamId: string, state: AppState, v
   emitSyncStatus('success');
 }
 
+function isMissingRpcError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '').toLowerCase();
+  return code === 'PGRST202' || code === '42883' || msg.includes('could not find the function') || msg.includes('does not exist');
+}
+
+function broadcastTeamSyncSignal(teamId: string, version: number): void {
+  try {
+    if (typeof supabase.channel !== 'function') return;
+    void supabase.channel(`team_sync_${teamId}`).send({
+      type: 'broadcast',
+      event: 'state_updated',
+      payload: { team_id: teamId, version },
+    });
+  } catch {
+    /* ignore broadcast failure */
+  }
+}
+
+async function fetchRemoteTeamData(teamId: string): Promise<{
+  data: { state_json?: unknown; version?: unknown } | null;
+  error: { code?: string; message?: string } | null;
+}> {
+  if (typeof supabase.rpc === 'function') {
+    const rpcRes = await supabase.rpc('get_scoped_team_data');
+    if (!rpcRes.error) {
+      const rows = Array.isArray(rpcRes.data) ? rpcRes.data : (rpcRes.data ? [rpcRes.data] : []);
+      const row = rows[0] as { state_json?: unknown; version?: unknown } | undefined;
+      if (row) return { data: row, error: null };
+      return { data: null, error: { message: 'Team data row not found' } };
+    }
+    if (!isMissingRpcError(rpcRes.error)) {
+      return { data: null, error: rpcRes.error };
+    }
+  }
+  const legacyRes = await supabase
+    .from('team_data')
+    .select('state_json, version')
+    .eq('team_id', teamId)
+    .single();
+  return { data: legacyRes.data, error: legacyRes.error };
+}
+
+export async function getRemoteTenantVersion(teamId: string): Promise<number | null> {
+  try {
+    if (typeof supabase.rpc === 'function') {
+      const rpcRes = await withTimeout(supabase.rpc('get_team_data_version'), 4000);
+      if (!rpcRes.error && typeof rpcRes.data === 'number') {
+        return rpcRes.data;
+      }
+      if (rpcRes.error && !isMissingRpcError(rpcRes.error)) {
+        return null;
+      }
+    }
+    const { data, error } = await withTimeout(
+      supabase.from('team_data').select('version').eq('team_id', teamId).maybeSingle(),
+      4000,
+    );
+    if (error || !data || typeof data.version !== 'number') return null;
+    return data.version;
+  } catch {
+    return null;
+  }
+}
+
 async function pushTenantStateToSupabase(
   teamId: string,
   payload: AppState,
   expectedVersion: number | null,
 ): Promise<'synced' | 'conflict' | 'error'> {
+  if (typeof supabase.rpc === 'function') {
+    const rpcRes = await supabase.rpc('save_scoped_team_data', {
+      p_state: payload,
+      p_expected_version: expectedVersion,
+    });
+
+    if (!rpcRes.error) {
+      const resObj = (rpcRes.data || {}) as { status?: string; version?: number; current_version?: number };
+      if (resObj.status === 'conflict') {
+        return 'conflict';
+      }
+      const nextVer = typeof resObj.version === 'number'
+        ? resObj.version
+        : (expectedVersion !== null ? expectedVersion + 1 : 1);
+      knownRemoteVersion = nextVer;
+      await idbSetMany([[versionKey(teamId), nextVer]]);
+      broadcastTeamSyncSignal(teamId, nextVer);
+      return 'synced';
+    }
+
+    if (!isMissingRpcError(rpcRes.error)) {
+      console.error('Supabase scoped save error:', rpcRes.error.message);
+      return 'error';
+    }
+  }
+
   if (expectedVersion !== null) {
     const { data, error } = await supabase
       .from('team_data')
@@ -223,6 +321,7 @@ async function pushTenantStateToSupabase(
     } else {
       knownRemoteVersion = expectedVersion + 1;
     }
+    broadcastTeamSyncSignal(teamId, knownRemoteVersion ?? expectedVersion + 1);
     return 'synced';
   }
 
@@ -241,6 +340,7 @@ async function pushTenantStateToSupabase(
     knownRemoteVersion = data.version;
     await idbSetMany([[versionKey(teamId), data.version]]);
   }
+  if (knownRemoteVersion !== null) broadcastTeamSyncSignal(teamId, knownRemoteVersion);
   return 'synced';
 }
 
@@ -311,19 +411,26 @@ export async function loadFromFile(expectedTeamId?: string | null): Promise<AppS
   const teamId = user.teamId;
 
   let data: { state_json?: unknown; version?: unknown } | null = null;
-  let error: { message?: string } | null = null;
-  try {
-    const result = await withTimeout(
-      supabase
-        .from('team_data')
-        .select('state_json, version')
-        .eq('team_id', teamId)
-        .single(),
-    );
-    data = result.data;
-    error = result.error;
-  } catch (err) {
-    error = { message: err instanceof Error ? err.message : 'Unable to load cloud team data' };
+  let error: { code?: string; message?: string } | null = null;
+  // L13: Retry once automatically on cold-start timeout / transient network hiccup before failing.
+  const attemptTimeouts = [6000, 12000];
+  for (let attempt = 0; attempt < attemptTimeouts.length; attempt += 1) {
+    try {
+      const result = await withTimeout(
+        fetchRemoteTeamData(teamId),
+        attemptTimeouts[attempt],
+      );
+      data = result.data;
+      error = result.error;
+      if (!error && data) break;
+      const errMsg = (error?.message || '').toLowerCase();
+      const errCode = String(error?.code || '');
+      if (errCode === '42501' || errMsg.includes('unauthorized') || errMsg.includes('forbidden')) {
+        break; // Don't retry explicit permission denial
+      }
+    } catch (err) {
+      error = { message: err instanceof Error ? err.message : 'Unable to load cloud team data' };
+    }
   }
 
   if (error || !data) {
@@ -332,7 +439,18 @@ export async function loadFromFile(expectedTeamId?: string | null): Promise<AppS
       emitSyncStatus(typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'error');
       return local;
     }
-    throw new Error(error?.message || 'Unable to load cloud team data');
+    const rawMsg = error?.message || 'Unable to load cloud team data';
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const isTimeout = rawMsg.toLowerCase().includes('timed out');
+    const isPermission = String(error?.code || '') === '42501' || rawMsg.toLowerCase().includes('permission') || rawMsg.toLowerCase().includes('unauthorized');
+    const detail = isOffline
+      ? 'Network appears offline — check your internet connection.'
+      : isTimeout
+        ? 'Cloud server timed out while loading company data. Please retry.'
+        : isPermission
+          ? `Permission error (${rawMsg})`
+          : rawMsg;
+    throw new Error(detail);
   }
 
   const remoteVersion = typeof data.version === 'number' ? data.version : 1;
@@ -740,11 +858,7 @@ export async function pullLatestFromCloud(
 
   try {
     const { data, error } = await withTimeout(
-      supabase
-        .from('team_data')
-        .select('state_json, version')
-        .eq('team_id', teamId)
-        .single(),
+      fetchRemoteTeamData(teamId),
     );
 
     if (error || !data) {
@@ -778,9 +892,146 @@ export async function pullLatestFromCloud(
   }
 }
 
+export async function saveStateNow(
+  state: AppState,
+  expectedTeamId?: string | null,
+): Promise<{ localOk: boolean; cloudOk: boolean; conflict?: boolean; error?: string }> {
+  await writeQueue.catch(() => { /* drain queued writes */ });
+  const user = await getCurrentUser().catch(() => null);
+  const scopedTeamId = expectedTeamId !== undefined ? expectedTeamId : (activeTeamId ?? user?.teamId ?? null);
+
+  fileCache = state;
+  pendingGeneration += 1;
+  const writeGeneration = pendingGeneration;
+
+  try {
+    await idbSetMany([
+      [stateKey(scopedTeamId), state],
+      [pendingKey(scopedTeamId), true],
+    ], true);
+  } catch (err) {
+    emitStorageWriteError('durable_save_failed');
+    return {
+      localOk: false,
+      cloudOk: false,
+      error: err instanceof Error ? err.message : 'Local durable save failed',
+    };
+  }
+
+  lastLocalSaveStatus = {
+    ok: true,
+    generation: writeGeneration,
+    savedAt: new Date().toISOString(),
+    errorCode: null,
+    pendingCloudSync: true,
+  };
+
+  if (!user || !user.teamId) {
+    await idbSetMany([[pendingKey(scopedTeamId), false]], true);
+    lastLocalSaveStatus.pendingCloudSync = false;
+    return { localOk: true, cloudOk: true };
+  }
+
+  if (scopedTeamId && scopedTeamId !== user.teamId) {
+    return { localOk: true, cloudOk: false, error: 'Cross-tenant write blocked' };
+  }
+
+  if (hasUnsyncedConflict) {
+    emitSyncStatus('conflict');
+    return { localOk: true, cloudOk: false, conflict: true, error: 'Pending sync conflict' };
+  }
+
+  const teamId = user.teamId;
+  emitSyncStatus('syncing');
+  try {
+    const outcome = await pushTenantStateToSupabase(teamId, state, knownRemoteVersion);
+    if (outcome === 'synced') {
+      await idbSetMany([
+        [pendingKey(teamId), false],
+        [syncedHashKey(teamId), stateFingerprint(state)],
+        [pendingResetKey(teamId), false],
+      ], true);
+      lastLocalSaveStatus = { ...lastLocalSaveStatus, pendingCloudSync: false };
+      emitSyncStatus('success');
+      return { localOk: true, cloudOk: true };
+    }
+    if (outcome === 'conflict') {
+      hasUnsyncedConflict = true;
+      emitSyncStatus('conflict');
+      return { localOk: true, cloudOk: false, conflict: true, error: 'Version conflict with another session' };
+    }
+  } catch (err) {
+    emitSyncStatus('error');
+    return { localOk: true, cloudOk: false, error: err instanceof Error ? err.message : 'Cloud sync failed' };
+  }
+
+  emitSyncStatus('error');
+  return { localOk: true, cloudOk: false, error: 'Cloud sync failed' };
+}
+
+export async function awaitLatestCloudSync(): Promise<{
+  localOk: boolean;
+  cloudOk: boolean;
+  conflict?: boolean;
+  error?: string;
+}> {
+  // Give React one macrotask tick to commit reducer dispatch and enqueue onto writeQueue.
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  await writeQueue.catch(() => { /* ignore */ });
+
+  const localStatus = getLastLocalSaveStatus();
+  if (hasUnsyncedConflict) {
+    return {
+      localOk: localStatus.ok,
+      cloudOk: false,
+      conflict: true,
+      error: 'Sync conflict detected',
+    };
+  }
+
+  const user = await getCurrentUser().catch(() => null);
+  const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+  if (user?.teamId && localStatus.pendingCloudSync && isOnline) {
+    await forceSync();
+  }
+
+  const refreshedLocal = getLastLocalSaveStatus();
+  const status = getSyncStatus();
+  if (hasUnsyncedConflict || status === 'conflict') {
+    return {
+      localOk: refreshedLocal.ok,
+      cloudOk: false,
+      conflict: true,
+      error: 'Sync conflict detected',
+    };
+  }
+
+  return {
+    localOk: refreshedLocal.ok,
+    cloudOk: status === 'success',
+    conflict: false,
+    error: status === 'error' ? 'Cloud sync failed' : status === 'offline' ? 'Offline' : undefined,
+  };
+}
+
+export async function inspectTenantSyncConflict(): Promise<SyncConflictSummary | null> {
+  const user = await getCurrentUser().catch(() => null);
+  const teamId = user?.teamId ?? null;
+  if (!teamId) return null;
+  const local = fileCache ?? (await idbGet<AppState>(stateKey(teamId)));
+  if (!local) return null;
+  try {
+    const { data, error } = await withTimeout(fetchRemoteTeamData(teamId), 6000);
+    if (error || !data?.state_json || typeof data.state_json !== 'object') return null;
+    return summarizeSyncDivergence(local, data.state_json as AppState);
+  } catch {
+    return null;
+  }
+}
+
 export async function resolveTenantSyncConflict(
-  strategy: 'accept_cloud' | 'keep_local',
-): Promise<{ ok: boolean; state?: AppState; error?: string }> {
+  strategy: 'accept_cloud' | 'keep_local' | 'merge_local_sales',
+): Promise<{ ok: boolean; state?: AppState; mergedCount?: number; renamedNumbers?: Array<{ from: string; to: string }>; error?: string }> {
   await writeQueue.catch(() => { /* drain pending writes */ });
 
   const user = await getCurrentUser().catch(() => null);
@@ -792,11 +1043,7 @@ export async function resolveTenantSyncConflict(
   if (strategy === 'accept_cloud') {
     try {
       const { data, error } = await withTimeout(
-        supabase
-          .from('team_data')
-          .select('state_json, version')
-          .eq('team_id', teamId)
-          .single(),
+        fetchRemoteTeamData(teamId),
       );
       if (error || !data) {
         return { ok: false, error: error?.message || 'Unable to load cloud data' };
@@ -816,6 +1063,61 @@ export async function resolveTenantSyncConflict(
       return { ok: true, state: remoteState };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'Cloud fetch failed' };
+    }
+  }
+
+  if (strategy === 'merge_local_sales') {
+    const local = fileCache ?? (await idbGet<AppState>(stateKey(teamId)));
+    if (!local) {
+      return { ok: false, error: 'No local state available' };
+    }
+    try {
+      const { data, error } = await withTimeout(fetchRemoteTeamData(teamId), 8000);
+      if (error || !data || !data.state_json || typeof data.state_json !== 'object') {
+        return { ok: false, error: error?.message || 'Unable to load cloud data' };
+      }
+      const cloudVersion = typeof (data as { version?: unknown }).version === 'number'
+        ? (data as { version: number }).version
+        : 1;
+      const cloudState = data.state_json as AppState;
+      const cloudSaleIds = new Set((cloudState.salesInvoices || []).map(s => s.id));
+      const cloudReturnIds = new Set((cloudState.returns || []).map(r => r.id));
+      const cloudExchangeIds = new Set((cloudState.exchanges || []).map(e => e.id));
+
+      const unsyncedSales = (local.salesInvoices || []).filter(s => !cloudSaleIds.has(s.id));
+      const unsyncedReturns = (local.returns || []).filter(r => !cloudReturnIds.has(r.id));
+      const unsyncedExchanges = (local.exchanges || []).filter(e => !cloudExchangeIds.has(e.id));
+
+      const { renumberedSales, renamedNumbers } = computeNextInvoiceNumbers(cloudState, unsyncedSales);
+      const replay = getRegisteredConflictReplayHandler();
+      const mergedState: AppState = replay
+        ? replay(cloudState, renumberedSales, unsyncedReturns, unsyncedExchanges)
+        : {
+            ...cloudState,
+            salesInvoices: [...(cloudState.salesInvoices || []), ...renumberedSales],
+            returns: [...(cloudState.returns || []), ...unsyncedReturns],
+            exchanges: [...(cloudState.exchanges || []), ...unsyncedExchanges],
+          };
+
+      const outcome = await pushTenantStateToSupabase(teamId, mergedState, cloudVersion);
+      if (outcome !== 'synced') {
+        return {
+          ok: false,
+          error: outcome === 'conflict'
+            ? 'Cloud updated again during merge — please try Resolve again.'
+            : 'Failed to save merged sales to cloud.',
+        };
+      }
+      await applyRemoteStateToCache(teamId, mergedState, knownRemoteVersion ?? cloudVersion + 1);
+      emitRemoteStateUpdated(teamId, mergedState, knownRemoteVersion ?? cloudVersion + 1);
+      return {
+        ok: true,
+        state: mergedState,
+        mergedCount: renumberedSales.length + unsyncedReturns.length + unsyncedExchanges.length,
+        renamedNumbers,
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Merge failed' };
     }
   }
 

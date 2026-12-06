@@ -8,7 +8,7 @@ const resources = {
       app: {
         name: 'Fatora ERP',
         tagline: 'Retail ERP System',
-        version: 'v1.0.6',
+        version: 'v1.0.7',
       },
       nav: {
         dashboard: 'Dashboard',
@@ -141,6 +141,8 @@ const resources = {
         paid: 'Paid',
         unpaid: 'Unpaid',
         partial: 'Partial',
+        returned: 'Returned',
+        partly_returned: 'Partly Returned',
         completed: 'Completed',
         pending: 'Pending',
         overdue: 'Overdue',
@@ -549,6 +551,8 @@ const resources = {
         backupSuccess: 'Backup file downloaded successfully.',
         chooseFile: 'Choose a backup file (.json / .esbak)',
         usersDesc: 'Manage the accounts that can sign in to this system.',
+        linkedEmployee: 'Linked Employee',
+        unlinkedEmployee: 'Not Linked',
         password: 'Password',
         addUser: 'Add User',
         editUser: 'Edit User',
@@ -902,7 +906,7 @@ const resources = {
       app: {
         name: 'Fatora ERP',
         tagline: 'نظام إدارة المخازن والحسابات',
-        version: 'v1.0.6',
+        version: 'v1.0.7',
       },
       nav: {
         dashboard: 'لوحة التحكم',
@@ -1035,6 +1039,8 @@ const resources = {
         paid: 'مدفوع',
         unpaid: 'غير مدفوع',
         partial: 'جزئي',
+        returned: 'مرتجع',
+        partly_returned: 'مرتجع جزئي',
         completed: 'مكتمل',
         pending: 'معلق',
         overdue: 'متأخر',
@@ -1443,6 +1449,8 @@ const resources = {
         backupSuccess: 'تم تنزيل ملف النسخة الاحتياطية بنجاح.',
         chooseFile: 'اختر ملف نسخة احتياطية (.json / .esbak)',
         usersDesc: 'إدارة الحسابات التي يمكنها تسجيل الدخول إلى النظام.',
+        linkedEmployee: 'الموظف المرتبط',
+        unlinkedEmployee: 'غير مرتبط بموظف',
         password: 'كلمة السر',
         addUser: 'إضافة مستخدم',
         editUser: 'تعديل مستخدم',

@@ -191,14 +191,28 @@ export async function getRoles(): Promise<RoleDefinition[]> {
     const user = await getCurrentUser();
     teamId = user?.teamId ?? null;
     if (user && user.teamId) {
-      const { data, error } = await supabase
-        .from('team_data')
-        .select('state_json')
-        .eq('team_id', user.teamId)
-        .single();
-      
-      if (!error && data?.state_json?.customRoles) {
-        stored = data.state_json.customRoles;
+      let rawState: { customRoles?: RoleDefinition[] } | null = null;
+      let usedRpc = false;
+      if (typeof supabase.rpc === 'function') {
+        const rpcRes = await supabase.rpc('get_scoped_team_data');
+        if (!rpcRes.error) {
+          usedRpc = true;
+          const rows = Array.isArray(rpcRes.data) ? rpcRes.data : (rpcRes.data ? [rpcRes.data] : []);
+          const first = rows[0] as { state_json?: { customRoles?: RoleDefinition[] } } | undefined;
+          rawState = first?.state_json ?? null;
+        }
+      }
+      if (!usedRpc) {
+        const { data, error } = await supabase
+          .from('team_data')
+          .select('state_json')
+          .eq('team_id', user.teamId)
+          .single();
+        if (!error) rawState = (data?.state_json as { customRoles?: RoleDefinition[] } | null) ?? null;
+      }
+
+      if (rawState?.customRoles) {
+        stored = rawState.customRoles;
         // Keep IDB as a tenant-scoped local backup
         await idbSet(rolesStorageKey(teamId), stored);
       } else {

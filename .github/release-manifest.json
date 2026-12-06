@@ -1,15 +1,15 @@
 {
-  "version": "1.0.6",
+  "version": "1.0.7",
   "channel": "stable",
   "update_type": "normal",
   "min_compatible_version": "",
   "deadline_utc": "",
-  "title_ar": "إصلاح المزامنة السحابية متعددة الأجهزة وإزالة إشعارات التحديث القديمة",
-  "title_en": "Multi-Device Cloud Sync Reliability & Stale Update Banner Fix",
-  "features_ar": "سحب تلقائي لآخر بيانات الشركة من السحابة عند العودة لنافذة التطبيق أو عودة الاتصال | تحويل شارة المزامنة في الشريط العلوي إلى زر تفاعلي للتحديث الفوري وحل تعارضات المزامنة باختيار نسخة السحابة أو الجهاز",
-  "features_en": "Automatic cloud refresh on window focus and reconnect | Clickable top-bar Sync badge for manual cloud refresh plus an interactive Sync Conflict resolution modal to choose cloud or local data",
-  "fixes_ar": "إصلاح تعلّق الأجهزة على نسخة محلية قديمة عند فتح نفس الحساب من جهاز آخر مع تعافٍ تلقائي فوري لبيانات السحابة | إزالة الكتابة غير الضرورية عند إغلاق النافذة (beforeunload) | إصلاح بقاء إشعار التحديث القديم (1.0.2 إلى 1.0.3) على الإصدارات الأحدث عبر مقارنة SemVer وتنظيف قاعدة IndexedDB القديمة",
-  "fixes_en": "Fixed devices getting stuck on stale local cache across multi-device logins with automatic cloud recovery | Removed redundant beforeunload saveState that left stale dirty flags | Fixed stale update recovery banner reappearing on newer versions via SemVer comparison and legacy IndexedDB cleanup",
+  "title_ar": "تحديث الأمان الشامل، تزامن الكاشير المتعدد، ومطابقة الحسابات والضرائب",
+  "title_en": "Server-Side RBAC, Multi-Register Sync Merge & Full Accounting Parity",
+  "features_ar": "فحص الصلاحيات وتصفية البيانات الحساسة على الخادم عبر Supabase RPC مع حد أقصى لخصم الكاشير واعتماد المدير | كشف التعارض الفوري عند البيع المتزامن وإعادة ترحيل المبيعات بأرقام تسلسلية جديدة | فصل سندات رأس المال والمسحوبات الشخصية عن المصروفات ومعاينة كاملة للاستيراد والتسعير الجماعي",
+  "features_en": "Server-side RBAC and sensitive-field redaction via Supabase RPC plus configurable cashier discount limits and manager override | Optimistic concurrency detection across registers with one-click sales replay merge | Dedicated Owner Capital/Drawing equity vouchers and full CSV/Excel import & bulk price validation previews",
+  "fixes_ar": "حفظ فوري للخزينة وتحصيلات العملاء وجرد النقدية على السحابة | توحيد ضريبة الاستبدال وتحديث حالة الفاتورة الأصلية بعد المرتجع والاستبدال | تطابق صافي ربح قائمة الدخل مع الميزانية العمومية ودقة التقريب الضريبي وعرض وطباعة الفواتير وعمل التطبيق دون اتصال",
+  "fixes_en": "Immediate durable + cloud persistence for treasury vouchers, customer receipts, and cash audits | Symmetric exchange VAT calculation and automatic original-invoice return status updates | Exact P&L vs Balance Sheet parity, bucket-level VAT rounding, cleaner wrapped invoice printing, and offline font/update hygiene",
   "support_url": "https://t.me/ahmed_mabrouk10",
   "support_contact": "ahmed.mabrouk.dev@gmail.com | Telegram: @ahmed_mabrouk10"
 }

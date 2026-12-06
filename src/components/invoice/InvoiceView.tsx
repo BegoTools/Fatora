@@ -27,7 +27,7 @@ export function InvoiceView({ invoice, type, party, onClose }: InvoiceViewProps)
   const { company, invoiceDesign } = state.data;
 
   const previousBalance = computePreviousBalance();
-  const normalized = normalizeInvoice(invoice, party, previousBalance);
+  const normalized = normalizeInvoice(invoice, party, previousBalance, company, state.data.items);
 
   function computePreviousBalance(): number {
     // الأولوية للقيمة المخزّنة في الفاتورة (لقطة وقت الإنشاء)

@@ -9,7 +9,25 @@
 import type { AppState, CompanySettings, TreasuryAccount, InvoiceDesign } from '@/types';
 import { createInvoiceSpreadsheetTemplate } from '@/components/invoice/invoiceSpreadsheetTemplate';
 import { idbGet, idbSet } from './idb';
-import { loadFromFile, saveToFile, getFileCache, setFileCache, isTauri, clearFileStore, setActiveTeamId, getActiveTeamId, flushDurableLocalState, forceOverwriteTenantState } from './fileStore';
+import {
+  loadFromFile,
+  saveToFile,
+  saveStateNow,
+  awaitLatestCloudSync,
+  getKnownRemoteVersion,
+  getRemoteTenantVersion,
+  inspectTenantSyncConflict,
+  resolveTenantSyncConflict,
+  pullLatestFromCloud,
+  getFileCache,
+  setFileCache,
+  isTauri,
+  clearFileStore,
+  setActiveTeamId,
+  getActiveTeamId,
+  flushDurableLocalState,
+  forceOverwriteTenantState,
+} from './fileStore';
 import { z } from 'zod';
 import { getDefaultWarehouses } from '@/services/warehouse';
 
@@ -160,7 +178,17 @@ export async function saveStateDurable(
   return flushDurableLocalState(state);
 }
 
-export { flushDurableLocalState, forceOverwriteTenantState };
+export {
+  flushDurableLocalState,
+  forceOverwriteTenantState,
+  saveStateNow,
+  awaitLatestCloudSync,
+  getKnownRemoteVersion,
+  getRemoteTenantVersion,
+  inspectTenantSyncConflict,
+  resolveTenantSyncConflict,
+  pullLatestFromCloud,
+};
 
 // ============================================================
 // التحميل غير المتزامن من طبقة التخزين عند بدء التطبيق.
@@ -362,19 +390,19 @@ const importSchema = z.object({
   }
 });
 
-export function importState(json: string): boolean {
+export function parseAndMigrateBackupState(json: string): AppState | null {
   try {
-    if (!json || json.length > MAX_IMPORT_JSON_BYTES) return false;
+    if (!json || json.length > MAX_IMPORT_JSON_BYTES) return null;
     const parsed = JSON.parse(json);
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return false;
-    
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
+
     const validationResult = importSchema.safeParse(parsed);
     if (!validationResult.success) {
       console.error('Import validation failed:', validationResult.error);
-      return false;
+      return null;
     }
     const safeData = validationResult.data as Record<string, unknown>;
-    
+
     const state: Record<string, unknown> = {};
     const arrayKeys = [
       'items', 'customers', 'suppliers', 'categories', 'returns', 'exchanges', 'customerAdjustments', 'creditDebitNotes',
@@ -383,26 +411,32 @@ export function importState(json: string): boolean {
       'users', 'notifications', 'journalEntries', 'customerTransactions', 'warehouses', 'stockTransfers', 'bundleAssemblies',
       'branches', 'branchMemberships', 'loyaltyTiers', 'coupons', 'customerSegments', 'segmentPriceRules', 'paymentAllocations', 'stockCounts',
     ];
-    
+
     for (const key of arrayKeys) {
       state[key] = Array.isArray(safeData[key]) ? safeData[key] : [];
     }
-    
+
     state.salesInvoices = Array.isArray(safeData.salesInvoices) ? safeData.salesInvoices : (Array.isArray(safeData.sales) ? safeData.sales : []);
     state.purchaseInvoices = Array.isArray(safeData.purchaseInvoices) ? safeData.purchaseInvoices : (Array.isArray(safeData.purchases) ? safeData.purchases : []);
-    
+
     state.company = typeof safeData.company === 'object' && safeData.company !== null ? safeData.company : {};
     state.invoiceDesign = typeof safeData.invoiceDesign === 'object' && safeData.invoiceDesign !== null ? safeData.invoiceDesign : {};
     state.sectorProfile = typeof safeData.sectorProfile === 'object' && safeData.sectorProfile !== null ? safeData.sectorProfile : getDefaultState().sectorProfile;
     if (typeof safeData.activeBranchId === 'string') state.activeBranchId = safeData.activeBranchId;
     if (typeof safeData.marginPolicy === 'object' && safeData.marginPolicy !== null) state.marginPolicy = safeData.marginPolicy;
     if (typeof safeData.lockedTreasuryAccounts === 'object' && safeData.lockedTreasuryAccounts !== null) state.lockedTreasuryAccounts = safeData.lockedTreasuryAccounts;
-    
-    saveState(migrate(state as unknown as AppState));
-    return true;
+
+    return migrate(state as unknown as AppState);
   } catch {
-    return false;
+    return null;
   }
+}
+
+export function importState(json: string): boolean {
+  const migrated = parseAndMigrateBackupState(json);
+  if (!migrated) return false;
+  saveState(migrated);
+  return true;
 }
 
 // ============================================================

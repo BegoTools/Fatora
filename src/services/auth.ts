@@ -183,6 +183,45 @@ export async function logout(): Promise<void> {
   await supabase.auth.signOut();
 }
 
+export async function verifyManagerOverride(
+  email: string,
+  password: string,
+): Promise<{ ok: true; approverName: string; approverRole: UserRole } | { ok: false; error: string }> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail || !password) return { ok: false, error: 'invalid_input' };
+  const currentUser = await getCurrentUser();
+  if (!currentUser?.teamId) return { ok: false, error: 'not_found' };
+
+  try {
+    const { data, error } = await authSupabase.auth.signInWithPassword({ email: cleanEmail, password });
+    if (error || !data.user) {
+      return { ok: false, error: 'invalid_credentials' };
+    }
+    const { data: member } = await supabase
+      .from('team_members')
+      .select('role, name, status')
+      .eq('user_id', data.user.id)
+      .eq('team_id', currentUser.teamId)
+      .maybeSingle();
+
+    await authSupabase.auth.signOut().catch(() => {});
+
+    if (!member || (member.status && member.status !== 'active')) {
+      return { ok: false, error: 'inactive' };
+    }
+    if (!['owner', 'admin', 'manager'].includes(String(member.role))) {
+      return { ok: false, error: 'forbidden' };
+    }
+    return {
+      ok: true,
+      approverName: member.name || cleanEmail,
+      approverRole: member.role as UserRole,
+    };
+  } catch {
+    return { ok: false, error: 'service_unavailable' };
+  }
+}
+
 export async function listAccounts(): Promise<User[]> {
   const user = await getCurrentUser();
   if (!user || !user.teamId || !canManageAccounts(user, 'view')) return [];

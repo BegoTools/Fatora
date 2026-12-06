@@ -4,6 +4,7 @@ import type { RealtimeChannel } from '@supabase/supabase-js';
 import type { AppState, ModuleId, Item, Category, Supplier, Customer, SaleInvoice, PurchaseInvoice, ReturnInvoice, ExchangeInvoice, CustomerAdjustment, CreditDebitNote, AuditLogEntry, TreasuryAccount, Transaction, Employee, AttendanceRecord, PayrollRecord, EmployeeAdvance, Installment, FixedAsset, CompanySettings, InvoiceDesign, AppNotification, User, JournalEntry, JournalLine, SectorProfile, MaintenanceReceipt, MaintenanceStatus, CustomerTransaction, SaleItem, FinancialDocumentStatus, TenderAllocation, PaymentMethod } from '@/types';
 import { getDefaultState, loadStateAsync, migrate, saveState, generateId } from '@/db';
 import { applyRemoteStateToCache, getKnownRemoteVersion, hasSyncConflict, pullLatestFromCloud } from '@/db/fileStore';
+import { registerConflictReplayHandler } from '@/services/saleReplay';
 import { runDailyBackupIfNeeded } from '@/db/backup';
 import { round2, computeInvoiceTax } from '@/services/tax';
 import { customerLedger } from '@/services/customerStatement';
@@ -17,6 +18,7 @@ import { approveDiscountedCheckout, consumeCoupon, earnLoyaltyPoints, quoteCoupo
 
 type Action =
   | { type: 'SET_STATE'; payload: AppState }
+  | { type: 'COMMIT_STATE'; payload: AppState }
   | { type: 'SET_MODULE'; payload: ModuleId }
   | { type: 'SET_ACTIVE_BRANCH'; payload: string | null | { branchId: string | null; actorId?: string } }
   | { type: 'ADD_ITEM'; payload: Item }
@@ -58,6 +60,7 @@ type Action =
   | { type: 'DELETE_EMPLOYEE'; payload: string }
   | { type: 'ADD_ATTENDANCE'; payload: AttendanceRecord }
   | { type: 'UPDATE_ATTENDANCE'; payload: AttendanceRecord }
+  | { type: 'DELETE_ATTENDANCE'; payload: string }
   | { type: 'ADD_PAYROLL'; payload: PayrollRecord }
   | { type: 'UPDATE_PAYROLL'; payload: PayrollRecord }
   | { type: 'ADD_EMPLOYEE_ADVANCE'; payload: EmployeeAdvance }
@@ -193,6 +196,7 @@ export function applyWeightedAverageReceipt(
       ...item,
       stockQuantity: newQuantity,
       averageCost,
+      ...(receivedUnitCost > 0 ? { purchasePrice: receivedUnitCost } : {}),
       stockByWarehouse: syncItemStockByWarehouse(item, receivedQuantity, warehouseId),
     };
   });
@@ -1029,6 +1033,39 @@ function appendDocumentAudit(data: AppState, action: string, entityType: 'sale_i
   return { ...data, auditLogs: [audit, ...(data.auditLogs || [])].slice(0, 1000) };
 }
 
+function syncOriginalSaleAfterReturnOrExchange(data: AppState, originalInvoiceId: string | null | undefined): AppState {
+  if (!originalInvoiceId) return data;
+  const orig = data.salesInvoices.find(inv => inv.id === originalInvoiceId);
+  if (!orig || documentStatus(orig) !== 'posted') return data;
+
+  const updatedRemaining = getInvoiceEffectiveRemaining(data, orig);
+  const origQty = orig.items.reduce((sum, line) => sum + line.quantity, 0);
+  const returnedQty = [...(data.returns || []), ...(data.exchanges || [])]
+    .filter(doc => doc.originalInvoiceId === orig.id)
+    .reduce((sum, doc) => {
+      const lines = 'items' in doc ? doc.items : doc.returnedItems;
+      return sum + lines.reduce((ls, l) => ls + l.quantity, 0);
+    }, 0);
+
+  let nextStatus: SaleInvoice['paymentStatus'] = orig.paymentStatus;
+  if (origQty > 0 && returnedQty >= origQty - 0.0001) {
+    nextStatus = 'returned';
+  } else if (returnedQty > 0) {
+    nextStatus = updatedRemaining <= 0.01 ? 'partly_returned' : 'partial';
+  } else if (updatedRemaining <= 0.01) {
+    nextStatus = 'paid';
+  }
+
+  return {
+    ...data,
+    salesInvoices: data.salesInvoices.map(inv =>
+      inv.id === orig.id
+        ? { ...inv, remaining: updatedRemaining, netAmount: updatedRemaining, paymentStatus: nextStatus }
+        : inv,
+    ),
+  };
+}
+
 export function appReducer(state: AppContextState, action: Action, trustedActor?: User): AppContextState {
   // Production supplies identity from AuthContext, never from an invoice or webhook.
   if (trustedActor) {
@@ -1043,6 +1080,12 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
   switch (action.type) {
     case 'SET_STATE':
       return { ...state, data: recalcCustomerBalances(action.payload) };
+
+    case 'COMMIT_STATE': {
+      newData = recalcCustomerBalances(action.payload);
+      saveState(newData);
+      return { ...state, data: newData };
+    }
 
     case 'SET_MODULE':
       return { ...state, ui: { ...state.ui, currentModule: action.payload } };
@@ -1076,10 +1119,39 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
       return { ...state, data: newData };
     }
 
-    case 'UPDATE_ITEM':
-      newData = { ...state.data, items: state.data.items.map(i => i.id === action.payload.id ? action.payload : i) };
+    case 'UPDATE_ITEM': {
+      const prevItem = state.data.items.find(i => i.id === action.payload.id);
+      const updatedItem = action.payload;
+      newData = { ...state.data, items: state.data.items.map(i => i.id === updatedItem.id ? updatedItem : i) };
+      if (prevItem) {
+        const deltaQty = round2((Number(updatedItem.stockQuantity) || 0) - (Number(prevItem.stockQuantity) || 0));
+        if (deltaQty !== 0) {
+          const adjVal = round2(Math.abs(deltaQty) * getInventoryUnitCost(updatedItem));
+          const seq = (newData.journalEntries || []).filter(j => j.sourceId.startsWith(`item-edit-adj:${updatedItem.id}:`)).length + 1;
+          if (adjVal > 0) {
+            newData = safePostJournal(newData, {
+              sourceType: 'adjustment',
+              sourceId: `item-edit-adj:${updatedItem.id}:${seq}`,
+              description: `Stock Update via Item Edit — ${updatedItem.name}`,
+              date: new Date().toISOString().slice(0, 10),
+              createdBy: trustedActor?.name || 'System',
+              lines: deltaQty > 0
+                ? [
+                    { accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: adjVal, credit: 0, memo: updatedItem.name },
+                    { accountId: 'acc-inventory-adjustment', accountName: 'Inventory Adjustment', accountNameAr: 'تسويات جردية', debit: 0, credit: adjVal, memo: updatedItem.name },
+                  ]
+                : [
+                    { accountId: 'acc-inventory-adjustment', accountName: 'Inventory Adjustment', accountNameAr: 'تسويات جردية', debit: adjVal, credit: 0, memo: updatedItem.name },
+                    { accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: 0, credit: adjVal, memo: updatedItem.name },
+                  ],
+            });
+          }
+          newData = appendDocumentAudit(newData, 'ITEM_STOCK_EDIT', 'sale_invoice', updatedItem.id, `Item ${updatedItem.name} stock edited ${prevItem.stockQuantity} -> ${updatedItem.stockQuantity}`, trustedActor?.name || 'System');
+        }
+      }
       saveState(newData);
       return { ...state, data: newData };
+    }
 
     case 'STOCK_RECEIPT': {
       const targetItem = state.data.items.find(i => i.id === action.payload.itemId);
@@ -1205,11 +1277,29 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
       return { ...state, data: newData };
     }
 
-    case 'DELETE_ITEM':
+    case 'DELETE_ITEM': {
       if (hasItemReferences(state.data, action.payload)) return state;
+      const deleting = state.data.items.find(i => i.id === action.payload);
       newData = { ...state.data, items: state.data.items.filter(i => i.id !== action.payload) };
+      if (deleting) {
+        const remainingVal = round2(Math.max(0, Number(deleting.stockQuantity) || 0) * getInventoryUnitCost(deleting));
+        if (remainingVal > 0) {
+          newData = safePostJournal(newData, {
+            sourceType: 'adjustment',
+            sourceId: `del-item:${deleting.id}`,
+            description: `Delete Item Reversal — ${deleting.name}`,
+            date: new Date().toISOString().slice(0, 10),
+            createdBy: trustedActor?.name || 'System',
+            lines: [
+              { accountId: 'acc-capital-equity', accountName: 'Owner Equity', accountNameAr: 'رأس المال', debit: remainingVal, credit: 0, memo: `Remove Item — ${deleting.name}` },
+              { accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: 0, credit: remainingVal, memo: `Remove Item — ${deleting.name}` },
+            ],
+          });
+        }
+      }
       saveState(newData);
       return { ...state, data: newData };
+    }
 
     case 'ADD_CATEGORY':
       newData = { ...state.data, categories: [...state.data.categories, action.payload] };
@@ -1272,6 +1362,7 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
       if (action.payload.items.length > 0 && normalized.items.length === 0) return state;
       const sale = snapshotSaleCosts(state.data, normalized);
       if (sale.lifecycleStatus === 'reversed') return state;
+      if (sale.lifecycleStatus === 'posted' && sale.total <= 0) return state;
       const submittedSalePaid = round2(Math.min(Math.max(0, Number(action.payload.paid) || 0), sale.total));
       if (sale.paid !== submittedSalePaid || (sale.paid > 0 && !financialAccountsAreOpen(state.data, sale.tenders))) return state;
       if (sale.lifecycleStatus !== 'posted') {
@@ -1354,10 +1445,11 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
         if (round2(addedTenders.reduce((sum, tender) => sum + tender.amount, 0)) !== difference) return state;
         newData = { ...state.data, salesInvoices: state.data.salesInvoices.map(invoice => invoice.id === oldInv.id ? sale : invoice) };
         const collectionStamp = new Date().toISOString();
+        const operatorName = trustedActor?.name || sale.createdBy || 'System';
         for (const tender of addedTenders) {
           const account = newData.treasuryAccounts.find(item => item.id === tender.accountId)!;
           newData.treasuryAccounts = newData.treasuryAccounts.map(item => item.id === account.id ? { ...item, balance: round2(item.balance + tender.amount) } : item);
-          newData.transactions = [...newData.transactions, { id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'income', amount: tender.amount, description: `Sale ${sale.invoiceNumber}`, referenceNumber: sale.invoiceNumber, category: 'Sales', date: collectionStamp.slice(0, 10), createdAt: collectionStamp, createdBy: sale.createdBy || 'System', branchId: sale.branchId, tenderId: tender.id }];
+          newData.transactions = [...newData.transactions, { id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'income', amount: tender.amount, description: `Sale ${sale.invoiceNumber}`, referenceNumber: sale.invoiceNumber, category: 'Sales', date: collectionStamp.slice(0, 10), createdAt: collectionStamp, createdBy: operatorName, branchId: sale.branchId, tenderId: tender.id }];
         }
         newData = recalcCustomerBalances(newData);
         if (difference > 0) {
@@ -1366,14 +1458,14 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
             sourceId: oldInv.id,
             description: `Collection for Sale ${oldInv.invoiceNumber}`,
             date: collectionStamp.slice(0, 10),
-            createdBy: sale.createdBy || 'System',
+            createdBy: operatorName,
             lines: [
               ...tenderJournalLines(addedTenders, 'debit', `Collection — Sale ${oldInv.invoiceNumber}`),
               { accountId: 'acc-receivable', accountName: 'Accounts Receivable', accountNameAr: 'الذمم المدينة (العملاء)', debit: 0, credit: difference, memo: `Collection — Sale ${oldInv.invoiceNumber}` },
             ],
           });
         }
-        newData = appendDocumentAudit(newData, 'COLLECTION', 'sale_invoice', oldInv.id, `Collected ${difference} for posted sale ${oldInv.invoiceNumber}`, sale.createdBy);
+        newData = appendDocumentAudit(newData, 'COLLECTION', 'sale_invoice', oldInv.id, `Collected ${difference} for posted sale ${oldInv.invoiceNumber}`, operatorName);
         saveState(newData);
         return { ...state, data: newData };
       }
@@ -1482,6 +1574,7 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
           createdAt: returnStamp, createdBy: r.createdBy || 'System', branchId: r.branchId, tenderId: tender.id,
         }];
       }
+      newData = syncOriginalSaleAfterReturnOrExchange(newData, r.originalInvoiceId);
       newData = recalcCustomerBalances(newData);
       const returnTaxAmt = round2(Math.min(r.total, Math.max(0, Number(r.taxAmount) || 0)));
       const netReturnAmount = round2(r.total - returnTaxAmt);
@@ -1511,7 +1604,8 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
     case 'ADD_EXCHANGE': {
       if (state.data.exchanges.some(document => document.id === action.payload.id || document.exchangeNumber === action.payload.exchangeNumber)) return state;
       let ex = normalizeExchangeInvoice(state.data, action.payload);
-      if (ex.returnedItems.length === 0 && ex.newItems.length === 0) return state;
+      if (ex.returnedItems.length === 0) return state;
+      if (!ex.customerId && Math.abs((ex.paid || 0) - (ex.priceDifference || 0)) >= 0.01) return state;
       const exchangeOriginal = ex.originalInvoiceId ? state.data.salesInvoices.find(invoice => invoice.id === ex.originalInvoiceId) : undefined;
       const exchangeBranchId = exchangeOriginal?.branchId || resolveDocumentBranch(state.data, ex.branchId, ex.createdById);
       if (exchangeBranchId === null || (exchangeOriginal && !canAccessExistingDocumentBranch(state.data, exchangeOriginal.branchId, ex.createdById)) || (exchangeOriginal?.branchId && ex.branchId && ex.branchId !== exchangeOriginal.branchId)) return state;
@@ -1553,6 +1647,7 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
           newData.transactions = [...newData.transactions, { id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'income', amount: tender.amount, description: `Exchange ${ex.exchangeNumber}`, referenceNumber: ex.exchangeNumber, category: 'Exchange', date: exStamp.slice(0, 10), createdAt: exStamp, createdBy: ex.createdBy || 'System', branchId: ex.branchId, tenderId: tender.id }];
         }
       }
+      newData = syncOriginalSaleAfterReturnOrExchange(newData, ex.originalInvoiceId);
       newData = recalcCustomerBalances(newData);
       const returnedExTax = round2(Math.min(ex.returnedTotal, Math.max(0, Number(ex.returnedTaxAmount) || 0)));
       const netReturnedEx = round2(ex.returnedTotal - returnedExTax);
@@ -2182,6 +2277,11 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
       saveState(newData);
       return { ...state, data: newData };
 
+    case 'DELETE_ATTENDANCE':
+      newData = { ...state.data, attendanceRecords: state.data.attendanceRecords.filter(a => a.id !== action.payload) };
+      saveState(newData);
+      return { ...state, data: newData };
+
     case 'ADD_PAYROLL':
       newData = { ...state.data, payrollRecords: [...state.data.payrollRecords, action.payload] };
       saveState(newData);
@@ -2192,6 +2292,33 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
       const payroll = action.payload;
       newData = { ...state.data, payrollRecords: state.data.payrollRecords.map(existing => existing.id === payroll.id ? payroll : existing) };
       if (oldPayroll) {
+        const payDate = new Date().toISOString().split('T')[0];
+        const accrualSourceId = `${payroll.id}:accrual`;
+        const alreadyAccrued = (newData.journalEntries || []).some(j => j.sourceId === accrualSourceId);
+
+        // H4: Accrue gross salaries, social insurance payable, and advance deductions on approval
+        if (oldPayroll.status === 'draft' && payroll.status === 'approved' && !alreadyAccrued) {
+          const insuranceAmt = round2(Math.max(0, payroll.socialInsurance || 0));
+          const netPayable = round2(Math.max(0, payroll.netSalary || 0));
+          const advDeduction = round2(Math.max(0, payroll.advanceDeduction || 0));
+          const grossCost = round2(netPayable + insuranceAmt + advDeduction);
+          if (grossCost > 0) {
+            newData = safePostJournal(newData, {
+              sourceType: 'payroll',
+              sourceId: accrualSourceId,
+              description: `Payroll Approval Accrual — ${payroll.employeeName} (${payroll.month} ${payroll.year})`,
+              date: payDate,
+              createdBy: trustedActor?.name || 'System',
+              lines: [
+                { accountId: 'acc-salaries-expense', accountName: 'Salaries & Wages Expense', accountNameAr: 'مصروف الرواتب والأجور', debit: grossCost, credit: 0, memo: `Payroll Accrual ${payroll.employeeName}` },
+                ...(netPayable > 0 ? [{ accountId: 'acc-salaries-payable', accountName: 'Salaries Payable', accountNameAr: 'رواتب مستحقة الدفع', debit: 0, credit: netPayable, memo: `Net Salary Payable ${payroll.employeeName}` }] : []),
+                ...(insuranceAmt > 0 ? [{ accountId: 'acc-social-insurance-payable', accountName: 'Social Insurance Payable', accountNameAr: 'تأمينات اجتماعية مستحقة', debit: 0, credit: insuranceAmt, memo: `Insurance ${payroll.employeeName}` }] : []),
+                ...(advDeduction > 0 ? [{ accountId: 'acc-employee-advances', accountName: 'Employee Advances Receivable', accountNameAr: 'سلف الموظفين', debit: 0, credit: advDeduction, memo: `Advance Deduction ${payroll.employeeName}` }] : []),
+              ],
+            });
+          }
+        }
+
         const oldPayment = oldPayroll.status === 'paid' ? round2(Math.max(0, oldPayroll.netSalary || 0)) : 0;
         const newPayment = payroll.status === 'paid' ? round2(Math.max(0, payroll.netSalary || 0)) : 0;
         const netOutflow = round2(newPayment - oldPayment);
@@ -2207,15 +2334,15 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
           );
           const previousAutoPayment = newData.transactions.find(transaction => isAutomaticPayrollPayment(transaction, oldPayroll));
           newData.transactions = newData.transactions.filter(transaction => !isAutomaticPayrollPayment(transaction, oldPayroll));
-          const payDate = previousAutoPayment?.date || new Date().toISOString().split('T')[0];
+          const effectivePayDate = previousAutoPayment?.date || payDate;
           if (newPayment > 0) {
             newData.transactions = [...newData.transactions, {
               id: previousAutoPayment?.id || generateId('tr'), accountId: safe.id, accountName: safe.name,
               type: 'expense', amount: newPayment, category: 'Salaries',
               description: `Payroll for ${payroll.employeeName} (${payroll.month} ${payroll.year})`, referenceNumber: payroll.id,
-              date: payDate,
+              date: effectivePayDate,
               createdAt: previousAutoPayment?.createdAt || new Date().toISOString(),
-              createdBy: previousAutoPayment?.createdBy || 'System',
+              createdBy: previousAutoPayment?.createdBy || trustedActor?.name || 'System',
               ...(branchId ? { branchId } : {}),
             }];
           }
@@ -2239,29 +2366,34 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
             const grossExpense = round2(Math.max(0, (payroll.baseSalary || 0) + (payroll.commission || 0) + (payroll.bonus || 0) - (payroll.deductions || 0)));
             const creditTotal = round2(netOutflow + insuranceAmt + appliedAdvanceRepay);
             const useDetailedGross = netOutflow > 0 && Math.abs(grossExpense - creditTotal) < 0.02;
-            const payrollSeq = (newData.journalEntries || []).filter(j => j.sourceId.startsWith(payroll.id)).length;
+            const payrollSeq = (newData.journalEntries || []).filter(j => j.sourceId.startsWith(payroll.id) && j.sourceId !== accrualSourceId).length;
             const payrollSourceId = payrollSeq > 0 ? `${payroll.id}:${payrollSeq + 1}` : payroll.id;
             newData = safePostJournal(newData, {
               sourceType: 'payroll',
               sourceId: payrollSourceId,
               description: `Payroll ${netOutflow > 0 ? 'Payment' : 'Reversal'} — ${payroll.employeeName} (${payroll.month} ${payroll.year})`,
-              date: payDate,
-              createdBy: 'System',
+              date: effectivePayDate,
+              createdBy: trustedActor?.name || 'System',
               lines: netOutflow > 0
-                ? (useDetailedGross
+                ? (alreadyAccrued
                     ? [
-                        { accountId: 'acc-salaries-expense', accountName: 'Salaries & Wages Expense', accountNameAr: 'مصروف الرواتب والأجور', debit: creditTotal, credit: 0, memo: `Gross Payroll ${payroll.employeeName}` },
+                        { accountId: 'acc-salaries-payable', accountName: 'Salaries Payable', accountNameAr: 'رواتب مستحقة الدفع', debit: netOutflow, credit: 0, memo: `Settle Net Salary ${payroll.employeeName}` },
                         { accountId: safe.id, accountName: safe.name, debit: 0, credit: netOutflow, memo: `Net Cash Payroll ${payroll.employeeName}` },
-                        ...(insuranceAmt > 0 ? [{ accountId: 'acc-social-insurance-payable', accountName: 'Social Insurance Payable', accountNameAr: 'تأمينات اجتماعية مستحقة', debit: 0, credit: insuranceAmt, memo: `Insurance ${payroll.employeeName}` }] : []),
-                        ...(appliedAdvanceRepay > 0 ? [{ accountId: 'acc-employee-advances', accountName: 'Employee Advances Receivable', accountNameAr: 'سلف الموظفين', debit: 0, credit: appliedAdvanceRepay, memo: `Advance Deduction ${payroll.employeeName}` }] : []),
                       ]
-                    : [
-                        { accountId: 'acc-salaries-expense', accountName: 'Salaries & Wages Expense', accountNameAr: 'مصروف الرواتب والأجور', debit: netOutflow, credit: 0, memo: `Payroll ${payroll.employeeName}` },
-                        { accountId: safe.id, accountName: safe.name, debit: 0, credit: netOutflow, memo: `Payroll ${payroll.employeeName}` },
-                      ])
+                    : (useDetailedGross
+                        ? [
+                            { accountId: 'acc-salaries-expense', accountName: 'Salaries & Wages Expense', accountNameAr: 'مصروف الرواتب والأجور', debit: creditTotal, credit: 0, memo: `Gross Payroll ${payroll.employeeName}` },
+                            { accountId: safe.id, accountName: safe.name, debit: 0, credit: netOutflow, memo: `Net Cash Payroll ${payroll.employeeName}` },
+                            ...(insuranceAmt > 0 ? [{ accountId: 'acc-social-insurance-payable', accountName: 'Social Insurance Payable', accountNameAr: 'تأمينات اجتماعية مستحقة', debit: 0, credit: insuranceAmt, memo: `Insurance ${payroll.employeeName}` }] : []),
+                            ...(appliedAdvanceRepay > 0 ? [{ accountId: 'acc-employee-advances', accountName: 'Employee Advances Receivable', accountNameAr: 'سلف الموظفين', debit: 0, credit: appliedAdvanceRepay, memo: `Advance Deduction ${payroll.employeeName}` }] : []),
+                          ]
+                        : [
+                            { accountId: 'acc-salaries-expense', accountName: 'Salaries & Wages Expense', accountNameAr: 'مصروف الرواتب والأجور', debit: netOutflow, credit: 0, memo: `Payroll ${payroll.employeeName}` },
+                            { accountId: safe.id, accountName: safe.name, debit: 0, credit: netOutflow, memo: `Payroll ${payroll.employeeName}` },
+                          ]))
                 : [
                     { accountId: safe.id, accountName: safe.name, debit: Math.abs(netOutflow), credit: 0, memo: `Payroll Reversal ${payroll.employeeName}` },
-                    { accountId: 'acc-salaries-expense', accountName: 'Salaries & Wages Expense', accountNameAr: 'مصروف الرواتب والأجور', debit: 0, credit: Math.abs(netOutflow), memo: `Payroll Reversal ${payroll.employeeName}` },
+                    { accountId: alreadyAccrued ? 'acc-salaries-payable' : 'acc-salaries-expense', accountName: alreadyAccrued ? 'Salaries Payable' : 'Salaries & Wages Expense', accountNameAr: alreadyAccrued ? 'رواتب مستحقة الدفع' : 'مصروف الرواتب والأجور', debit: 0, credit: Math.abs(netOutflow), memo: `Payroll Reversal ${payroll.employeeName}` },
                   ],
             });
           }
@@ -2856,9 +2988,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // المزامنة اللحظية للبيانات بين أعضاء الفريق (Real-time synchronization for team_data)
   useEffect(() => {
+    registerConflictReplayHandler((cloudState, unsyncedSales, unsyncedReturns, unsyncedExchanges) => {
+      let current: AppContextState = {
+        data: migrate(cloudState),
+        ui: { currentModule: 'sales', sidebarOpen: true, isLoading: false, toast: null },
+      };
+      for (const sale of unsyncedSales) {
+        const next = appReducer(current, { type: 'ADD_SALE', payload: sale });
+        if (next !== current) current = next;
+      }
+      for (const ret of unsyncedReturns) {
+        const next = appReducer(current, { type: 'ADD_RETURN', payload: ret });
+        if (next !== current) current = next;
+      }
+      for (const ex of unsyncedExchanges) {
+        const next = appReducer(current, { type: 'ADD_EXCHANGE', payload: ex });
+        if (next !== current) current = next;
+      }
+      return current.data;
+    });
+  }, []);
+
+  useEffect(() => {
     if (bootStatus !== 'ready' || !authenticatedUser?.teamId) return;
 
     let channel: RealtimeChannel | null = null;
+    let syncBroadcastChannel: RealtimeChannel | null = null;
     let cleanup = false;
     const teamId = authenticatedUser.teamId;
 
@@ -2884,13 +3039,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             }
           },
         ).subscribe();
+
+      // Also listen on lightweight broadcast channel so non-admin roles (restricted from raw postgres_changes)
+      // immediately pull scoped updates via get_scoped_team_data().
+      syncBroadcastChannel = supabase
+        .channel(`team_sync_${teamId}`)
+        .on('broadcast', { event: 'state_updated' }, (payload) => {
+          const remoteVer = typeof payload.payload?.version === 'number' ? payload.payload.version : null;
+          const knownVer = getKnownRemoteVersion();
+          if (remoteVer !== null && knownVer !== null && remoteVer <= knownVer) return;
+          if (hasSyncConflict()) return;
+          void pullLatestFromCloud(teamId);
+        })
+        .subscribe();
     });
 
     return () => {
       cleanup = true;
-      if (channel) {
+      if (channel || syncBroadcastChannel) {
         import('@/services/supabase').then(({ supabase }) => {
           if (channel) supabase.removeChannel(channel);
+          if (syncBroadcastChannel) supabase.removeChannel(syncBroadcastChannel);
         });
       }
     };

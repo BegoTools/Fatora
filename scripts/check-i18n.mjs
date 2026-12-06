@@ -48,7 +48,7 @@ const enSet = new Set(enArr), arSet = new Set(arArr);
 // كل مفتاح ديناميكي t(`ns.${var}`) يجب أن نعرف قيم var الممكنة.
 // هذه القائمة يجب تحديثها عند إضافة enum جديد للأنواع.
 const DYNAMIC_ENUM_SOURCES = [
-  { ns: 'common', values: ['cash', 'card', 'wallet', 'credit', 'installment', 'paid', 'partial', 'unpaid'] },
+  { ns: 'common', values: ['cash', 'card', 'wallet', 'credit', 'installment', 'paid', 'partial', 'unpaid', 'returned', 'partly_returned'] },
   { ns: 'common', values: ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'] },
   { ns: 'treasury', values: ['accounts', 'transactions', 'assets'] },
   { ns: 'treasury', values: ['safe', 'bank', 'wallet'] },

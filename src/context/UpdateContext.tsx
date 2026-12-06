@@ -364,26 +364,35 @@ export function UpdateProvider({
     [arch, channel, currentVersion, lastCheckedAt, platform, reportIncident, snoozedVersion],
   );
 
-  // Non-blocking startup check + periodic 15m check + online check & incident flush
+  // Opt-in automatic update check + online incident flush (L16: no background network call unless enabled & online)
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void checkForUpdates({ manual: false });
-    }, 2500);
+    const shouldAutoCheck = () =>
+      typeof window !== 'undefined' &&
+      window.localStorage.getItem('fatora_auto_check_updates') === 'true' &&
+      (typeof navigator === 'undefined' || navigator.onLine !== false);
 
-    const periodicTimer = window.setInterval(() => {
-      void checkForUpdates({ manual: false });
-    }, 15 * 60 * 1000);
+    const timer = shouldAutoCheck()
+      ? window.setTimeout(() => {
+          void checkForUpdates({ manual: false });
+        }, 2500)
+      : undefined;
+
+    const periodicTimer = shouldAutoCheck()
+      ? window.setInterval(() => {
+          if (shouldAutoCheck()) void checkForUpdates({ manual: false });
+        }, 15 * 60 * 1000)
+      : undefined;
 
     const handleOnline = () => {
       void flushPendingUpdateIncidents();
       void flushPendingSupportTickets();
-      void checkForUpdates({ manual: false });
+      if (shouldAutoCheck()) void checkForUpdates({ manual: false });
     };
 
     window.addEventListener('online', handleOnline);
     return () => {
-      window.clearTimeout(timer);
-      window.clearInterval(periodicTimer);
+      if (timer !== undefined) window.clearTimeout(timer);
+      if (periodicTimer !== undefined) window.clearInterval(periodicTimer);
       window.removeEventListener('online', handleOnline);
     };
   }, [checkForUpdates]);

@@ -1,12 +1,16 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Package, Users,
   ShoppingCart, AlertTriangle, ArrowUpRight, ArrowDownRight
 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
+import { useAuth } from '@/context/AuthContext';
 import { PageAIInput } from '@/components/ai/PageAIInput';
 import { toLocalDateKey } from '@/services/reporting';
+import { generateIncomeStatement } from '@/services/financials';
+import * as authService from '@/services/auth';
+import type { User } from '@/types';
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
   PieChart, Pie, Cell
@@ -18,41 +22,93 @@ export function Dashboard() {
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
   const { state } = useApp();
-  const { items, salesInvoices, employees, notifications, activeBranchId } = state.data;
+  const { can, isOwner } = useAuth();
+  const { items, salesInvoices, returns = [], exchanges = [], employees, notifications, activeBranchId } = state.data;
+
+  const canViewSales = isOwner || can('sales', 'view');
+  const canViewReports = isOwner || can('reports', 'view');
+  const canViewInventory = isOwner || can('inventory', 'view');
+  const canViewHr = isOwner || can('hr', 'view');
+  const canViewFinancialRevenue = canViewSales || canViewReports;
+
+  const [teamAccounts, setTeamAccounts] = useState<User[]>([]);
+  useEffect(() => {
+    if (!canViewHr) return;
+    let active = true;
+    void authService.listAccounts().then(accs => { if (active) setTeamAccounts(accs); }).catch(() => { /* ignore */ });
+    return () => { active = false; };
+  }, [canViewHr]);
+
+  const branchScopedState = useMemo(() => {
+    if (!activeBranchId) return state.data;
+    const inB = <T extends { branchId?: string }>(row: T) => !row.branchId || row.branchId === activeBranchId;
+    return {
+      ...state.data,
+      salesInvoices: salesInvoices.filter(inB),
+      returns: returns.filter(inB),
+      exchanges: exchanges.filter(inB),
+    };
+  }, [state.data, activeBranchId, salesInvoices, returns, exchanges]);
+
   const postedSales = useMemo(
-    () => salesInvoices.filter(s => (s.lifecycleStatus || 'posted') === 'posted' && (!activeBranchId || !s.branchId || s.branchId === activeBranchId)),
-    [salesInvoices, activeBranchId],
+    () => branchScopedState.salesInvoices.filter(s => (s.lifecycleStatus || 'posted') === 'posted'),
+    [branchScopedState.salesInvoices],
   );
   const [revenueRange, setRevenueRange] = useState<'week' | 'month' | 'year'>('week');
 
   const dashboardStats = useMemo(() => {
     const lowStockItems = items.filter(i => i.stockQuantity <= i.minStockLevel && i.stockQuantity > 0).length;
-  const outOfStockItems = items.filter(i => i.stockQuantity === 0).length;
-  const activeItems = items.filter(i => i.isActive).length;
+    const outOfStockItems = items.filter(i => i.stockQuantity === 0).length;
+    const activeItems = items.filter(i => i.isActive).length;
 
-  const today = toLocalDateKey();
-  const todaySales = postedSales.filter(s => (s.postedAt || s.createdAt).startsWith(today));
-  const todayRevenue = todaySales.reduce((sum, s) => sum + s.total, 0);
+    const today = toLocalDateKey();
+    const todayRevenue = canViewFinancialRevenue
+      ? generateIncomeStatement(branchScopedState, today, `${today}T23:59:59.999Z`).totalSalesRevenue
+      : 0;
 
-  const yesterdayDate = new Date();
-  yesterdayDate.setDate(yesterdayDate.getDate() - 1);
-  const yesterday = toLocalDateKey(yesterdayDate);
-  const yesterdaySales = postedSales.filter(s => (s.postedAt || s.createdAt).startsWith(yesterday));
-  const yesterdayRevenue = yesterdaySales.reduce((sum, s) => sum + s.total, 0);
-  
-  const revenueChangePct = yesterdayRevenue === 0 
-    ? (todayRevenue > 0 ? '+100%' : '0%') 
-    : `${todayRevenue >= yesterdayRevenue ? '+' : ''}${Math.round(((todayRevenue - yesterdayRevenue) / yesterdayRevenue) * 100)}%`;
-  const revenueTrend = todayRevenue >= yesterdayRevenue ? 'up' : 'down';
+    const yesterdayDate = new Date();
+    yesterdayDate.setDate(yesterdayDate.getDate() - 1);
+    const yesterday = toLocalDateKey(yesterdayDate);
+    const yesterdayRevenue = canViewFinancialRevenue
+      ? generateIncomeStatement(branchScopedState, yesterday, `${yesterday}T23:59:59.999Z`).totalSalesRevenue
+      : 0;
 
-  const activeStaff = employees.filter(e => e.isActive).length;
-  const unreadAlerts = notifications.filter(n => !n.isRead && n.type === 'warning').length;
-    return { lowStockItems, outOfStockItems, activeItems, todaySales, todayRevenue, yesterdaySales, yesterdayRevenue, revenueChangePct, revenueTrend, activeStaff, unreadAlerts };
-  }, [items, postedSales, employees, notifications]);
+    const revenueChangePct = yesterdayRevenue === 0
+      ? (todayRevenue > 0 ? '+100%' : '0%')
+      : `${todayRevenue >= yesterdayRevenue ? '+' : ''}${Math.round(((todayRevenue - yesterdayRevenue) / yesterdayRevenue) * 100)}%`;
+    const revenueTrend = todayRevenue >= yesterdayRevenue ? 'up' : 'down';
 
-  const { lowStockItems, outOfStockItems, activeItems, todayRevenue, revenueChangePct, revenueTrend, activeStaff, unreadAlerts } = dashboardStats;
+    // Count active staff as deduplicated union of active HR employees + active team accounts
+    const activeStaffKeys = new Set<string>();
+    employees.filter(e => e.isActive).forEach(e => activeStaffKeys.add(e.userId ? `u:${e.userId}` : `e:${e.id}`));
+    teamAccounts.filter(u => u.isActive).forEach(u => activeStaffKeys.add(`u:${u.id}`));
+    const activeStaff = activeStaffKeys.size;
+    const totalStaffKeys = new Set<string>();
+    employees.forEach(e => totalStaffKeys.add(e.userId ? `u:${e.userId}` : `e:${e.id}`));
+    teamAccounts.forEach(u => totalStaffKeys.add(`u:${u.id}`));
+    const totalStaff = totalStaffKeys.size;
+    const inactiveStaff = Math.max(0, totalStaff - activeStaff);
+
+    const unreadAlerts = notifications.filter(n => !n.isRead && n.type === 'warning').length;
+    return {
+      lowStockItems,
+      outOfStockItems,
+      activeItems,
+      todayRevenue,
+      yesterdayRevenue,
+      revenueChangePct,
+      revenueTrend,
+      activeStaff,
+      totalStaff,
+      inactiveStaff,
+      unreadAlerts,
+    };
+  }, [items, branchScopedState, canViewFinancialRevenue, employees, teamAccounts, notifications]);
+
+  const { lowStockItems, outOfStockItems, activeItems, todayRevenue, revenueChangePct, revenueTrend, activeStaff, totalStaff, inactiveStaff, unreadAlerts } = dashboardStats;
 
   const chartData = useMemo(() => {
+    if (!canViewFinancialRevenue) return [];
     if (revenueRange === 'week') {
       const last7Days = Array.from({ length: 7 }, (_, i) => {
         const d = new Date();
@@ -60,11 +116,10 @@ export function Dashboard() {
         return toLocalDateKey(d);
       });
       return last7Days.map(date => {
-        const daySales = postedSales.filter(s => s.createdAt.startsWith(date));
+        const rev = generateIncomeStatement(branchScopedState, date, `${date}T23:59:59.999Z`).totalSalesRevenue;
         return {
           day: new Date(date).toLocaleDateString(isRTL ? 'ar-EG' : 'en-US', { weekday: 'short' }),
-          sales: daySales.reduce((sum, s) => sum + s.total, 0),
-          count: daySales.length,
+          sales: rev,
         };
       });
     } else if (revenueRange === 'month') {
@@ -75,15 +130,11 @@ export function Dashboard() {
       });
       return last4Weeks.map((date, i) => {
         const weekEnd = new Date(date);
-        weekEnd.setDate(weekEnd.getDate() + 7);
-        const weekSales = postedSales.filter(s => {
-          const sDate = new Date(s.createdAt);
-          return sDate >= date && sDate < weekEnd;
-        });
+        weekEnd.setDate(weekEnd.getDate() + 6);
+        const rev = generateIncomeStatement(branchScopedState, toLocalDateKey(date), `${toLocalDateKey(weekEnd)}T23:59:59.999Z`).totalSalesRevenue;
         return {
           day: `W${i + 1}`,
-          sales: weekSales.reduce((sum, s) => sum + s.total, 0),
-          count: weekSales.length,
+          sales: rev,
         };
       });
     } else {
@@ -93,18 +144,19 @@ export function Dashboard() {
         return d;
       });
       return last12Months.map(date => {
-        const monthSales = postedSales.filter(s => {
-          const sDate = new Date(s.createdAt);
-          return sDate.getMonth() === date.getMonth() && sDate.getFullYear() === date.getFullYear();
-        });
+        const y = date.getFullYear();
+        const m = String(date.getMonth() + 1).padStart(2, '0');
+        const from = `${y}-${m}-01`;
+        const lastDay = new Date(y, date.getMonth() + 1, 0).getDate();
+        const to = `${y}-${m}-${String(lastDay).padStart(2, '0')}T23:59:59.999Z`;
+        const rev = generateIncomeStatement(branchScopedState, from, to).totalSalesRevenue;
         return {
           day: date.toLocaleDateString(isRTL ? 'ar-EG' : 'en-US', { month: 'short' }),
-          sales: monthSales.reduce((sum, s) => sum + s.total, 0),
-          count: monthSales.length,
+          sales: rev,
         };
       });
     }
-  }, [revenueRange, postedSales, isRTL]);
+  }, [canViewFinancialRevenue, revenueRange, branchScopedState, isRTL]);
 
   const salesByCategory = state.data.categories
     .filter(c => !c.parentId)
@@ -144,16 +196,16 @@ export function Dashboard() {
     .slice(0, 5);
 
   const kpiCards = [
-    {
-      title: t('dashboard.kpi.todaySales'),
+    ...(canViewFinancialRevenue ? [{
+      title: `${t('dashboard.kpi.todaySales')} ${isRTL ? '(صافي بدون ضريبة)' : '(Net, excl. VAT)'}`,
       value: todayRevenue.toLocaleString(),
       suffix: ` ${state.data.company.currencySymbol}`,
       change: revenueChangePct,
       icon: <ShoppingCart size={22} className="text-primary" />,
       iconBg: 'bg-primary/10',
       trend: revenueTrend as 'up' | 'down',
-    },
-    {
+    }] : []),
+    ...(canViewInventory ? [{
       title: t('dashboard.kpi.inventoryItems'),
       value: activeItems.toString(),
       suffix: ` ${t('common.items')}`,
@@ -164,22 +216,22 @@ export function Dashboard() {
     },
     {
       title: t('dashboard.kpi.lowStockAlerts'),
-      value: (lowStockItems + outOfStockItems).toString(),
+      value: lowStockItems.toString(),
       suffix: '',
       change: `${outOfStockItems} ${t('common.outOfStock')}`,
       icon: <AlertTriangle size={22} className="text-amber-600 dark:text-amber-400" />,
       iconBg: 'bg-amber-50 dark:bg-amber-950/50',
       trend: 'down' as const,
-    },
-    {
+    }] : []),
+    ...(canViewHr ? [{
       title: t('dashboard.kpi.activeStaff'),
       value: activeStaff.toString(),
-      suffix: ` / ${employees.length}`,
-      change: `${employees.filter(e => !e.isActive).length} ${t('common.inactive')}`,
+      suffix: ` / ${totalStaff}`,
+      change: `${inactiveStaff} ${t('common.inactive')}`,
       icon: <Users size={22} className="text-indigo-500 dark:text-indigo-400" />,
       iconBg: 'bg-indigo-50 dark:bg-indigo-950/50',
       trend: 'neutral' as const,
-    },
+    }] : []),
   ];
 
   const formatCurrency = (val: number) => {
@@ -218,12 +270,13 @@ export function Dashboard() {
         ))}
       </div>
 
+      {canViewFinancialRevenue && (
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <div className="lg:col-span-2 bg-card rounded-xl border border-border p-5">
           <div className={`flex items-center justify-between mb-4 ${isRTL ? 'flex-row-reverse' : ''}`}>
             <div>
               <h3 className="text-base font-semibold text-foreground">{t('dashboard.charts.revenueOverview')}</h3>
-              <p className="text-xs text-muted-foreground">{t('common.thisWeek')}</p>
+              <p className="text-xs text-muted-foreground">{isRTL ? 'صافي الإيرادات بدون ضريبة' : 'Net revenue (excl. VAT)'}</p>
             </div>
             <select 
               className="text-xs border border-border rounded-lg px-2 py-1 bg-card focus:outline-none focus:ring-2 focus:ring-primary"
@@ -286,8 +339,10 @@ export function Dashboard() {
           </div>
         </div>
       </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {canViewFinancialRevenue && (
         <div className="bg-card rounded-xl border border-border p-5">
           <h3 className="text-base font-semibold text-foreground mb-4">{t('dashboard.charts.topSellingItems')}</h3>
           <div className="space-y-3">
@@ -312,6 +367,7 @@ export function Dashboard() {
             })}
           </div>
         </div>
+        )}
 
         <div className="bg-card rounded-xl border border-border p-5">
           <div className={`flex items-center justify-between mb-4 ${isRTL ? 'flex-row-reverse' : ''}`}>
@@ -347,6 +403,7 @@ export function Dashboard() {
         </div>
       </div>
 
+      {canViewFinancialRevenue && (
       <div className="bg-card rounded-xl border border-border overflow-hidden">
         <div className={`px-5 py-4 border-b border-border flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
           <h3 className="text-base font-semibold text-foreground">{t('dashboard.recent.sales')}</h3>
@@ -391,6 +448,7 @@ export function Dashboard() {
           </table>
         </div>
       </div>
+      )}
     </div>
   );
 }

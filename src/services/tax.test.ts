@@ -89,6 +89,64 @@ describe('tax engine: computeInvoiceTax', () => {
     expect(res.taxAmount).toBe(28);
     expect(res.totalInclTax).toBe(228);
   });
+
+  it('M12: calculates exclusive VAT on combined taxable bucket with residual allocation (1.05 + 2.05 @ 14%)', () => {
+    const items: Item[] = [
+      {
+        id: 'item-a',
+        barcode: '111',
+        barcodes: ['111'],
+        name: 'Item A',
+        nameAr: 'صنف أ',
+        categoryId: '',
+        unit: 'piece',
+        subUnits: [],
+        purchasePrice: 0.5,
+        salePrice: 1.05,
+        wholesalePrice: 1,
+        stockQuantity: 10,
+        minStockLevel: 1,
+        description: '',
+        isActive: true,
+        taxable: true,
+        createdAt: '',
+      },
+      {
+        id: 'item-b',
+        barcode: '222',
+        barcodes: ['222'],
+        name: 'Item B',
+        nameAr: 'صنف ب',
+        categoryId: '',
+        unit: 'piece',
+        subUnits: [],
+        purchasePrice: 1,
+        salePrice: 2.05,
+        wholesalePrice: 2,
+        stockQuantity: 10,
+        minStockLevel: 1,
+        description: '',
+        isActive: true,
+        taxable: true,
+        createdAt: '',
+      },
+    ];
+
+    const res = computeInvoiceTax({
+      lines: [
+        { itemId: 'item-a', quantity: 1, unitPrice: 1.05, discount: 0 },
+        { itemId: 'item-b', quantity: 1, unitPrice: 2.05, discount: 0 },
+      ],
+      items,
+      defaultTaxRate: 0.14,
+      pricesIncludeVat: false,
+      invoiceDiscount: 0,
+    });
+
+    expect(res.taxableAmount).toBe(3.1);
+    expect(res.taxAmount).toBe(0.43);
+    expect(res.totalInclTax).toBe(3.53);
+  });
 });
 
 describe('tax helpers: addTax & extractTax & Reverse Charge', () => {

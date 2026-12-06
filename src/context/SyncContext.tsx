@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useCallback, use
 import { useApp } from './AppContext';
 import { useAuth } from './AuthContext';
 import { migrate, saveState } from '@/db';
+import { idbGet, idbSet } from '@/db/idb';
 import type { AppState } from '@/types';
 import { toast } from 'sonner';
 import {
@@ -37,6 +38,7 @@ const SyncContext = createContext<SyncContextType | undefined>(undefined);
 const SYNC_CONFIG_KEY = 'fatora_sync_config';
 const LEGACY_SYNC_CONFIG_KEY = 'easystore_sync_config';
 const DEFAULT_SYNC_CONFIG: SyncConfig = { provider: 'none', autoSync: false };
+const gistTokenIdbKey = (teamId: string) => `gist_token_${teamId || 'local'}`;
 
 function hasValidEnvelope(value: unknown): value is SyncEnvelope {
   if (!value || typeof value !== 'object') return false;
@@ -117,6 +119,18 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   const teamId = user?.teamId || 'local';
   const [config, setConfig] = useState<SyncConfig>(loadSyncConfig);
   const [isSyncing, setIsSyncing] = useState(false);
+
+  // L8: Hydrate GitHub Gist PAT from tenant-scoped IndexedDB across reloads
+  useEffect(() => {
+    let active = true;
+    void idbGet<string>(gistTokenIdbKey(teamId)).then((token) => {
+      if (!active) return;
+      if (token) {
+        setConfig(prev => (prev.githubToken === token ? prev : { ...prev, githubToken: token }));
+      }
+    }).catch(() => { /* ignore idb read failure */ });
+    return () => { active = false; };
+  }, [teamId]);
   const [lastSyncTime, setLastSyncTime] = useState<string | null>(localStorage.getItem('fatora_last_sync') || localStorage.getItem('easystore_last_sync'));
   const [diagnostics, setDiagnostics] = useState<SyncRuntimeState>(() => ({ queue: [], knownVersion: 0, lastPayloadHash: null, lastError: null, conflict: null, legacyMigrationApproved: false }));
 
@@ -147,6 +161,9 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   const updateConfig = (newConfig: Partial<SyncConfig>) => {
     const updated = { ...config, ...newConfig };
     setConfig(updated);
+    if (Object.prototype.hasOwnProperty.call(newConfig, 'githubToken')) {
+      void idbSet(gistTokenIdbKey(teamId), newConfig.githubToken || '').catch(() => { /* ignore */ });
+    }
     try {
       const { githubToken: _githubToken, ...persistedConfig } = updated;
       localStorage.setItem(SYNC_CONFIG_KEY, JSON.stringify(persistedConfig));

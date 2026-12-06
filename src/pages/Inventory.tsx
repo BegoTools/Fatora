@@ -13,6 +13,14 @@ import type { Item, Category, ItemSubUnit } from '@/types';
 import { PageAIInput } from '@/components/ai/PageAIInput';
 import { exportInventoryToExcel } from '@/services/exportInventory';
 import { MAX_IMPORT_ROWS, sanitizeWorkbookRows } from '@/services/excel';
+import { parseStrictNumber } from '@/lib/validation';
+
+interface ValidatedImportRow {
+  rowIndex: number;
+  valid: boolean;
+  errors: string[];
+  data: Partial<Item> & { _categoryLabel?: string };
+}
 
 const NEW_CATEGORY_VALUE = '__new__';
 const CATEGORY_COLORS = ['#00355f', '#304054', '#059669', '#D97706', '#DC2626', '#7C3AED', '#DB2777'];
@@ -32,7 +40,7 @@ export function Inventory() {
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
   const { state, dispatch } = useApp();
-  const { can } = useAuth();
+  const { can, isOwner } = useAuth();
   const { items, categories, suppliers } = state.data;
   const currency = state.data.company.currencySymbol || '';
 
@@ -64,10 +72,12 @@ export function Inventory() {
   const [priceValue, setPriceValue] = useState('');
   const [priceMode, setPriceMode] = useState<'margin' | 'increase'>('margin');
   const [priceCategory, setPriceCategory] = useState<string>('all');
+  const [pricePreviewConfirm, setPricePreviewConfirm] = useState(false);
 
   // excel import
   const [importModal, setImportModal] = useState(false);
-  const [importRows, setImportRows] = useState<Partial<Item>[]>([]);
+  const [importRows, setImportRows] = useState<ValidatedImportRow[]>([]);
+  const [importPostOpeningJournal, setImportPostOpeningJournal] = useState(true);
 
   // barcode printing
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -92,8 +102,8 @@ export function Inventory() {
 
   const filteredItems = useMemo(() => {
     let result = [...items];
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase();
+    const q = searchQuery.trim().toLowerCase();
+    if (q) {
       result = result.filter(i =>
         i.name.toLowerCase().includes(q) ||
         i.nameAr.toLowerCase().includes(q) ||
@@ -179,7 +189,27 @@ export function Inventory() {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formData.name || !formData.barcode) return;
+    const cleanName = (formData.name || '').trim();
+    const cleanBarcode = (formData.barcode || '').trim();
+    if (!cleanName || !cleanBarcode) {
+      toast.error(isRTL ? 'اسم الصنف والباركود مطلوبان' : 'Item name and barcode are required');
+      return;
+    }
+    if ((Number(formData.purchasePrice) || 0) < 0 || (Number(formData.salePrice) || 0) < 0 || (Number(formData.stockQuantity) || 0) < 0) {
+      toast.error(isRTL ? 'الأسعار والمخزون يجب أن تكون قيماً غير سالبة' : 'Prices and stock cannot be negative');
+      return;
+    }
+    const extraBarcodes = (formData.barcodes || []).map(b => b.trim()).filter(Boolean);
+    const allCandidateCodes = new Set([cleanBarcode.toLowerCase(), ...extraBarcodes.map(b => b.toLowerCase())]);
+    const duplicate = items.find(existing => {
+      if (editingItem && existing.id === editingItem.id) return false;
+      if (allCandidateCodes.has((existing.barcode || '').trim().toLowerCase())) return true;
+      return (existing.barcodes || []).some(b => allCandidateCodes.has(b.trim().toLowerCase()));
+    });
+    if (duplicate) {
+      toast.error(isRTL ? `الباركود مستخدم بالفعل للصنف: ${duplicate.nameAr || duplicate.name}` : `Barcode already exists on item: ${duplicate.name}`);
+      return;
+    }
     if (formData.categoryId === NEW_CATEGORY_VALUE && !newCategoryName.trim() && !newCategoryNameAr.trim()) {
       toast.warning(isRTL ? 'يرجى كتابة اسم الفئة الجديدة' : 'Please enter the new category name');
       return;
@@ -188,14 +218,19 @@ export function Inventory() {
     const payload: Item = {
       ...emptyForm(categoryId),
       ...formData,
+      name: cleanName,
+      nameAr: (formData.nameAr || cleanName).trim(),
+      barcode: cleanBarcode,
       categoryId,
-      barcodes: formData.barcodes || [],
+      barcodes: extraBarcodes,
       subUnits: formData.subUnits || [],
     } as Item;
     if (editingItem) {
-      dispatch({ type: 'UPDATE_ITEM', payload: { ...editingItem, ...payload } });
+      dispatch({ type: 'UPDATE_ITEM', payload: { ...editingItem, ...payload, stockQuantity: editingItem.stockQuantity } });
+      toast.success(isRTL ? 'تم تحديث بيانات الصنف بنجاح' : 'Item updated successfully');
     } else {
       dispatch({ type: 'ADD_ITEM', payload: { ...payload, id: generateId('item'), createdAt: new Date().toISOString() } });
+      toast.success(isRTL ? 'تمت إضافة الصنف بنجاح' : 'Item added successfully');
     }
     setShowAddModal(false);
   };
@@ -224,13 +259,22 @@ export function Inventory() {
   };
   const submitStock = () => {
     const qty = Number(stockQty);
-    if (!stockModal.item || Number.isNaN(qty) || (stockModal.action === 'adjust' ? qty < 0 : qty <= 0)) return;
+    if (!stockModal.item || Number.isNaN(qty) || (stockModal.action === 'adjust' ? qty < 0 : qty <= 0)) {
+      toast.error(isRTL ? 'أدخل كمية صالحة' : 'Enter a valid quantity');
+      return;
+    }
     const { action, item } = stockModal;
+    const allowNegative = state.data.sectorProfile?.allowNegativeStock === true;
+    if ((action === 'issue' || action === 'damage') && !allowNegative && qty > item.stockQuantity) {
+      toast.error(isRTL ? `الكمية المطلوبة تتجاوز الرصيد المتاح (${item.stockQuantity})` : `Quantity exceeds available stock (${item.stockQuantity})`);
+      return;
+    }
     const parsedCost = Number(stockUnitCost);
-    if (action === 'receipt') dispatch({ type: 'STOCK_RECEIPT', payload: { itemId: item!.id, quantity: qty, ...(stockUnitCost !== '' && Number.isFinite(parsedCost) && parsedCost >= 0 ? { unitCost: parsedCost } : {}), note: stockNote } });
-    else if (action === 'issue') dispatch({ type: 'STOCK_ISSUE', payload: { itemId: item!.id, quantity: qty, note: stockNote } });
-    else if (action === 'damage') dispatch({ type: 'STOCK_DAMAGE', payload: { itemId: item!.id, quantity: qty, note: stockNote } });
-    else if (action === 'adjust') dispatch({ type: 'STOCK_ADJUST', payload: { itemId: item!.id, newQuantity: qty, note: stockNote } });
+    if (action === 'receipt') dispatch({ type: 'STOCK_RECEIPT', payload: { itemId: item.id, quantity: qty, ...(stockUnitCost !== '' && Number.isFinite(parsedCost) && parsedCost >= 0 ? { unitCost: parsedCost } : {}), note: stockNote } });
+    else if (action === 'issue') dispatch({ type: 'STOCK_ISSUE', payload: { itemId: item.id, quantity: qty, note: stockNote } });
+    else if (action === 'damage') dispatch({ type: 'STOCK_DAMAGE', payload: { itemId: item.id, quantity: qty, note: stockNote } });
+    else if (action === 'adjust') dispatch({ type: 'STOCK_ADJUST', payload: { itemId: item.id, newQuantity: qty, note: stockNote } });
+    toast.success(isRTL ? 'تم تنفيذ حركة المخزون بنجاح' : 'Stock operation completed');
     setStockModal({ action: 'receipt', item: null });
   };
 
@@ -244,6 +288,10 @@ export function Inventory() {
     if (sizes.length && colors.length) sizes.forEach(s => colors.forEach(c => combos.push({ size: s, color: c })));
     else if (sizes.length) sizes.forEach(s => combos.push({ size: s }));
     else if (colors.length) colors.forEach(c => combos.push({ color: c }));
+    if (combos.length === 0) {
+      toast.warning(isRTL ? 'أدخل مقاسات أو ألواناً لإنشاء المتغيرات' : 'Enter sizes or colors to generate variants');
+      return;
+    }
     combos.forEach(combo => {
       const name = [base.name, combo.size, combo.color].filter(Boolean).join(' ');
       const nameAr = [base.nameAr, combo.size, combo.color].filter(Boolean).join(' ');
@@ -261,23 +309,55 @@ export function Inventory() {
       };
       dispatch({ type: 'ADD_ITEM', payload: newItem });
     });
+    toast.success(isRTL ? `تم إنشاء ${combos.length} متغير بنجاح` : `Generated ${combos.length} variant(s)`);
     setVariantsModal(null);
     setVariantSizes('');
     setVariantColors('');
   };
 
   // ─── Bulk price ─────────────────────────────────────────────
-  const applyBulkPrice = () => {
-    const val = Number(priceValue) || 0;
-    if (val <= 0) return;
+  const bulkPricePreview = useMemo(() => {
+    const val = Number(priceValue);
+    if (!Number.isFinite(val) || val <= 0) return [];
     const targets = items.filter(i => priceCategory === 'all' || i.categoryId === priceCategory);
-    targets.forEach(i => {
-      if (priceMode === 'margin') {
-        dispatch({ type: 'UPDATE_ITEM', payload: { ...i, profitMargin: val, salePrice: Math.round(i.purchasePrice * (1 + val / 100) * 100) / 100 } });
-      } else {
-        dispatch({ type: 'UPDATE_ITEM', payload: { ...i, salePrice: Math.round((i.salePrice + val) * 100) / 100 } });
-      }
+    return targets.map(item => {
+      const nextPrice = priceMode === 'margin'
+        ? Math.round((item.purchasePrice || 0) * (1 + val / 100) * 100) / 100
+        : Math.round(((item.salePrice || 0) + val) * 100) / 100;
+      return { item, currentPrice: item.salePrice || 0, nextPrice };
     });
+  }, [items, priceCategory, priceMode, priceValue]);
+
+  const applyBulkPrice = () => {
+    if (!canBulkPrice) {
+      toast.error(t('settings.errForbidden'));
+      return;
+    }
+    const val = Number(priceValue);
+    if (!Number.isFinite(val) || val <= 0) {
+      toast.error(isRTL ? 'أدخل قيمة موجبة صالحة' : 'Enter a valid positive value');
+      return;
+    }
+    if (bulkPricePreview.length === 0) {
+      toast.warning(isRTL ? 'لا توجد أصناف مطابقة للتحديث' : 'No matching items to update');
+      return;
+    }
+    bulkPricePreview.forEach(({ item, nextPrice }) => {
+      dispatch({
+        type: 'UPDATE_ITEM',
+        payload: {
+          ...item,
+          ...(priceMode === 'margin' ? { profitMargin: val } : {}),
+          salePrice: nextPrice,
+        },
+      });
+    });
+    toast.success(
+      isRTL
+        ? `تم تحديث أسعار ${bulkPricePreview.length} صنف بنجاح`
+        : `Updated prices for ${bulkPricePreview.length} items`,
+    );
+    setPricePreviewConfirm(false);
     setPriceModal(false);
   };
 
@@ -295,24 +375,34 @@ export function Inventory() {
     const file = e.target.files?.[0];
     if (!file) return;
     if (file.size > MAX_IMPORT_FILE_BYTES) {
-      toast.error('ملف Excel كبير جدًا. الحد الأقصى 10 ميجابايت.');
+      toast.error(isRTL ? 'ملف الاستيراد كبير جدًا. الحد الأقصى 10 ميجابايت.' : 'Import file too large. Max 10 MB.');
       e.target.value = '';
       return;
     }
+    const isCsv = file.name.toLowerCase().endsWith('.csv');
     const reader = new FileReader();
     reader.onload = async (ev) => {
       try {
         const XLSX = await import('xlsx');
-        const wb = XLSX.read(ev.target?.result as ArrayBuffer, {
-          type: 'array',
-          cellFormula: false,
-          cellHTML: false,
-          bookVBA: false,
-          WTF: false,
-          sheetRows: MAX_IMPORT_ROWS + 1,
-        });
+        const wb = isCsv
+          ? XLSX.read(String(ev.target?.result || ''), {
+              type: 'string',
+              raw: true,
+              cellFormula: false,
+              cellHTML: false,
+              sheetRows: MAX_IMPORT_ROWS + 1,
+            })
+          : XLSX.read(ev.target?.result as ArrayBuffer, {
+              type: 'array',
+              raw: true,
+              cellFormula: false,
+              cellHTML: false,
+              bookVBA: false,
+              WTF: false,
+              sheetRows: MAX_IMPORT_ROWS + 1,
+            });
         const ws = wb.Sheets[wb.SheetNames[0]];
-        const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws);
+        const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { raw: true, defval: '' });
         const rows = sanitizeWorkbookRows(rawRows);
         const pick = (row: Record<string, unknown>, ...prefixes: string[]): unknown => {
           for (const key of prefixes) {
@@ -323,9 +413,15 @@ export function Inventory() {
           }
           return undefined;
         };
-        const parsed = rows.map(r => {
-          const nameEn = String(pick(r, 'name', 'Item Name (EN)', 'اسم الصنف') || '');
-          const nameAr = String(pick(r, 'nameAr', 'اسم الصنف (AR) / Item Name', 'اسم الصنف (AR)') || nameEn);
+
+        const existingBarcodes = new Set(items.map(i => i.barcode.trim().toLowerCase()).filter(Boolean));
+        const fileBarcodes = new Set<string>();
+
+        const validated: ValidatedImportRow[] = rows.map((r, idx) => {
+          const errors: string[] = [];
+          const nameEn = String(pick(r, 'name', 'Item Name (EN)', 'اسم الصنف') || '').trim();
+          const nameAr = String(pick(r, 'nameAr', 'اسم الصنف (AR) / Item Name', 'اسم الصنف (AR)') || nameEn).trim();
+          const barcode = String(pick(r, 'barcode', 'الكود / Code', 'Code', 'الكود') || '').trim();
           const categoryLabel = String(pick(r, 'category', 'categoryId', 'الفئة / Category', 'الفئة') || '').trim();
           const matchedCat = categories.find(c =>
             c.id === categoryLabel ||
@@ -333,46 +429,119 @@ export function Inventory() {
             c.nameAr.toLowerCase() === categoryLabel.toLowerCase() ||
             getCategoryName(c.id).toLowerCase() === categoryLabel.toLowerCase(),
           );
+
+          if (!nameEn && !nameAr) {
+            errors.push(isRTL ? 'اسم الصنف مطلوب' : 'Name required');
+          }
+          if (!barcode) {
+            errors.push(isRTL ? 'الباركود مطلوب' : 'Barcode required');
+          } else {
+            const normBc = barcode.toLowerCase();
+            if (existingBarcodes.has(normBc)) {
+              errors.push(isRTL ? 'الباركود موجود مسبقًا في المخزون' : 'Duplicate barcode (already exists)');
+            } else if (fileBarcodes.has(normBc)) {
+              errors.push(isRTL ? 'باركود مكرر داخل الملف' : 'Duplicate barcode in file');
+            } else {
+              fileBarcodes.add(normBc);
+            }
+          }
+
+          const parseField = (raw: unknown, labelAr: string, labelEn: string, max?: number) => {
+            const res = parseStrictNumber(raw, { allowNegative: false, max, defaultWhenEmpty: 0 });
+            if (!res.ok) {
+              const reasonLabel = res.reason === 'negative'
+                ? (isRTL ? 'سالب' : 'negative')
+                : res.reason === 'exceeds_max'
+                  ? (isRTL ? `يتجاوز الحد (${max})` : `exceeds max (${max})`)
+                  : (isRTL ? 'قيمة رقمية غير صالحة' : 'invalid number');
+              errors.push(`${isRTL ? labelAr : labelEn}: ${reasonLabel}`);
+              return 0;
+            }
+            return res.value;
+          };
+
+          const purchasePrice = parseField(pick(r, 'purchasePrice', 'سعر الشراء / Purchase Price', 'Purchase Price'), 'سعر الشراء', 'Purchase price');
+          const salePrice = parseField(pick(r, 'salePrice', 'سعر البيع / Sale Price', 'Sale Price'), 'سعر البيع', 'Sale price');
+          const wholesalePrice = parseField(pick(r, 'wholesalePrice', 'سعر الجملة / Wholesale Price', 'Wholesale Price'), 'سعر الجملة', 'Wholesale price');
+          const stockQuantity = parseField(pick(r, 'stockQuantity', 'الكمية / Qty', 'Qty', 'الكمية'), 'الكمية', 'Stock qty', 1_000_000);
+          const minStockLevel = parseField(pick(r, 'minStockLevel', 'الحد الأدنى / Min Stock', 'Min Stock'), 'الحد الأدنى', 'Min stock');
+          const profitMargin = parseField(pick(r, 'profitMargin', 'هامش الربح'), 'هامش الربح', 'Margin');
+
           return {
-            barcode: String(pick(r, 'barcode', 'الكود / Code', 'Code', 'الكود') || ''),
-            name: nameEn || nameAr,
-            nameAr,
-            categoryId: matchedCat?.id || '',
-            unit: String(pick(r, 'unit', 'الوحدة / Unit', 'الوحدة') || 'piece'),
-            purchasePrice: Number(pick(r, 'purchasePrice', 'سعر الشراء / Purchase Price', 'Purchase Price')) || 0,
-            salePrice: Number(pick(r, 'salePrice', 'سعر البيع / Sale Price', 'Sale Price')) || 0,
-            wholesalePrice: Number(pick(r, 'wholesalePrice', 'سعر الجملة / Wholesale Price', 'Wholesale Price')) || 0,
-            stockQuantity: Number(pick(r, 'stockQuantity', 'الكمية / Qty', 'Qty', 'الكمية')) || 0,
-            minStockLevel: Number(pick(r, 'minStockLevel', 'الحد الأدنى / Min Stock', 'Min Stock')) || 0,
-            size: pick(r, 'size', 'المقاس') ? String(pick(r, 'size', 'المقاس')) : '',
-            color: pick(r, 'color', 'اللون') ? String(pick(r, 'color', 'اللون')) : '',
-            manufacturer: pick(r, 'manufacturer', 'الشركة المصنعة') ? String(pick(r, 'manufacturer', 'الشركة المصنعة')) : '',
-            profitMargin: Number(pick(r, 'profitMargin', 'هامش الربح')) || 0,
-            barcodes: r.barcodes ? String(r.barcodes).split(';').map((s: string) => s.trim()).filter(Boolean) : [],
-            subUnits: [],
-            ...(categoryLabel ? { _categoryLabel: categoryLabel } : {}),
+            rowIndex: idx + 1,
+            valid: errors.length === 0,
+            errors,
+            data: {
+              barcode,
+              name: nameEn || nameAr,
+              nameAr: nameAr || nameEn,
+              categoryId: matchedCat?.id || '',
+              unit: String(pick(r, 'unit', 'الوحدة / Unit', 'الوحدة') || 'piece'),
+              purchasePrice,
+              salePrice,
+              wholesalePrice,
+              stockQuantity,
+              minStockLevel,
+              size: pick(r, 'size', 'المقاس') ? String(pick(r, 'size', 'المقاس')) : '',
+              color: pick(r, 'color', 'اللون') ? String(pick(r, 'color', 'اللون')) : '',
+              manufacturer: pick(r, 'manufacturer', 'الشركة المصنعة') ? String(pick(r, 'manufacturer', 'الشركة المصنعة')) : '',
+              profitMargin,
+              barcodes: r.barcodes ? String(r.barcodes).split(';').map((s: string) => s.trim()).filter(Boolean) : [],
+              subUnits: [],
+              ...(categoryLabel ? { _categoryLabel: categoryLabel } : {}),
+            },
           };
         });
-        setImportRows(parsed.filter(r => r.name && r.barcode));
+        setImportRows(validated);
+        setImportPostOpeningJournal(false);
+        if (validated.length === 0) {
+          toast.warning(isRTL ? 'لم يتم العثور على صفوف في الملف.' : 'No rows found in file.');
+        }
       } catch (err) {
         toast.error(err instanceof Error ? err.message : (isRTL ? 'تعذر قراءة ملف الاستيراد.' : 'Failed to parse import file.'));
       }
     };
-    reader.readAsArrayBuffer(file);
+    if (isCsv) {
+      reader.readAsText(file, 'utf-8');
+    } else {
+      reader.readAsArrayBuffer(file);
+    }
   };
 
+  const validImportRows = useMemo(() => importRows.filter(r => r.valid), [importRows]);
+  const invalidImportCount = importRows.length - validImportRows.length;
+  const totalImportOpeningValue = useMemo(
+    () => Math.round(validImportRows.reduce((s, r) => s + (r.data.purchasePrice || 0) * (r.data.stockQuantity || 0), 0) * 100) / 100,
+    [validImportRows],
+  );
+
   const confirmImport = () => {
-    importRows.forEach(r => {
-      const catLabel = String((r as Record<string, unknown>)._categoryLabel ?? '');
+    if (validImportRows.length === 0) {
+      toast.error(isRTL ? 'لا توجد صفوف صالحة للاستيراد.' : 'No valid rows to import.');
+      return;
+    }
+    if (totalImportOpeningValue > 0 && !importPostOpeningJournal) {
+      toast.warning(isRTL ? 'يرجى تأكيد ترحيل قيمة المخزون الافتتاحي إلى حقوق الملكية أولاً.' : 'Please confirm posting opening inventory value to Owner Equity.');
+      return;
+    }
+    validImportRows.forEach(entry => {
+      const r = entry.data;
+      const catLabel = String(r._categoryLabel ?? '');
       const matched = categories.find(c =>
         c.id === r.categoryId ||
         (catLabel && (c.name.toLowerCase() === catLabel.toLowerCase() || c.nameAr.toLowerCase() === catLabel.toLowerCase() || getCategoryName(c.id).toLowerCase() === catLabel.toLowerCase())),
       );
       const resolvedCatId = matched?.id || r.categoryId || categories[0]?.id || NEW_CATEGORY_VALUE;
-      const { _categoryLabel: _drop, ...cleanRow } = r as Record<string, unknown>;
+      const { _categoryLabel: _drop, ...cleanRow } = r;
       dispatch({ type: 'ADD_ITEM', payload: { ...emptyForm(resolvedCatId), ...cleanRow, categoryId: resolvedCatId, id: generateId('item'), createdAt: new Date().toISOString() } as Item });
     });
+    toast.success(
+      isRTL
+        ? `تم استيراد ${validImportRows.length} صنف${invalidImportCount > 0 ? ` وتجاهل ${invalidImportCount} صف غير صالح` : ''}.`
+        : `Imported ${validImportRows.length} items${invalidImportCount > 0 ? `, skipped ${invalidImportCount} invalid rows` : ''}.`,
+    );
     setImportRows([]);
+    setImportPostOpeningJournal(false);
     setImportModal(false);
   };
 
@@ -392,6 +561,10 @@ export function Inventory() {
 
   const selectedItems = items.filter(i => selectedIds.has(i.id));
 
+  const canViewCost = isOwner || can('inventory', 'edit');
+  const canImportInventory = isOwner || can('inventory', 'create');
+  const canBulkPrice = isOwner || can('inventory', 'edit');
+
   const StatCard = ({ label, value, icon, bg, color }: { label: string; value: string | number; icon: React.ReactNode; bg: string; color: string }) => (
     <div className="bg-card rounded-xl border border-border p-4 flex items-center gap-3">
       <div className={`w-10 h-10 rounded-lg ${bg} flex items-center justify-center flex-shrink-0`}>{icon}</div>
@@ -406,11 +579,13 @@ export function Inventory() {
     <div className="space-y-4">
       <PageAIInput contextType={isRTL ? 'المخزون' : 'Inventory'} />
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className={`grid grid-cols-1 sm:grid-cols-2 ${canViewCost ? 'lg:grid-cols-4' : 'lg:grid-cols-3'} gap-4`}>
         <StatCard label={t('common.total')} value={totalItems} icon={<Package size={20} className="text-primary" />} bg="bg-primary/10" color="text-foreground" />
         <StatCard label={t('inventory.filters.lowStock')} value={lowStockCount} icon={<AlertTriangle size={20} className="text-amber-600 dark:text-amber-400" />} bg="bg-amber-50 dark:bg-amber-950/50" color="text-amber-600 dark:text-amber-400" />
         <StatCard label={t('inventory.filters.outOfStock')} value={outOfStockCount} icon={<X size={20} className="text-red-600 dark:text-red-400" />} bg="bg-red-50 dark:bg-red-950/50" color="text-red-600 dark:text-red-400" />
-        <StatCard label={t('common.inventoryValue')} value={`${(inventoryValue / 1000).toFixed(1)}k`} icon={<Package size={20} className="text-emerald-600 dark:text-emerald-400" />} bg="bg-emerald-50 dark:bg-emerald-950/50" color="text-emerald-600 dark:text-emerald-400" />
+        {canViewCost && (
+          <StatCard label={t('common.inventoryValue')} value={`${(inventoryValue / 1000).toFixed(1)}k`} icon={<Package size={20} className="text-emerald-600 dark:text-emerald-400" />} bg="bg-emerald-50 dark:bg-emerald-950/50" color="text-emerald-600 dark:text-emerald-400" />
+        )}
       </div>
 
       <div className={`bg-card rounded-xl border border-border p-4 flex flex-wrap items-center gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
@@ -436,9 +611,19 @@ export function Inventory() {
         </select>
         <div className={`flex gap-2 ${isRTL ? 'mr-auto' : 'ml-auto'}`}>
           <button onClick={exportExcel} className="flex items-center gap-1.5 px-3 py-2 border border-border rounded-lg text-sm text-muted-foreground hover:bg-muted/50 transition-colors"><Download size={14} /> <span className="hidden sm:inline">{t('common.export')}</span></button>
-          <button onClick={() => setImportModal(true)} className="flex items-center gap-1.5 px-3 py-2 border border-border rounded-lg text-sm text-muted-foreground hover:bg-muted/50 transition-colors"><Upload size={14} /> <span className="hidden sm:inline">{t('common.import')}</span></button>
-          <button onClick={() => setPriceModal(true)} className="flex items-center gap-1.5 px-3 py-2 border border-border rounded-lg text-sm text-muted-foreground hover:bg-muted/50 transition-colors"><Tag size={14} /> <span className="hidden sm:inline">{t('inventory.bulkPrice')}</span></button>
-          <button onClick={() => setBarcodeModal(true)} disabled={selectedIds.size === 0} className="flex items-center gap-1.5 px-3 py-2 border border-border rounded-lg text-sm text-muted-foreground hover:bg-muted/50 transition-colors disabled:opacity-40"><Printer size={14} /> <span className="hidden sm:inline">{t('inventory.printBarcodes')}</span></button>
+          {canImportInventory && (
+            <button onClick={() => setImportModal(true)} className="flex items-center gap-1.5 px-3 py-2 border border-border rounded-lg text-sm text-muted-foreground hover:bg-muted/50 transition-colors"><Upload size={14} /> <span className="hidden sm:inline">{t('common.import')}</span></button>
+          )}
+          {canBulkPrice && (
+            <button onClick={() => { setPriceModal(true); setPricePreviewConfirm(false); }} className="flex items-center gap-1.5 px-3 py-2 border border-border rounded-lg text-sm text-muted-foreground hover:bg-muted/50 transition-colors"><Tag size={14} /> <span className="hidden sm:inline">{t('inventory.bulkPrice')}</span></button>
+          )}
+          <button onClick={() => {
+            if (selectedIds.size === 0) {
+              toast.warning(isRTL ? 'اختر صنفاً واحداً على الأقل لطباعة الباركود' : 'Select at least one item to print barcodes');
+              return;
+            }
+            setBarcodeModal(true);
+          }} className={`flex items-center gap-1.5 px-3 py-2 border border-border rounded-lg text-sm text-muted-foreground hover:bg-muted/50 transition-colors ${selectedIds.size === 0 ? 'opacity-60' : ''}`}><Printer size={14} /> <span className="hidden sm:inline">{t('inventory.printBarcodes')}</span></button>
           {can('inventory', 'create') && (
             <button onClick={handleAdd} className="flex items-center gap-1.5 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors"><Plus size={16} /> {t('inventory.addItem')}</button>
           )}
@@ -496,7 +681,7 @@ export function Inventory() {
                     <td className="px-4 py-3 text-muted-foreground">{getCategoryName(item.categoryId)}</td>
                     <td className="px-4 py-3 font-numeric">
                       <p className="text-foreground font-medium">{formatMoney(item.salePrice)}</p>
-                      <p className="text-xs text-muted-foreground/60">{formatMoney(item.purchasePrice)}</p>
+                      {canViewCost && <p className="text-xs text-muted-foreground/60">{formatMoney(item.purchasePrice)}</p>}
                     </td>
                     <td className="px-4 py-3">
                       <span className={`font-numeric font-medium ${isOut ? 'text-red-600 dark:text-red-400' : isLow ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>{item.stockQuantity}</span>
@@ -583,7 +768,20 @@ export function Inventory() {
                 </>)}
                 <div>
                   <label className="block text-xs font-medium text-muted-foreground mb-1">{t('common.stock')}</label>
-                  <input type="number" value={formData.stockQuantity} onChange={e => setFormData({ ...formData, stockQuantity: Number(e.target.value) })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary" min={0} />
+                  <input
+                    type="number"
+                    value={formData.stockQuantity}
+                    onChange={e => setFormData({ ...formData, stockQuantity: Number(e.target.value) })}
+                    disabled={editingItem !== null}
+                    readOnly={editingItem !== null}
+                    className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary disabled:opacity-60 disabled:bg-muted/40"
+                    min={0}
+                  />
+                  {editingItem !== null && (
+                    <p className="text-[11px] text-muted-foreground mt-1">
+                      {isRTL ? 'لتعديل الرصيد استخدم حركات المخزون (إضافة / صرف / تسوية) لضمان تسجيل القيد المحاسبي.' : 'Use Stock Receipt / Issue / Adjust to change stock with journal tracking.'}
+                    </p>
+                  )}
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-muted-foreground mb-1">{t('inventory.fields.minStockLevel')}</label>
@@ -776,22 +974,58 @@ export function Inventory() {
       {/* ── Bulk Price Modal ── */}
       {priceModal && (
         <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
-          <div className="bg-card rounded-xl shadow-xl w-full max-w-md p-6">
+          <div className="bg-card rounded-xl shadow-xl w-full max-w-lg p-6">
             <h3 className="text-lg font-bold text-foreground mb-4">{t('inventory.bulkPrice')}</h3>
             <div className="space-y-3">
-              <select value={priceCategory} onChange={e => setPriceCategory(e.target.value)} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary bg-card">
+              <select value={priceCategory} onChange={e => { setPriceCategory(e.target.value); setPricePreviewConfirm(false); }} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary bg-card">
                 <option value="all">{t('common.all')}</option>
                 {rootCategories.map(cat => (<option key={cat.id} value={cat.id}>{isRTL ? cat.nameAr : cat.name}</option>))}
               </select>
               <div className={`flex gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                <button onClick={() => setPriceMode('margin')} className={`flex-1 py-2 rounded-lg text-sm ${priceMode === 'margin' ? 'bg-primary text-primary-foreground' : 'border border-border text-muted-foreground'}`}>{t('inventory.byMargin')}</button>
-                <button onClick={() => setPriceMode('increase')} className={`flex-1 py-2 rounded-lg text-sm ${priceMode === 'increase' ? 'bg-primary text-primary-foreground' : 'border border-border text-muted-foreground'}`}>{t('inventory.byIncrease')}</button>
+                <button onClick={() => { setPriceMode('margin'); setPricePreviewConfirm(false); }} className={`flex-1 py-2 rounded-lg text-sm ${priceMode === 'margin' ? 'bg-primary text-primary-foreground' : 'border border-border text-muted-foreground'}`}>{t('inventory.byMargin')}</button>
+                <button onClick={() => { setPriceMode('increase'); setPricePreviewConfirm(false); }} className={`flex-1 py-2 rounded-lg text-sm ${priceMode === 'increase' ? 'bg-primary text-primary-foreground' : 'border border-border text-muted-foreground'}`}>{t('inventory.byIncrease')}</button>
               </div>
-              <input type="number" value={priceValue} onChange={e => setPriceValue(e.target.value)} placeholder={priceMode === 'margin' ? '%' : currency} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary font-numeric" />
+              <input type="number" min={0} step="0.01" value={priceValue} onChange={e => { setPriceValue(e.target.value); setPricePreviewConfirm(false); }} placeholder={priceMode === 'margin' ? '%' : currency} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary font-numeric" />
+              {bulkPricePreview.length > 0 && (
+                <div className="rounded-lg border border-border bg-muted/30 p-3 space-y-2">
+                  <div className={`flex items-center justify-between text-xs font-semibold ${isRTL ? 'flex-row-reverse' : ''}`}>
+                    <span>{isRTL ? `سيتم تحديث ${bulkPricePreview.length} صنف` : `${bulkPricePreview.length} items will be updated`}</span>
+                    <span className="text-muted-foreground">{isRTL ? 'معاينة الأسعار' : 'Price Preview'}</span>
+                  </div>
+                  <div className="max-h-40 overflow-y-auto divide-y divide-border text-xs">
+                    {bulkPricePreview.slice(0, 15).map(({ item, currentPrice, nextPrice }) => (
+                      <div key={item.id} className={`py-1.5 flex items-center justify-between gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                        <span className="truncate flex-1">{isRTL ? item.nameAr : item.name}</span>
+                        <span className="font-mono text-muted-foreground">{formatMoney(currentPrice)}</span>
+                        <span className="text-muted-foreground">→</span>
+                        <span className="font-mono font-semibold text-primary">{formatMoney(nextPrice)}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
             <div className={`flex gap-2 mt-4 ${isRTL ? 'flex-row-reverse' : ''}`}>
-              <button onClick={applyBulkPrice} className="flex-1 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90">{t('common.apply')}</button>
-              <button onClick={() => setPriceModal(false)} className="flex-1 py-2 border border-border rounded-lg text-sm text-muted-foreground hover:bg-accent">{t('common.cancel')}</button>
+              {!pricePreviewConfirm ? (
+                <button
+                  onClick={() => {
+                    const val = Number(priceValue);
+                    if (!Number.isFinite(val) || val <= 0 || bulkPricePreview.length === 0) {
+                      toast.error(isRTL ? 'أدخل قيمة موجبة واختر فئة بها أصناف' : 'Enter a positive value with matching items');
+                      return;
+                    }
+                    setPricePreviewConfirm(true);
+                  }}
+                  className="flex-1 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90"
+                >
+                  {isRTL ? 'معاينة وتأكيد' : 'Review & Confirm'}
+                </button>
+              ) : (
+                <button onClick={applyBulkPrice} className="flex-1 py-2 bg-amber-600 text-white rounded-lg text-sm font-semibold hover:bg-amber-700">
+                  {isRTL ? `تأكيد تطبيق على ${bulkPricePreview.length} صنف` : `Confirm Apply (${bulkPricePreview.length})`}
+                </button>
+              )}
+              <button onClick={() => { setPriceModal(false); setPricePreviewConfirm(false); }} className="flex-1 py-2 border border-border rounded-lg text-sm text-muted-foreground hover:bg-accent">{t('common.cancel')}</button>
             </div>
           </div>
         </div>
@@ -800,15 +1034,83 @@ export function Inventory() {
       {/* ── Import Modal ── */}
       {importModal && (
         <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
-          <div className="bg-card rounded-xl shadow-xl w-full max-w-md p-6">
+          <div className="bg-card rounded-xl shadow-xl w-full max-w-3xl max-h-[90vh] flex flex-col p-6">
             <h3 className="text-lg font-bold text-foreground mb-4">{t('common.import')} ({t('common.items')})</h3>
             <input type="file" accept=".xlsx,.xls,.csv" onChange={handleImportFile} className="w-full text-sm mb-4" />
             {importRows.length > 0 && (
-              <p className="text-sm text-muted-foreground mb-4">{importRows.length} {t('common.items')} {isRTL ? 'جاهزة للاستيراد' : 'ready to import'}</p>
+              <div className="flex-1 min-h-0 flex flex-col gap-3 mb-4">
+                <div className={`flex flex-wrap items-center gap-3 text-xs ${isRTL ? 'flex-row-reverse' : ''}`}>
+                  <span className="px-2.5 py-1 rounded-full bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 font-semibold">
+                    {isRTL ? `صالح: ${validImportRows.length}` : `Valid: ${validImportRows.length}`}
+                  </span>
+                  {invalidImportCount > 0 && (
+                    <span className="px-2.5 py-1 rounded-full bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300 font-semibold">
+                      {isRTL ? `غير صالح (سيتم تجاهله): ${invalidImportCount}` : `Invalid (skipped): ${invalidImportCount}`}
+                    </span>
+                  )}
+                  <span className="px-2.5 py-1 rounded-full bg-muted text-foreground font-numeric">
+                    {isRTL ? `قيمة المخزون الافتتاحي: ${totalImportOpeningValue.toFixed(2)} ${currency}` : `Opening stock value: ${totalImportOpeningValue.toFixed(2)} ${currency}`}
+                  </span>
+                </div>
+                <div className="border border-border rounded-lg overflow-auto max-h-64">
+                  <table className="w-full text-xs">
+                    <thead className="bg-muted/50 sticky top-0">
+                      <tr>
+                        <th className="px-2 py-1.5 text-left">#</th>
+                        <th className="px-2 py-1.5 text-left">{t('common.barcode')}</th>
+                        <th className="px-2 py-1.5 text-left">{t('common.name')}</th>
+                        <th className="px-2 py-1.5 text-right">{t('inventory.fields.purchasePrice')}</th>
+                        <th className="px-2 py-1.5 text-right">{t('inventory.fields.salePrice')}</th>
+                        <th className="px-2 py-1.5 text-right">{t('common.stock')}</th>
+                        <th className="px-2 py-1.5 text-left">{t('common.status')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border">
+                      {importRows.map(row => (
+                        <tr key={row.rowIndex} className={row.valid ? '' : 'bg-red-50/40 dark:bg-red-950/20'}>
+                          <td className="px-2 py-1.5 font-numeric">{row.rowIndex}</td>
+                          <td className="px-2 py-1.5 font-mono">{row.data.barcode || '—'}</td>
+                          <td className="px-2 py-1.5">{isRTL ? row.data.nameAr : row.data.name}</td>
+                          <td className="px-2 py-1.5 text-right font-numeric">{row.data.purchasePrice ?? 0}</td>
+                          <td className="px-2 py-1.5 text-right font-numeric">{row.data.salePrice ?? 0}</td>
+                          <td className="px-2 py-1.5 text-right font-numeric">{row.data.stockQuantity ?? 0}</td>
+                          <td className="px-2 py-1.5">
+                            {row.valid ? (
+                              <span className="text-emerald-600 dark:text-emerald-400 font-medium">{isRTL ? 'صالح' : 'OK'}</span>
+                            ) : (
+                              <span className="text-red-600 dark:text-red-400 font-medium">{row.errors.join(' • ')}</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                {totalImportOpeningValue > 0 && (
+                  <label className={`flex items-center gap-2 p-2.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-xs text-amber-900 dark:text-amber-200 cursor-pointer ${isRTL ? 'flex-row-reverse text-right' : ''}`}>
+                    <input
+                      type="checkbox"
+                      checked={importPostOpeningJournal}
+                      onChange={e => setImportPostOpeningJournal(e.target.checked)}
+                    />
+                    <span>
+                      {isRTL
+                        ? `أوافق على ترحيل قيمة المخزون الافتتاحي (${totalImportOpeningValue.toFixed(2)} ${currency}) إلى حساب رأس المال الافتتاحي`
+                        : `I confirm posting opening inventory value of ${totalImportOpeningValue.toFixed(2)} ${currency} to Owner Equity`}
+                    </span>
+                  </label>
+                )}
+              </div>
             )}
             <div className={`flex gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
-              <button onClick={confirmImport} disabled={importRows.length === 0} className="flex-1 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-40">{t('common.import')}</button>
-              <button onClick={() => { setImportRows([]); setImportModal(false); }} className="flex-1 py-2 border border-border rounded-lg text-sm text-muted-foreground hover:bg-accent">{t('common.cancel')}</button>
+              <button
+                onClick={confirmImport}
+                disabled={validImportRows.length === 0 || (totalImportOpeningValue > 0 && !importPostOpeningJournal)}
+                className="flex-1 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-40"
+              >
+                {t('common.import')} ({validImportRows.length})
+              </button>
+              <button onClick={() => { setImportRows([]); setImportPostOpeningJournal(false); setImportModal(false); }} className="flex-1 py-2 border border-border rounded-lg text-sm text-muted-foreground hover:bg-accent">{t('common.cancel')}</button>
             </div>
           </div>
         </div>

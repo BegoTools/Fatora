@@ -152,9 +152,36 @@ export function Reports() {
   const selectedReport = (): PrintableReport => {
     const common = { subtitle: `${dateFrom} — ${dateTo}`, direction: isRTL ? 'rtl' as const : 'ltr' as const };
     const amount = `${t('common.amount')} (${state.data.company.currencySymbol})`;
-    if (reportType === 'sales') return { ...common, title: t('reports.salesSummary'),
-      columns: [t('sales.invoiceNumber'), t('common.customer'), t('common.date'), t('common.total'), t('common.paid'), t('common.remaining')],
-      rows: filteredSales.map(inv => [inv.invoiceNumber, inv.customerName, inv.createdAt.slice(0, 10), inv.total, inv.paid, inv.remaining]) };
+    if (reportType === 'sales') {
+      const salesRows = filteredSales.map(inv => {
+        const vat = round2(inv.taxAmount || 0);
+        const net = round2(inv.total - vat);
+        return [inv.invoiceNumber, inv.customerName, (inv.postedAt || inv.createdAt).slice(0, 10), net, vat, inv.total, inv.paid, inv.remaining];
+      });
+      const totNet = round2(salesRows.reduce((s, r) => s + Number(r[3] || 0), 0));
+      const totVat = round2(salesRows.reduce((s, r) => s + Number(r[4] || 0), 0));
+      const totTotal = round2(salesRows.reduce((s, r) => s + Number(r[5] || 0), 0));
+      const totPaid = round2(salesRows.reduce((s, r) => s + Number(r[6] || 0), 0));
+      const totRem = round2(salesRows.reduce((s, r) => s + Number(r[7] || 0), 0));
+      return {
+        ...common,
+        title: `${t('reports.salesSummary')} ${isRTL ? '(صافي بدون ضريبة للإيراد)' : '(Revenue excl. VAT)'}`,
+        columns: [
+          t('sales.invoiceNumber'),
+          t('common.customer'),
+          t('common.date'),
+          isRTL ? 'الصافي (بدون ضريبة)' : 'Net (Excl. VAT)',
+          isRTL ? 'الضريبة (VAT)' : 'VAT',
+          t('common.total'),
+          t('common.paid'),
+          t('common.remaining'),
+        ],
+        rows: [
+          ...salesRows,
+          [t('common.total'), '', '', totNet, totVat, totTotal, totPaid, totRem],
+        ],
+      };
+    }
     if (reportType === 'inventory') return { ...common, title: t('reports.stockReport'),
       columns: [t('common.name'), t('common.quantity'), t('inventory.fields.purchasePrice'), t('inventory.fields.salePrice'), t('common.inventoryValue')],
       rows: items.map(item => [isRTL ? item.nameAr || item.name : item.name, item.stockQuantity, item.averageCost ?? item.purchasePrice, item.salePrice, Math.round((item.averageCost ?? item.purchasePrice) * item.stockQuantity * 100) / 100]) };
@@ -269,7 +296,7 @@ export function Reports() {
             <Download size={14} /> Excel
           </button>
           <button onClick={exportPdf} disabled={!validRange} className="flex items-center gap-1.5 px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm hover:bg-primary/90">
-            <Download size={14} /> PDF
+            <Download size={14} /> {isRTL ? 'طباعة / PDF' : 'Print / PDF'}
           </button>
         </div>
       </div>
@@ -282,7 +309,7 @@ export function Reports() {
           {/* Summary */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="bg-card rounded-xl border border-border p-5">
-              <p className="text-xs text-muted-foreground uppercase">{t('reports.salesSummary')}</p>
+              <p className="text-xs text-muted-foreground uppercase">{t('reports.salesSummary')} {isRTL ? '(صافي بدون ضريبة)' : '(Net, excl. VAT)'}</p>
               <p className="text-2xl font-bold text-emerald-600 dark:text-emerald-400 font-mono mt-1">{formatCurrency(incomeStatement.totalSalesRevenue)}</p>
               <p className="text-xs text-muted-foreground mt-1">{filteredSales.length} {t('sales.invoices')}</p>
             </div>
@@ -294,7 +321,12 @@ export function Reports() {
             <div className="bg-card rounded-xl border border-border p-5">
               <p className="text-xs text-muted-foreground uppercase">{t('common.profit')}</p>
               <p className="text-2xl font-bold text-amber-600 dark:text-amber-400 font-mono mt-1">{formatCurrency(incomeStatement.grossProfit)}</p>
-              <p className="text-xs text-muted-foreground mt-1">{t('common.margin')}</p>
+              <p className="text-xs text-muted-foreground mt-1 font-mono">
+                {incomeStatement.totalSalesRevenue > 0
+                  ? `${((incomeStatement.grossProfit / incomeStatement.totalSalesRevenue) * 100).toFixed(1)}% `
+                  : '0.0% '}
+                {t('common.margin')}
+              </p>
             </div>
           </div>
 

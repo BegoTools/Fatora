@@ -97,7 +97,90 @@ export function getInvoiceEffectiveRemaining(
   invoice: Pick<SaleInvoice | PurchaseInvoice, 'id' | 'total' | 'paid'> & { previousBalance?: number },
 ): number {
   const due = invoice.total;
-  return round2(Math.max(0, due - invoice.paid - getInvoiceVoucherAllocated(state, invoice.id)));
+  const allocated = getInvoiceVoucherAllocated(state, invoice.id);
+  const returnCredits = round2(
+    (state.returns || [])
+      .filter(r => r.originalInvoiceId === invoice.id)
+      .reduce((sum, r) => sum + Math.max(0, round2((r.total || 0) - (r.refund || 0))), 0),
+  );
+  const exchangeCredits = round2(
+    (state.exchanges || [])
+      .filter(ex => ex.originalInvoiceId === invoice.id)
+      .reduce((sum, ex) => sum + Math.max(0, round2(-((ex.priceDifference || 0) - (ex.paid || 0)))), 0),
+  );
+  return round2(Math.max(0, due - invoice.paid - allocated - returnCredits - exchangeCredits));
+}
+
+export function postEquityVoucher(
+  state: AppState,
+  params: {
+    kind: 'owner_capital' | 'owner_drawing';
+    accountId: string;
+    amount: number;
+    referenceNumber: string;
+    description: string;
+    createdBy: string;
+    date?: string;
+  },
+): { updatedState: AppState; transaction: Transaction; journalId: string } {
+  const amount = requirePositive(params.amount);
+  const referenceNumber = requireUniqueReference(state, params.referenceNumber);
+  const account = requireOpenAccount(state, params.accountId);
+  if (params.kind === 'owner_drawing' && account.balance + EPSILON < amount) {
+    throw new Error('Insufficient treasury balance for owner drawing.');
+  }
+
+  const timestamp = now();
+  const date = params.date || timestamp.slice(0, 10);
+  const isCapital = params.kind === 'owner_capital';
+  const category = isCapital ? 'Owner Capital' : 'Owner Drawing';
+  const label = isCapital ? 'Owner Capital Contribution' : 'Owner Drawing';
+
+  const transaction: Transaction = {
+    id: generateId('tr'),
+    accountId: account.id,
+    accountName: account.name,
+    type: isCapital ? 'opening_balance' : 'drawing',
+    amount,
+    description: `${label}: ${params.description.trim() || category}`,
+    referenceNumber,
+    category,
+    date,
+    createdAt: timestamp,
+    createdBy: params.createdBy,
+    ...(account.branchId ? { branchId: account.branchId } : {}),
+  };
+
+  const journal = postJournalEntry(state, {
+    sourceType: 'manual',
+    sourceId: referenceNumber,
+    description: `${label} ${referenceNumber}: ${params.description.trim() || account.name}`,
+    date,
+    createdBy: params.createdBy,
+    lines: isCapital
+      ? [
+          { accountId: account.id, accountName: account.name, accountNameAr: account.nameAr, debit: amount, credit: 0, memo: referenceNumber },
+          { accountId: 'acc-capital-equity', accountName: 'Owner Equity', accountNameAr: 'رأس المال', debit: 0, credit: amount, memo: referenceNumber },
+        ]
+      : [
+          { accountId: 'acc-capital-equity', accountName: 'Owner Equity', accountNameAr: 'رأس المال', debit: amount, credit: 0, memo: referenceNumber },
+          { accountId: account.id, accountName: account.name, accountNameAr: account.nameAr, debit: 0, credit: amount, memo: referenceNumber },
+        ],
+  });
+
+  let updatedState: AppState = { ...journal.updatedState, transactions: [...state.transactions, transaction] };
+  updatedState = updateAccountBalance(updatedState, account.id, isCapital ? amount : -amount);
+  updatedState = appendAudit(updatedState, {
+    id: generateId('audit'),
+    action: isCapital ? 'treasury.equity.capital' : 'treasury.equity.drawing',
+    entityType: 'TreasuryVoucher',
+    entityId: transaction.id,
+    description: `[${referenceNumber}] ${label} ${amount} via ${account.name}`,
+    after: JSON.stringify({ transactionId: transaction.id, journalId: journal.entry.id, accountId: account.id }),
+    createdAt: timestamp,
+    createdBy: params.createdBy,
+  });
+  return { updatedState, transaction, journalId: journal.entry.id };
 }
 
 export function postPartyVoucher(

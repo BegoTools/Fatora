@@ -6,13 +6,17 @@ const migration = resolve(root, 'supabase/migrations/20260901214042_branches_rls
 const verification = resolve(root, 'supabase/tests/verify_branches_rls_audit.sql');
 const phase1Migration = resolve(root, 'supabase/migrations/20261202020000_phase1_updates_and_support.sql');
 const phase1Verification = resolve(root, 'supabase/tests/verify_phase1_updates_support.sql');
+const h1Migration = resolve(root, 'supabase/migrations/20261207000000_h1_team_data_rbac_and_rpcs.sql');
+const h1Verification = resolve(root, 'supabase/tests/verify_h1_team_data_rbac.sql');
 const client = resolve(root, 'src/services/supabase.ts');
 
-const [migrationSql, verificationSql, phase1MigrationSql, phase1VerificationSql, clientSource] = await Promise.all([
+const [migrationSql, verificationSql, phase1MigrationSql, phase1VerificationSql, h1MigrationSql, h1VerificationSql, clientSource] = await Promise.all([
   readFile(migration, 'utf8'),
   readFile(verification, 'utf8'),
   readFile(phase1Migration, 'utf8'),
   readFile(phase1Verification, 'utf8'),
+  readFile(h1Migration, 'utf8'),
+  readFile(h1Verification, 'utf8'),
   readFile(client, 'utf8'),
 ]);
 
@@ -70,4 +74,25 @@ if (!/rollback;/i.test(phase1VerificationSql) || !/aclexplode\(coalesce\(p\.proa
   throw new Error('Phase 1 SQL verification must be transactional and inspect PUBLIC execution');
 }
 
-console.log('Supabase A4 + Phase 1 static security verification passed.');
+const h1Requirements = [
+  ['admin-only team_data select', /create policy "Administrators can view raw team data"[\s\S]*?is_team_administrator/i],
+  ['admin-only team_data update', /create policy "Administrators can update raw team data"[\s\S]*?is_team_administrator/i],
+  ['get_scoped_team_data rpc', /create or replace function public\.get_scoped_team_data\(\)/i],
+  ['get_team_data_version rpc', /create or replace function public\.get_team_data_version\(\)/i],
+  ['save_scoped_team_data rpc', /create or replace function public\.save_scoped_team_data/i],
+  ['redact item costs', /create or replace function private\.redact_item_costs/i],
+  ['public revocation', /revoke all on function public\.save_scoped_team_data\(jsonb, bigint\) from public, anon/i],
+];
+
+for (const [label, pattern] of h1Requirements) {
+  if (!pattern.test(h1MigrationSql)) throw new Error(`Missing H1 ${label}`);
+}
+
+if (/user_metadata/i.test(h1MigrationSql)) {
+  throw new Error('H1 migration must not use user_metadata for authorization');
+}
+if (!/rollback;/i.test(h1VerificationSql) || !/aclexplode\(coalesce\(p\.proacl/i.test(h1VerificationSql)) {
+  throw new Error('H1 SQL verification must be transactional and inspect PUBLIC execution');
+}
+
+console.log('Supabase A4 + Phase 1 + H1 static security verification passed.');

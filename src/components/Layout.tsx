@@ -13,10 +13,12 @@ import { useLicense } from '@/context/LicenseContext';
 import { useUpdates } from '@/context/UpdateContext';
 import {
   getSyncStatus,
+  inspectTenantSyncConflict,
   pullLatestFromCloud,
   resolveTenantSyncConflict,
   type SyncStatus,
 } from '@/db/fileStore';
+import type { SyncConflictSummary } from '@/services/saleReplay';
 import type { ModuleId } from '@/types';
 import { Toaster } from './ui/sonner';
 import { toast } from 'sonner';
@@ -73,6 +75,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const [darkMode, setDarkMode] = useState(false);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(() => getSyncStatus());
   const [syncConflictModalOpen, setSyncConflictModalOpen] = useState(false);
+  const [conflictSummary, setConflictSummary] = useState<SyncConflictSummary | null>(null);
   const [resolvingConflict, setResolvingConflict] = useState(false);
   const [manualPulling, setManualPulling] = useState(false);
   const notificationsRef = useRef<HTMLDivElement>(null);
@@ -209,7 +212,19 @@ export function Layout({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const handleResolveConflict = async (strategy: 'accept_cloud' | 'keep_local') => {
+  useEffect(() => {
+    if (!syncConflictModalOpen) {
+      setConflictSummary(null);
+      return;
+    }
+    let active = true;
+    void inspectTenantSyncConflict().then(summary => {
+      if (active) setConflictSummary(summary);
+    });
+    return () => { active = false; };
+  }, [syncConflictModalOpen]);
+
+  const handleResolveConflict = async (strategy: 'accept_cloud' | 'keep_local' | 'merge_local_sales') => {
     if (resolvingConflict) return;
     setResolvingConflict(true);
     try {
@@ -217,11 +232,19 @@ export function Layout({ children }: { children: React.ReactNode }) {
       if (res.ok) {
         setSyncConflictModalOpen(false);
         setSyncStatus(getSyncStatus());
-        toast.success(
-          strategy === 'accept_cloud'
-            ? (isRTL ? 'تم اعتماد بيانات السحابة وتحديث الجهاز بنجاح.' : 'Cloud data applied to this device.')
-            : (isRTL ? 'تم إرسال بيانات هذا الجهاز إلى السحابة بنجاح.' : 'Local device data pushed to cloud.'),
-        );
+        if (strategy === 'merge_local_sales') {
+          toast.success(
+            isRTL
+              ? `تمت إعادة ترحيل ${res.mergedCount ?? 0} عملية محلية فوق بيانات السحابة بأرقام متسلسلة جديدة.`
+              : `Re-posted ${res.mergedCount ?? 0} local transaction(s) onto cloud data with new sequential numbers.`,
+          );
+        } else {
+          toast.success(
+            strategy === 'accept_cloud'
+              ? (isRTL ? 'تم اعتماد بيانات السحابة وتحديث الجهاز بنجاح.' : 'Cloud data applied to this device.')
+              : (isRTL ? 'تم إرسال بيانات هذا الجهاز إلى السحابة بنجاح.' : 'Local device data pushed to cloud.'),
+          );
+        }
       } else {
         toast.error(res.error || (isRTL ? 'تعذّر حل تعارض المزامنة.' : 'Failed to resolve sync conflict.'));
       }
@@ -247,7 +270,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
       )}
 
       <aside
-        className={`fixed top-0 ${isRTL ? 'right-0' : 'left-0'} h-screen bg-tertiary text-tertiary-foreground z-50 transition-all duration-300 flex flex-col
+        className={`fixed top-0 ${isRTL ? 'right-0' : 'left-0'} h-screen bg-tertiary text-tertiary-foreground z-50 transition-all duration-300 flex flex-col overflow-y-auto custom-scrollbar
           ${sidebarCollapsed ? 'w-[72px]' : 'w-[280px]'}
           ${mobileMenuOpen ? 'translate-x-0' : ''}
           ${isRTL && !mobileMenuOpen ? 'translate-x-full md:translate-x-0' : ''}
@@ -666,36 +689,63 @@ export function Layout({ children }: { children: React.ReactNode }) {
                     ? 'توجد تغييرات محلية على هذا الجهاز لم تُرفع بعد، بينما تم تحديث بيانات الشركة على السحابة من جهاز آخر.'
                     : 'This device has unsynced local changes, while newer company data exists on the cloud from another device.'}
                 </p>
+                {conflictSummary && (conflictSummary.unsyncedSalesCount > 0 || conflictSummary.unsyncedReturnsCount > 0 || conflictSummary.unsyncedExchangesCount > 0) && (
+                  <div className="rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 p-3 text-xs text-amber-900 dark:text-amber-200 space-y-1">
+                    <p className="font-semibold">
+                      {isRTL
+                        ? `عمليات محلية غير مرفوعة: ${conflictSummary.unsyncedSalesCount} فاتورة بيع (${conflictSummary.unsyncedSalesTotal.toFixed(2)})`
+                        : `Unsynced local entries: ${conflictSummary.unsyncedSalesCount} sale(s) totaling ${conflictSummary.unsyncedSalesTotal.toFixed(2)}`}
+                    </p>
+                    {conflictSummary.unsyncedSalesNumbers.length > 0 && (
+                      <p className="font-mono text-[11px] opacity-85">
+                        {conflictSummary.unsyncedSalesNumbers.slice(0, 6).join(', ')}
+                        {conflictSummary.unsyncedSalesNumbers.length > 6 ? ' ...' : ''}
+                      </p>
+                    )}
+                  </div>
+                )}
                 <p className="text-xs text-foreground font-medium">
                   {isRTL
-                    ? 'اختر النسخة التي تريد اعتمادها:'
-                    : 'Choose which version to keep:'}
+                    ? 'اختر طريقة الحل:'
+                    : 'Choose how to resolve:'}
                 </p>
               </div>
               <div className="p-4 border-t border-border flex flex-col gap-2">
                 <button
                   type="button"
                   disabled={resolvingConflict}
-                  onClick={() => void handleResolveConflict('accept_cloud')}
-                  className="w-full px-4 py-2.5 rounded-xl bg-primary text-primary-foreground text-sm font-semibold hover:bg-primary/90 disabled:opacity-50 flex items-center justify-center gap-2"
+                  onClick={() => void handleResolveConflict('merge_local_sales')}
+                  className="w-full px-4 py-2.5 rounded-xl bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 disabled:opacity-50 flex items-center justify-center gap-2"
                 >
                   <RefreshCw size={16} className={resolvingConflict ? 'animate-spin' : ''} />
                   <span>
                     {isRTL
-                      ? 'اعتماد بيانات السحابة (تحديث من الأجهزة الأخرى)'
-                      : 'Accept Cloud Data (Update from other devices)'}
+                      ? 'إعادة ترحيل مبيعاتي فوق بيانات السحابة بأرقام جديدة (موصى به)'
+                      : 'Re-post My Sales on Cloud Data with New Numbers (Recommended)'}
                   </span>
                 </button>
                 <button
                   type="button"
                   disabled={resolvingConflict}
-                  onClick={() => void handleResolveConflict('keep_local')}
-                  className="w-full px-4 py-2.5 rounded-xl border border-border text-sm font-medium text-foreground hover:bg-accent disabled:opacity-50"
+                  onClick={() => void handleResolveConflict('accept_cloud')}
+                  className="w-full px-4 py-2.5 rounded-xl border border-rose-300 text-rose-700 dark:text-rose-300 text-sm font-medium hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-50"
                 >
                   {isRTL
-                    ? 'إرسال بيانات هذا الجهاز للسحابة'
-                    : 'Push This Device Data to Cloud'}
+                    ? 'اعتماد بيانات السحابة فقط (سيتجاهل العمليات المحلية غير المرفوعة)'
+                    : 'Accept Cloud Only (Discards unsynced local changes)'}
                 </button>
+                {(user?.role === 'owner' || user?.role === 'admin') && (
+                  <button
+                    type="button"
+                    disabled={resolvingConflict}
+                    onClick={() => void handleResolveConflict('keep_local')}
+                    className="w-full px-4 py-2.5 rounded-xl border border-border text-sm font-medium text-foreground hover:bg-accent disabled:opacity-50"
+                  >
+                    {isRTL
+                      ? 'فرض إرسال بيانات هذا الجهاز واستبدال السحابة (للمالك فقط)'
+                      : 'Overwrite Cloud with This Device Data (Owner Only)'}
+                  </button>
+                )}
               </div>
             </div>
           </div>

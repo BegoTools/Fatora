@@ -13,7 +13,7 @@ type Selection = { startRow: number; startColumn: number; endRow: number; endCol
 type PendingTemplateImport = { source: 'Excel' | 'PDF' | 'Vision'; name: string; layout: InvoiceSpreadsheetLayout };
 type CopiedCell = Pick<InvoiceSheetCell, 'value' | 'imageData' | 'imageAlt' | 'qrValue' | 'style' | 'rowSpan' | 'columnSpan'> & { rowOffset: number; columnOffset: number };
 const normalise = (selection: Selection) => ({ startRow: Math.min(selection.startRow, selection.endRow), endRow: Math.max(selection.startRow, selection.endRow), startColumn: Math.min(selection.startColumn, selection.endColumn), endColumn: Math.max(selection.startColumn, selection.endColumn) });
-const sampleValues: Record<string, string> = { '{{company.name}}': 'اسم الشركة', '{{company.logo}}': 'Logo', '{{company.phone}}': '01000000000', '{{company.email}}': 'email@example.com', '{{company.address}}': 'عنوان الشركة', '{{invoice.number}}': 'INV-00001', '{{invoice.dateTime}}': new Date().toLocaleString('ar-EG'), '{{customer.name}}': 'اسم العميل', '{{owner.name1}}': 'اسم المالك الأول', '{{owner.name2}}': 'اسم المالك الثاني', '{{seller.name}}': 'البائع', '{{management.name}}': 'الإدارة', '{{invoice.total}}': '1,250.00 ج.م', '{{customer.balance}}': '150.00 ج.م', '{{invoice.paid}}': '500.00 ج.م', '{{invoice.net}}': '900.00 ج.م', ...Object.fromEntries(Array.from({ length: 15 }, (_, i) => [[`{{item.${i}.code}}`, i < 2 ? `P-${1001 + i}` : ''], [`{{item.${i}.name}}`, i < 2 ? `صنف ${i + 1}` : ''], [`{{item.${i}.qty}}`, i < 2 ? '5' : ''], [`{{item.${i}.price}}`, i < 2 ? '50.00 ج.م' : ''], [`{{item.${i}.total}}`, i < 2 ? '250.00 ج.م' : '']]).flat()) };
+const sampleValues: Record<string, string> = { '{{company.name}}': 'اسم الشركة', '{{company.logo}}': 'Logo', '{{company.phone}}': '01000000000', '{{company.email}}': 'email@example.com', '{{company.address}}': 'عنوان الشركة', '{{company.taxId}}': '123-456-789', '{{invoice.number}}': 'INV-00001', '{{invoice.dateTime}}': new Date().toLocaleString('ar-EG'), '{{customer.name}}': 'اسم العميل', '{{owner.name1}}': 'اسم المالك الأول', '{{owner.name2}}': 'اسم المالك الثاني', '{{seller.name}}': 'البائع', '{{management.name}}': 'الإدارة', '{{invoice.subtotal}}': '1,096.49 ج.م', '{{invoice.discount}}': '0.00 ج.م', '{{invoice.tax}}': '153.51 ج.م', '{{invoice.total}}': '1,250.00 ج.م', '{{customer.balance}}': '150.00 ج.م', '{{invoice.paid}}': '500.00 ج.م', '{{invoice.net}}': '900.00 ج.م', ...Object.fromEntries(Array.from({ length: 15 }, (_, i) => [[`{{item.${i}.code}}`, i < 2 ? `P-${1001 + i}` : ''], [`{{item.${i}.name}}`, i < 2 ? `صنف ${i + 1}` : ''], [`{{item.${i}.qty}}`, i < 2 ? '5' : ''], [`{{item.${i}.price}}`, i < 2 ? '50.00 ج.م' : ''], [`{{item.${i}.discount}}`, i < 2 ? '0.00 ج.م' : ''], [`{{item.${i}.total}}`, i < 2 ? '250.00 ج.م' : '']]).flat()) };
 const tokens = Object.keys(sampleValues);
 const MAX_EXCEL_TEMPLATE_BYTES = 10 * 1024 * 1024;
 const MAX_PDF_TEMPLATE_BYTES = 15 * 1024 * 1024;
@@ -500,26 +500,93 @@ function XLSXColumnName(index: number): string {
   return result;
 }
 
+const EN_PREVIEW_LABELS: Record<string, string> = {
+  'رقم هاتف الشركة': 'Company Phone',
+  'التاريخ والوقت': 'Date & Time',
+  'رقم الفاتورة': 'Invoice #',
+  'رقم الفاتورة:': 'Invoice #:',
+  'البائع:': 'Salesperson:',
+  'الإدارة:': 'Management:',
+  'اسم العميل': 'Customer Name',
+  'العميل:': 'Customer:',
+  'كود المنتج': 'Code',
+  'اسم المنتج': 'Product Name',
+  'الكمية': 'Qty',
+  'السعر': 'Price',
+  'الإجمالي': 'Total',
+  'الإجمالي Total': 'Total',
+  'حساب سابق': 'Previous Balance',
+  'تحت الحساب': 'Paid / Deposit',
+  'الصافي Net': 'Net Balance',
+  'اسم يحدده المالك': 'Owner / Custom',
+};
+
 export function InvoiceSpreadsheetPreview({ sheet, invoice, company, design, isRTL, itemOffset = 0, hideSummary = false }: { sheet: InvoiceSpreadsheetLayout; invoice: NormalizedInvoice; company: CompanySettings; design: InvoiceDesign; isRTL: boolean; itemOffset?: number; hideSummary?: boolean }) {
   const currency = company.currencySymbol || '';
-  const values: Record<string, string> = { '{{company.name}}': isRTL ? company.nameAr || company.name : company.name, '{{company.phone}}': company.phone || '—', '{{company.email}}': company.email || '—', '{{company.address}}': company.address || '—', '{{invoice.number}}': invoice.invoiceNumber, '{{invoice.dateTime}}': new Date(invoice.createdAt).toLocaleString(isRTL ? 'ar-EG' : 'en-US'), '{{customer.name}}': invoice.partyName || '—', '{{owner.name1}}': invoice.ownerName1 || '—', '{{owner.name2}}': invoice.ownerName2 || '—', '{{seller.name}}': invoice.createdBy || '—', '{{management.name}}': design.managementName || '—', '{{invoice.total}}': formatMoney(invoice.total, currency), '{{customer.balance}}': formatMoney(invoice.previousBalance || 0, currency), '{{invoice.paid}}': formatMoney(invoice.downPayment || 0, currency), '{{invoice.net}}': formatMoney(invoice.netAmount ?? invoice.total + (invoice.previousBalance || 0) - (invoice.downPayment || 0), currency) };
+  const values: Record<string, string> = {
+    '{{company.name}}': isRTL ? company.nameAr || company.name : company.name,
+    '{{company.phone}}': company.phone || '—',
+    '{{company.email}}': company.email || '—',
+    '{{company.address}}': company.address || '—',
+    '{{company.taxId}}': company.taxId || '—',
+    '{{invoice.number}}': invoice.invoiceNumber,
+    '{{invoice.dateTime}}': new Date(invoice.createdAt).toLocaleString(isRTL ? 'ar-EG' : 'en-US'),
+    '{{customer.name}}': invoice.partyName || '—',
+    '{{owner.name1}}': invoice.ownerName1 || '',
+    '{{owner.name2}}': invoice.ownerName2 || '',
+    '{{seller.name}}': invoice.createdBy || '—',
+    '{{management.name}}': design.managementName || '—',
+    '{{invoice.subtotal}}': formatMoney(invoice.subtotal || invoice.total, currency),
+    '{{invoice.discount}}': formatMoney(invoice.discount || 0, currency),
+    '{{invoice.tax}}': formatMoney(invoice.taxAmount || 0, currency),
+    '{{invoice.total}}': formatMoney(invoice.total, currency),
+    '{{customer.balance}}': formatMoney(invoice.previousBalance || 0, currency),
+    '{{invoice.paid}}': formatMoney(invoice.downPayment || 0, currency),
+    '{{invoice.net}}': formatMoney(invoice.netAmount ?? invoice.total + (invoice.previousBalance || 0) - (invoice.downPayment || 0), currency),
+  };
 
   // Build dynamic item cell values: {{item.0.code}}, {{item.0.name}}, etc.
   for (let i = 0; i < getInvoiceItemsPerPage(sheet); i++) {
     const item = invoice.items[itemOffset + i];
-    values[`{{item.${i}.code}}`] = item ? item.itemId : '';
+    values[`{{item.${i}.code}}`] = item ? (item.barcode || item.itemId) : '';
     values[`{{item.${i}.name}}`] = item ? item.itemName : '';
     values[`{{item.${i}.qty}}`] = item ? String(item.quantity) : '';
     values[`{{item.${i}.price}}`] = item ? formatMoney(item.unitPrice, currency) : '';
+    values[`{{item.${i}.discount}}`] = item ? formatMoney(item.discount || 0, currency) : '';
     values[`{{item.${i}.total}}`] = item ? formatMoney(item.total, currency) : '';
   }
 
+  const rowItemIndices = new Map<number, number[]>();
+  sheet.cells.forEach(c => {
+    const m = /^\{\{item\.(\d+)\.(?:code|name|qty|price|total|discount)\}\}$/.exec(c.value);
+    if (m) {
+      const list = rowItemIndices.get(c.row) || [];
+      list.push(Number(m[1]));
+      rowItemIndices.set(c.row, list);
+    }
+  });
+  const collapsedRows = new Set<number>();
+  rowItemIndices.forEach((slotIdxs, rowIdx) => {
+    const allEmpty = slotIdxs.every(slotIdx => !invoice.items[itemOffset + slotIdx]);
+    if (allEmpty && slotIdxs.some(slotIdx => slotIdx > 0 || invoice.items.length > 0)) {
+      collapsedRows.add(rowIdx);
+    }
+  });
+
   const columns = sheet.columnWidths.map(width => `${width}px`).join(' ');
-  const rows = sheet.rowHeights.map(height => `${height}px`).join(' ');
-  return <div dir={isRTL ? 'rtl' : 'ltr'} className="invoice-sheet bg-white p-5 text-black" style={{ fontFamily: 'Arial, Tahoma, sans-serif', overflowX: 'auto' }}><div className="grid min-w-max" style={{ gridTemplateColumns: columns, gridTemplateRows: rows }}>{sheet.cells.filter(cell => !hideSummary || !isInvoiceSummaryCell(cell, sheet)).map(cell => {
+  const rows = sheet.rowHeights.map((height, rowIdx) => (collapsedRows.has(rowIdx) ? '0px' : `minmax(${height}px, auto)`)).join(' ');
+  return <div dir={isRTL ? 'rtl' : 'ltr'} className="invoice-sheet bg-white p-5 text-black" style={{ fontFamily: 'Arial, Tahoma, sans-serif', overflowX: 'auto' }}><div className="grid min-w-max" style={{ gridTemplateColumns: columns, gridTemplateRows: rows }}>{sheet.cells.filter(cell => !collapsedRows.has(cell.row)).filter(cell => !hideSummary || !isInvoiceSummaryCell(cell, sheet)).map(cell => {
     const style = cell.style || {};
     const boxStyle = { gridRow: `${cell.row + 1} / span ${cell.rowSpan || 1}`, gridColumn: `${cell.column + 1} / span ${cell.columnSpan || 1}`, display: 'flex', alignItems: style.verticalAlign === 'middle' ? 'center' : style.verticalAlign === 'bottom' ? 'flex-end' : 'flex-start', justifyContent: style.align === 'center' ? 'center' : style.align === 'right' ? 'flex-end' : 'flex-start', fontWeight: style.bold ? 700 : undefined, fontStyle: style.italic ? 'italic' : undefined, fontFamily: style.fontFamily, fontSize: style.fontSize, color: style.color, backgroundColor: style.backgroundColor || '#fff', textAlign: style.align, border: style.border ? `${style.borderWidth || 1}px ${style.borderStyle || 'solid'} #000` : undefined };
-    const content = isSafeCellImage(cell.imageData) ? <img src={cell.imageData} alt={cell.imageAlt || 'صورة الفاتورة'} className="h-full w-full object-contain" /> : cell.value === '{{company.logo}}' ? (design.showLogo && design.logo ? <img src={design.logo} alt="Logo" className="h-full w-full object-contain" /> : <span>Logo</span>) : (values[cell.value] !== undefined ? values[cell.value] : cell.value);
-    return <div key={cell.id} style={boxStyle} className="overflow-hidden px-2 py-1 whitespace-pre-wrap">{content}</div>;
+    const isOwnerPlaceholderLabel =
+      (cell.row === 8 && !invoice.ownerName1 && cell.column === 0 && cell.value === 'اسم يحدده المالك') ||
+      (cell.row === 9 && !invoice.ownerName2 && cell.column === 0 && cell.value === 'اسم يحدده المالك');
+    const resolvedVal = isOwnerPlaceholderLabel
+      ? ''
+      : values[cell.value] !== undefined
+        ? values[cell.value]
+        : (!isRTL && EN_PREVIEW_LABELS[cell.value]) || cell.value;
+    const content = isSafeCellImage(cell.imageData) ? <img src={cell.imageData} alt={cell.imageAlt || 'صورة الفاتورة'} className="h-full w-full object-contain" /> : cell.value === '{{company.logo}}' ? (design.showLogo && design.logo ? <img src={design.logo} alt="Logo" className="h-full w-full object-contain" /> : null) : resolvedVal;
+    return <div key={cell.id} style={boxStyle} className="px-2 py-1 whitespace-normal break-words">{content}</div>;
   })}</div></div>;
 }

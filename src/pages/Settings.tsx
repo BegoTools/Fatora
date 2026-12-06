@@ -6,14 +6,15 @@ import { Save, Upload, Download, RotateCcw, Building2, Globe, Database, Users, S
 import { LicenseSettings } from '@/components/settings/LicenseSettings';
 import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
-import { exportState, importState } from '@/db';
+import { exportState, forceOverwriteTenantState, generateId, parseAndMigrateBackupState } from '@/db';
+import { parseStrictNumber } from '@/lib/validation';
 import { resetCompanyDatabaseAsync } from '@/services/databaseMaintenance';
 import { restoreSignedBackup } from '@/db/backup';
 import { getPlatformAdminStatus } from '@/services/ai/providers';
 import { PlatformAdminAIPanel } from '@/components/settings/PlatformAdminAIPanel';
 import * as authService from '@/services/auth';
 import * as rolesService from '@/services/roles';
-import type { User, UserRole, InvoiceDesign, InvoiceLayoutSettings, InvoiceSectionId, InvoiceCustomField } from '@/types';
+import type { User, UserRole, InvoiceDesign, InvoiceLayoutSettings, InvoiceSectionId, InvoiceCustomField, AuditLogEntry } from '@/types';
 import type { RoleDefinition, RolePermissions, PermissionModule, PermissionAction } from '@/types/permissions';
 import { PERMISSION_MODULES, PERMISSION_ACTIONS, emptyPermissions, normalizePermissions } from '@/types/permissions';
 import { InvoiceSpreadsheetDesigner } from '@/components/invoice/InvoiceSpreadsheetDesigner';
@@ -42,6 +43,9 @@ export function Settings() {
   const [confirmAccountPassword, setConfirmAccountPassword] = useState('');
   const [changingPassword, setChangingPassword] = useState(false);
   const [companyForm, setCompanyForm] = useState({ ...company });
+  const [socialInsuranceInput, setSocialInsuranceInput] = useState(String(company.socialInsuranceRate ?? 8));
+  const [vatRateInput, setVatRateInput] = useState(String(Math.round(((company.vatRate ?? 0.14) * 100) * 100) / 100));
+  const [cashierMaxDiscountInput, setCashierMaxDiscountInput] = useState(String(company.cashierMaxDiscountPercent ?? 10));
   const [designForm, setDesignForm] = useState<InvoiceDesign>(invoiceDesign);
   const [draggedSection, setDraggedSection] = useState<InvoiceSectionId | null>(null);
   const [selectedSection, setSelectedSection] = useState<InvoiceSectionId>('header');
@@ -53,6 +57,8 @@ export function Settings() {
   const [editingUser, setEditingUser] = useState<User | null>(null);
   const [importText, setImportText] = useState('');
   const [showImportModal, setShowImportModal] = useState(false);
+  const [restoreConfirmed, setRestoreConfirmed] = useState(false);
+  const [restoringBackup, setRestoringBackup] = useState(false);
   const [showSectorModal, setShowSectorModal] = useState(false);
   const [showDbMaintenanceModal, setShowDbMaintenanceModal] = useState(false);
   const [showCashAuditModal, setShowCashAuditModal] = useState(false);
@@ -81,12 +87,15 @@ export function Settings() {
     }
   };
 
-  const refreshUsers = () => {
-    void authService.listAccounts().then(setUsers);
+  const [savingUser, setSavingUser] = useState(false);
+
+  const refreshUsers = async () => {
+    const accounts = await authService.listAccounts();
+    setUsers(accounts);
   };
 
   useEffect(() => {
-    refreshUsers();
+    void refreshUsers();
   }, []);
 
   const [isPlatformAdmin, setIsPlatformAdmin] = useState(false);
@@ -106,7 +115,49 @@ export function Settings() {
   }, [currentUser?.id, tab]);
 
   const handleSaveCompany = () => {
-    dispatch({ type: 'UPDATE_COMPANY', payload: companyForm });
+    const socialRes = parseStrictNumber(socialInsuranceInput, { allowNegative: false, max: 100 });
+    if (!socialRes.ok) {
+      toast.error(isRTL ? 'نسبة التأمينات الاجتماعية يجب أن تكون رقمًا بين 0 و 100.' : 'Social insurance rate must be a number between 0 and 100.');
+      return;
+    }
+    const vatRes = parseStrictNumber(vatRateInput, { allowNegative: false, max: 100 });
+    if (!vatRes.ok) {
+      toast.error(isRTL ? 'نسبة ضريبة القيمة المضافة يجب أن تكون رقمًا بين 0 و 100.' : 'Default VAT rate must be a number between 0 and 100.');
+      return;
+    }
+    const maxDiscRes = parseStrictNumber(cashierMaxDiscountInput, { allowNegative: false, max: 100 });
+    if (!maxDiscRes.ok) {
+      toast.error(isRTL ? 'الحد الأقصى لخصم الكاشير يجب أن يكون رقمًا بين 0 و 100.' : 'Cashier max discount must be a number between 0 and 100.');
+      return;
+    }
+
+    const nextCompany = {
+      ...companyForm,
+      socialInsuranceRate: Math.round(socialRes.value * 100) / 100,
+      vatRate: Math.round((vatRes.value / 100) * 10000) / 10000,
+      cashierMaxDiscountPercent: Math.round(maxDiscRes.value * 100) / 100,
+    };
+
+    const currentComparable = {
+      ...company,
+      socialInsuranceRate: company.socialInsuranceRate ?? 8,
+      vatRate: company.vatRate ?? 0.14,
+      cashierMaxDiscountPercent: company.cashierMaxDiscountPercent ?? 10,
+    };
+    const nextComparable = {
+      ...nextCompany,
+      socialInsuranceRate: nextCompany.socialInsuranceRate,
+      vatRate: nextCompany.vatRate,
+      cashierMaxDiscountPercent: nextCompany.cashierMaxDiscountPercent,
+    };
+
+    if (JSON.stringify(currentComparable) === JSON.stringify(nextComparable)) {
+      toast.info(isRTL ? 'لا توجد تغييرات لحفظها.' : 'No changes to save.');
+      return;
+    }
+
+    setCompanyForm(nextCompany);
+    dispatch({ type: 'UPDATE_COMPANY', payload: nextCompany });
     toast.success(t('notifications.saved'));
   };
 
@@ -201,6 +252,9 @@ export function Settings() {
       );
       dispatch({ type: 'SET_STATE', payload: res.state });
       setCompanyForm({ ...res.state.company });
+      setSocialInsuranceInput(String(res.state.company.socialInsuranceRate ?? 8));
+      setVatRateInput(String(Math.round(((res.state.company.vatRate ?? 0.14) * 100) * 100) / 100));
+      setCashierMaxDiscountInput(String(res.state.company.cashierMaxDiscountPercent ?? 10));
       setDesignForm(res.state.invoiceDesign);
       setShowResetToZeroModal(false);
       if (res.cloudSynced) {
@@ -241,27 +295,61 @@ export function Settings() {
 
   const handleImport = async () => {
     if (!canEditSettings) { toast.error(t('settings.errForbidden')); return; }
-    if (readOnly) { toast.warning('التطبيق في وضع القراءة فقط.'); return; }
-    let payload = importText;
-    try {
-      const parsed = JSON.parse(importText);
-      // دعم ملفات .esbak الموقعة (غلاف يحتوي state) — تحقق من التوقيع ثم فك الغلاف
-      if (parsed && typeof parsed === 'object' && (parsed.app === 'fatora-erp' || parsed.app === 'fatora' || parsed.app === 'easy-store-erp') && parsed.signature && parsed.state) {
-        const restored = await restoreSignedBackup(importText);
-        if (!restored.ok) { toast.error(restored.error); return; }
-        payload = JSON.stringify(restored.state);
-      }
-    } catch {
-      toast.error(t('settings.importInvalid'));
+    if (readOnly) { toast.warning(isRTL ? 'التطبيق في وضع القراءة فقط.' : 'Application is in read-only mode.'); return; }
+    if (!restoreConfirmed) {
+      toast.warning(isRTL ? 'يرجى تأكيد فهمك لاستبدال بيانات الشركة بالكامل.' : 'Please confirm you understand all company data will be replaced.');
       return;
     }
-    if (importState(payload)) {
-      toast.success(t('settings.importSuccess'));
+    if (restoringBackup) return;
+    setRestoringBackup(true);
+    try {
+      let payload = importText;
+      try {
+        const parsed = JSON.parse(importText);
+        // دعم ملفات .esbak الموقعة (غلاف يحتوي state) — تحقق من التوقيع ثم فك الغلاف
+        if (parsed && typeof parsed === 'object' && (parsed.app === 'fatora-erp' || parsed.app === 'fatora' || parsed.app === 'easy-store-erp') && parsed.signature && parsed.state) {
+          const restored = await restoreSignedBackup(importText);
+          if (!restored.ok) { toast.error(restored.error); return; }
+          payload = JSON.stringify(restored.state);
+        }
+      } catch {
+        toast.error(t('settings.importInvalid'));
+        return;
+      }
+
+      const migratedState = parseAndMigrateBackupState(payload);
+      if (!migratedState) {
+        toast.error(t('settings.importInvalid'));
+        return;
+      }
+
+      const auditEntry: AuditLogEntry = {
+        id: generateId('audit'),
+        action: 'BACKUP_RESTORE',
+        entityType: 'Company',
+        entityId: migratedState.company?.name || 'company',
+        description: `Restored backup (${migratedState.items.length} items, ${migratedState.salesInvoices.length} sales, ${migratedState.customers.length} customers)`,
+        createdAt: new Date().toISOString(),
+        createdBy: currentUser?.name || 'Owner',
+      };
+      migratedState.auditLogs = [...(migratedState.auditLogs || []), auditEntry];
+
+      const forceRes = await forceOverwriteTenantState(migratedState);
+      if (!forceRes.ok) {
+        toast.error(forceRes.error || t('settings.importInvalid'));
+        return;
+      }
+      toast.success(
+        isRTL
+          ? `تمت استعادة النسخة (${migratedState.items.length} صنف، ${migratedState.salesInvoices.length} فاتورة)${forceRes.cloudSynced ? ' ومزامنتها سحابيًا' : ''}.`
+          : `Backup restored (${migratedState.items.length} items, ${migratedState.salesInvoices.length} invoices)${forceRes.cloudSynced ? ' and synced to cloud' : ''}.`,
+      );
       setShowImportModal(false);
       setImportText('');
+      setRestoreConfirmed(false);
       setTimeout(() => window.location.reload(), 300);
-    } else {
-      toast.error(t('settings.importInvalid'));
+    } finally {
+      setRestoringBackup(false);
     }
   };
 
@@ -291,32 +379,50 @@ export function Settings() {
   };
 
   const handleSaveUser = async () => {
+    if (savingUser) return;
     setUserError('');
-    if (!userForm.name || !userForm.email) return;
+    if (!userForm.name?.trim() || !userForm.email?.trim()) {
+      setUserError(t('settings.errInvalidFields'));
+      return;
+    }
     const mapError = (error?: string) =>
       error === 'email_exists' ? t('settings.errEmailExists')
         : error === 'weak_password' ? t('settings.errWeakPassword')
           : error === 'owner_protected' ? t('settings.errOwnerProtected')
             : error === 'forbidden' ? t('settings.errForbidden')
-            : t('settings.errInvalidFields');
-    if (editingUser) {
-      const res = await authService.updateAccount(editingUser.id, {
-        name: userForm.name,
-        role: userForm.role as UserRole,
-        isActive: userForm.isActive,
-      });
-      if (!res.ok) { setUserError(mapError(res.error)); return; }
-    } else {
-      const res = await authService.adminCreateAccount(
-        userForm.name, userForm.email, userPassword, userForm.role as UserRole,
-      );
-      if (!res.ok) { setUserError(mapError(res.error)); return; }
+              : t('settings.errInvalidFields');
+    setSavingUser(true);
+    try {
+      if (editingUser) {
+        const res = await authService.updateAccount(editingUser.id, {
+          name: userForm.name.trim(),
+          role: userForm.role as UserRole,
+          isActive: userForm.isActive,
+        });
+        if (!res.ok) { setUserError(mapError(res.error)); return; }
+        setUsers(prev => prev.map(u => u.id === editingUser.id
+          ? { ...u, name: userForm.name!.trim(), role: (userForm.role as UserRole) || u.role, isActive: Boolean(userForm.isActive) }
+          : u));
+      } else {
+        const res = await authService.adminCreateAccount(
+          userForm.name.trim(), userForm.email.trim(), userPassword, userForm.role as UserRole,
+        );
+        if (!res.ok) { setUserError(mapError(res.error)); return; }
+        if (res.user) {
+          setUsers(prev => [...prev, res.user!]);
+        }
+      }
+      setShowUserModal(false);
+      setEditingUser(null);
+      setUserForm({ name: '', email: '', role: 'cashier', isActive: true });
+      setUserPassword('');
+      toast.success(t('notifications.saved'));
+      await refreshUsers();
+    } catch (err) {
+      setUserError(err instanceof Error ? err.message : t('settings.errInvalidFields'));
+    } finally {
+      setSavingUser(false);
     }
-    setShowUserModal(false);
-    setEditingUser(null);
-    setUserForm({ name: '', email: '', role: 'cashier', isActive: true });
-    setUserPassword('');
-    refreshUsers();
   };
 
   const handleDeleteUser = async (u: User) => {
@@ -460,7 +566,27 @@ export function Settings() {
               <div><label className="block text-xs font-medium text-muted-foreground mb-1">{t('settings.commercialRegistration')}</label><input value={companyForm.commercialRegistration} onChange={e => setCompanyForm({ ...companyForm, commercialRegistration: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary" /></div>
               <div>
                 <label className="block text-xs font-medium text-muted-foreground mb-1">{isRTL ? 'نسبة التأمينات الاجتماعية (%)' : 'Social Insurance Rate (%)'}</label>
-                <input type="number" min={0} max={100} step={0.1} value={companyForm.socialInsuranceRate ?? 8} onChange={e => setCompanyForm({ ...companyForm, socialInsuranceRate: Math.max(0, Math.min(100, Number(e.target.value) || 0)) })} className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono focus:ring-2 focus:ring-primary" />
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  step={0.1}
+                  value={socialInsuranceInput}
+                  onChange={e => setSocialInsuranceInput(e.target.value)}
+                  className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono focus:ring-2 focus:ring-primary"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-muted-foreground mb-1">{isRTL ? 'الحد الأقصى لخصم الكاشير (%)' : 'Cashier Max Discount (%)'}</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  step={0.5}
+                  value={cashierMaxDiscountInput}
+                  onChange={e => setCashierMaxDiscountInput(e.target.value)}
+                  className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono focus:ring-2 focus:ring-primary"
+                />
               </div>
               <div>
                 <label className="block text-xs font-medium text-muted-foreground mb-1">{isRTL ? 'أساس احتساب العمولة' : 'Commission Calculation Basis'}</label>
@@ -480,8 +606,8 @@ export function Settings() {
                   min={0}
                   max={100}
                   step={0.5}
-                  value={Math.round(((companyForm.vatRate ?? 0.14) * 100) * 100) / 100}
-                  onChange={e => setCompanyForm({ ...companyForm, vatRate: Math.max(0, Math.min(1, (Number(e.target.value) || 0) / 100)) })}
+                  value={vatRateInput}
+                  onChange={e => setVatRateInput(e.target.value)}
                   className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono focus:ring-2 focus:ring-primary"
                 />
               </div>
@@ -804,14 +930,14 @@ export function Settings() {
                 <thead><tr className="bg-muted/50">
                   <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.name')}</th>
                     <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.email')}</th>
-                    <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{t('hr.employeeName')}</th>
+                    <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{t('settings.linkedEmployee')}</th>
                     <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.role')}</th>
                   <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.status')}</th>
                   <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.actions')}</th>
                 </tr></thead>
                 <tbody className="divide-y divide-border">
                   {users.length === 0 && (
-                    <tr><td colSpan={5} className="px-4 py-8 text-center text-sm text-muted-foreground">{isRTL ? 'لا يوجد مستخدمون' : 'No users yet'}</td></tr>
+                    <tr><td colSpan={6} className="px-4 py-8 text-center text-sm text-muted-foreground">{isRTL ? 'لا يوجد مستخدمون' : 'No users yet'}</td></tr>
                   )}
                   {users.map(u => (
                     <tr key={u.id} className="hover:bg-muted/50 transition-colors">
@@ -825,7 +951,7 @@ export function Settings() {
                           const emp = employees.find(e => e.userId === u.id);
                           return emp
                             ? <span className="text-xs font-medium text-foreground">{isRTL ? emp.nameAr : emp.name}</span>
-                            : <span className="text-xs text-muted-foreground/60">{t('hr.noAccount')}</span>;
+                            : <span className="text-xs text-muted-foreground/60">{t('settings.unlinkedEmployee')}</span>;
                         })()}
                       </td>
                       <td className="px-4 py-3"><span className="text-xs px-2 py-0.5 rounded-full bg-primary/10 text-primary">{roleLabel(u.role)}</span></td>
@@ -933,26 +1059,30 @@ export function Settings() {
           <div className="bg-card rounded-xl border border-border p-6">
             <h3 className="text-lg font-semibold text-foreground mb-2 flex items-center gap-2">
               <Store size={18} className="text-indigo-600" />
-              <span>تهيئة قطاع النشاط التجاري (Vertical Templates)</span>
+              <span>{isRTL ? 'تهيئة قطاع النشاط التجاري (Vertical Templates)' : 'Business Sector Configuration'}</span>
             </h3>
             <p className="text-xs text-muted-foreground mb-4">
-              تخصيص الحقول والتنبهات والواجهة تلقائيًا حسب قطاع عملك (ملابس، سوبرماركت، صيانة، إلكترونيات...)
+              {isRTL
+                ? 'تخصيص الحقول والتنبيهات والواجهة تلقائيًا حسب قطاع عملك (ملابس، سوبرماركت، صيانة، إلكترونيات...)'
+                : 'Customize fields, alerts, and UI workflows to match your store sector (clothing, supermarket, repair, electronics...).'}
             </p>
             <button onClick={() => setShowSectorModal(true)} className="flex items-center gap-2 px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm font-medium hover:bg-indigo-700">
-              <Store size={16} /> اختيار وتخصيص القطاع
+              <Store size={16} /> {isRTL ? 'اختيار وتخصيص القطاع' : 'Configure Sector'}
             </button>
           </div>
 
           <div className="bg-card rounded-xl border border-border p-6">
             <h3 className="text-lg font-semibold text-foreground mb-2 flex items-center gap-2">
               <DollarSign size={18} className="text-emerald-600" />
-              <span>جرد ومطابقة الخزينة والنقدية</span>
+              <span>{isRTL ? 'جرد ومطابقة الخزينة والنقدية' : 'Cash Drawer Audit & Reconciliation'}</span>
             </h3>
             <p className="text-xs text-muted-foreground mb-4">
-              مقارنة النقدية الفعلية بالدفتري وتسوية العجز أو الزيادة آليًا عبر قيد اليومية
+              {isRTL
+                ? 'مقارنة النقدية الفعلية بالدفتري وتسوية العجز أو الزيادة آليًا عبر قيد اليومية'
+                : 'Compare counted physical cash against book balance and automatically post variance journal entries.'}
             </p>
             <button onClick={() => setShowCashAuditModal(true)} className="flex items-center gap-2 px-4 py-2 bg-emerald-600 text-white rounded-lg text-sm font-medium hover:bg-emerald-700">
-              <DollarSign size={16} /> فتح شاشة جرد الخزينة
+              <DollarSign size={16} /> {isRTL ? 'فتح شاشة جرد الخزينة' : 'Open Cash Audit'}
             </button>
           </div>
 
@@ -960,13 +1090,15 @@ export function Settings() {
             <div className="bg-card rounded-xl border border-border p-6">
               <h3 className="text-lg font-semibold text-foreground mb-2 flex items-center gap-2">
                 <RefreshCw size={18} className="text-amber-600" />
-                <span>أدوات صيانة قاعدة البيانات والسنة المالية</span>
+                <span>{isRTL ? 'أدوات صيانة قاعدة البيانات والسنة المالية' : 'Database & Fiscal Year Maintenance'}</span>
               </h3>
               <p className="text-xs text-muted-foreground mb-4">
-                مسح الفواتير والحركات لبداية سنة جديدة مع الحفاظ على بطاقات الأصناف والعملاء والموردين
+                {isRTL
+                  ? 'مسح الفواتير والحركات لبداية سنة جديدة مع الحفاظ على بطاقات الأصناف والعملاء والموردين'
+                  : 'Clear transactions for a new fiscal year while preserving items, customers, and suppliers.'}
               </p>
-              <button onClick={() => setShowDbMaintenanceModal(true)} className="flex items-center gap-2 px-4 py-2 border border-amber-600 text-amber-700 rounded-lg text-sm font-medium hover:bg-amber-50">
-                <RefreshCw size={16} /> أدوات الصيانة والتنظيف
+              <button onClick={() => setShowDbMaintenanceModal(true)} className="flex items-center gap-2 px-4 py-2 border border-amber-600 text-amber-700 dark:text-amber-400 rounded-lg text-sm font-medium hover:bg-amber-50 dark:hover:bg-amber-950/30">
+                <RefreshCw size={16} /> {isRTL ? 'أدوات الصيانة والتنظيف' : 'Open Maintenance Tools'}
               </button>
             </div>
           )}
@@ -983,7 +1115,7 @@ export function Settings() {
               <div className="bg-card rounded-xl border border-border p-6">
                 <h3 className="text-lg font-semibold text-foreground mb-4">{t('settings.restoreData')}</h3>
                 <p className="text-sm text-muted-foreground mb-4">{t('settings.restoreDesc')}</p>
-                <button onClick={() => setShowImportModal(true)} className="flex items-center gap-2 px-4 py-2 border border-primary text-primary rounded-lg text-sm font-medium hover:bg-primary/10">
+                <button onClick={() => { setRestoreConfirmed(false); setShowImportModal(true); }} className="flex items-center gap-2 px-4 py-2 border border-primary text-primary rounded-lg text-sm font-medium hover:bg-primary/10">
                   <Upload size={16} /> {t('settings.restoreData')}
                 </button>
               </div>
@@ -1055,8 +1187,10 @@ export function Settings() {
               )}
               {userError && <p className="text-xs text-destructive">{userError}</p>}
               <div className={`flex justify-end gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                <button onClick={() => setShowUserModal(false)} className="px-4 py-2 border border-border rounded-lg text-sm text-muted-foreground">{t('common.cancel')}</button>
-                <button onClick={handleSaveUser} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90">{t('common.save')}</button>
+                <button onClick={() => setShowUserModal(false)} disabled={savingUser} className="px-4 py-2 border border-border rounded-lg text-sm text-muted-foreground disabled:opacity-50">{t('common.cancel')}</button>
+                <button onClick={() => void handleSaveUser()} disabled={savingUser} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50">
+                  {savingUser ? (isRTL ? 'جارٍ الحفظ...' : 'Saving...') : t('common.save')}
+                </button>
               </div>
             </div>
           </div>
@@ -1131,9 +1265,21 @@ export function Settings() {
           <div className="bg-card rounded-xl shadow-xl w-full max-w-lg">
             <div className={`p-5 border-b border-border flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
               <h3 className="text-lg font-semibold">{t('settings.restoreData')}</h3>
-              <button onClick={() => setShowImportModal(false)} className="p-1.5 rounded hover:bg-accent"><X size={18} /></button>
+              <button onClick={() => { setShowImportModal(false); setRestoreConfirmed(false); }} className="p-1.5 rounded hover:bg-accent"><X size={18} /></button>
             </div>
             <div className="p-5 space-y-4">
+              <div className="rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 p-3 text-xs text-rose-800 dark:text-rose-200 space-y-1">
+                <p className="font-semibold">
+                  {isRTL
+                    ? 'تحذير: استعادة النسخة الاحتياطية ستستبدل جميع بيانات الشركة الحالية محليًا وعلى السحابة بشكل فوري!'
+                    : 'Warning: Restoring a backup will immediately replace ALL current company data locally and in the cloud!'}
+                </p>
+                <p>
+                  {isRTL
+                    ? 'ملاحظة: حسابات دخول المستخدمين تُدار في نظام المصادقة السحابي وليست ضمن ملف النسخة الاحتياطية.'
+                    : 'Note: User login accounts are stored in cloud authentication and are NOT replaced or included inside the backup JSON.'}
+                </p>
+              </div>
               <div>
                 <label className="block text-xs text-muted-foreground mb-1">{t('settings.chooseFile')}</label>
                 <input
@@ -1147,9 +1293,23 @@ export function Settings() {
                 <label className="block text-xs text-muted-foreground mb-1">{t('settings.pasteBackup')}</label>
                 <textarea value={importText} onChange={e => setImportText(e.target.value)} className="w-full h-32 px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary font-mono text-xs" />
               </div>
+              <label className={`flex items-center gap-2 p-2.5 rounded-lg border border-border bg-muted/30 text-xs text-foreground cursor-pointer ${isRTL ? 'flex-row-reverse text-right' : ''}`}>
+                <input
+                  type="checkbox"
+                  checked={restoreConfirmed}
+                  onChange={e => setRestoreConfirmed(e.target.checked)}
+                />
+                <span>
+                  {isRTL
+                    ? 'أدرك أن هذا الإجراء سيستبدل جميع بيانات الشركة الحالية بالنسخة المختارة.'
+                    : 'I understand this will overwrite all current company data with the selected backup.'}
+                </span>
+              </label>
               <div className={`flex justify-end gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                <button onClick={() => setShowImportModal(false)} className="px-4 py-2 border border-border rounded-lg text-sm text-muted-foreground">{t('common.cancel')}</button>
-                <button onClick={handleImport} disabled={!importText.trim()} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50">{t('settings.restoreData')}</button>
+                <button onClick={() => { setShowImportModal(false); setRestoreConfirmed(false); }} className="px-4 py-2 border border-border rounded-lg text-sm text-muted-foreground">{t('common.cancel')}</button>
+                <button onClick={() => void handleImport()} disabled={!importText.trim() || !restoreConfirmed || restoringBackup} className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-sm font-medium disabled:opacity-50">
+                  {restoringBackup ? (isRTL ? 'جارٍ الاستعادة...' : 'Restoring...') : t('settings.restoreData')}
+                </button>
               </div>
             </div>
           </div>

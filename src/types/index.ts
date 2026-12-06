@@ -24,7 +24,7 @@ export type UserRole = BuiltinRole | (string & {});
 // ============================================================
 // حالات الدفع (Payment Statuses)
 // ============================================================
-export type PaymentStatus = 'paid' | 'partial' | 'unpaid' | 'credit';
+export type PaymentStatus = 'paid' | 'partial' | 'unpaid' | 'credit' | 'returned' | 'partly_returned';
 export type PaymentMethod = 'cash' | 'card' | 'installment' | 'wallet' | 'credit';
 
 /**
@@ -542,6 +542,7 @@ export interface CompanySettings {
   pricesIncludeVat?: boolean; // هل الأسعار شاملة الضريبة افتراضيًا
   socialInsuranceRate?: number; // نسبة التأمينات الاجتماعية (افتراضي 8%)
   commissionBasis?: 'salary' | 'sales'; // أساس احتساب عمولة الموظف
+  cashierMaxDiscountPercent?: number; // الحد الأقصى لنسبة خصم الكاشير (%)
 }
 
 export interface ExtraCharge {

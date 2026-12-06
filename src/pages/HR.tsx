@@ -8,6 +8,8 @@ import { useAuth } from '@/context/AuthContext';
 import { generateId } from '@/db';
 import * as authService from '@/services/auth';
 import { isTreasuryAccountLocked } from '@/services/treasuryControls';
+import { toLocalDateKey } from '@/services/reporting';
+import { isValidEmail, isValidPhone } from '@/lib/validation';
 import { round2 } from '@/lib/money';
 import type { Employee, AttendanceRecord, PayrollRecord, EmployeeAdvance, User, UserRole } from '@/types';
 
@@ -43,15 +45,21 @@ export function HR() {
   const linkedUser = (userId?: string) => users.find(u => u.id === userId);
   const availableUsers = users.filter(u => !employees.some(e => e.userId === u.id && e.id !== editingEmployee?.id));
 
-  const [selectedDate, setSelectedDate] = useState(new Date().toISOString().split('T')[0]);
+  const [selectedDate, setSelectedDate] = useState(() => toLocalDateKey());
+  const [editingAttendance, setEditingAttendance] = useState<AttendanceRecord | null>(null);
   const [selectedMonth, setSelectedMonth] = useState(new Date().getMonth());
   const [selectedYear, setSelectedYear] = useState(new Date().getFullYear());
 
   const formatCurrency = (val: number) => `${val.toLocaleString()} ${state.data.company.currencySymbol}`;
 
   const filteredEmployees = useMemo(() => {
-    if (!searchQuery) return employees;
-    return employees.filter(e => e.name.toLowerCase().includes(searchQuery.toLowerCase()) || e.nameAr.includes(searchQuery));
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return employees;
+    return employees.filter(e =>
+      e.name.toLowerCase().includes(q) ||
+      (e.nameAr || '').toLowerCase().includes(q) ||
+      (e.employeeNumber || '').toLowerCase().includes(q),
+    );
   }, [employees, searchQuery]);
 
   const totalPages = Math.ceil(filteredEmployees.length / itemsPerPage);
@@ -62,14 +70,50 @@ export function HR() {
   const monthNames = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 
   const handleSaveEmployee = () => {
-    if (!employeeForm.name) {
-      toast.error(t('settings.errInvalidFields'));
+    const cleanName = (employeeForm.name || '').trim();
+    const cleanNameAr = (employeeForm.nameAr || '').trim() || cleanName;
+    const cleanEmpNo = (employeeForm.employeeNumber || '').trim();
+    const salary = Number(employeeForm.salary ?? 0);
+    const commissionRate = Number(employeeForm.commissionRate ?? 0);
+
+    if (!cleanName || !cleanEmpNo) {
+      toast.error(isRTL ? 'الاسم والرقم الوظيفي مطلوبان.' : 'Employee name and employee number are required.');
       return;
     }
+    const dupNo = employees.some(e => e.id !== editingEmployee?.id && (e.employeeNumber || '').trim().toLowerCase() === cleanEmpNo.toLowerCase());
+    if (dupNo) {
+      toast.error(isRTL ? 'الرقم الوظيفي مسجل لموظف آخر بالفعل.' : 'Employee number is already assigned to another employee.');
+      return;
+    }
+    if (!Number.isFinite(salary) || salary <= 0) {
+      toast.error(isRTL ? 'الراتب الأساسي يجب أن يكون أكبر من صفر.' : 'Base salary must be greater than zero.');
+      return;
+    }
+    if (!Number.isFinite(commissionRate) || commissionRate < 0 || commissionRate > 100) {
+      toast.error(isRTL ? 'نسبة العمولة يجب أن تكون بين 0 و 100.' : 'Commission rate must be between 0 and 100.');
+      return;
+    }
+    if (!isValidPhone(employeeForm.phone || '')) {
+      toast.error(isRTL ? 'رقم هاتف الموظف غير صالح.' : 'Invalid phone number.');
+      return;
+    }
+    if (!isValidEmail(employeeForm.email || '')) {
+      toast.error(isRTL ? 'البريد الإلكتروني للموظف غير صالح.' : 'Invalid email address.');
+      return;
+    }
+
+    const payload = {
+      ...employeeForm,
+      employeeNumber: cleanEmpNo,
+      name: cleanName,
+      nameAr: cleanNameAr,
+      salary: round2(salary),
+      commissionRate: round2(commissionRate),
+    };
     if (editingEmployee) {
-      dispatch({ type: 'UPDATE_EMPLOYEE', payload: { ...editingEmployee, ...employeeForm } as Employee });
+      dispatch({ type: 'UPDATE_EMPLOYEE', payload: { ...editingEmployee, ...payload } as Employee });
     } else {
-      dispatch({ type: 'ADD_EMPLOYEE', payload: { ...employeeForm, id: generateId('emp'), createdAt: new Date().toISOString() } as Employee });
+      dispatch({ type: 'ADD_EMPLOYEE', payload: { ...payload, id: generateId('emp'), createdAt: new Date().toISOString() } as Employee });
     }
     setShowEmployeeModal(false);
     setEditingEmployee(null);
@@ -145,17 +189,37 @@ export function HR() {
   };
 
   const handleSaveAdvance = () => {
-    if (!advanceForm.employeeId || !advanceForm.amount) return;
-    if (!getActiveUnlockedSafe()) {
+    const amount = Number(advanceForm.amount ?? 0);
+    const repaid = Number(advanceForm.repaidAmount ?? 0);
+    if (!advanceForm.employeeId) {
+      toast.error(isRTL ? 'اختر الموظف أولاً.' : 'Please select an employee.');
+      return;
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      toast.error(isRTL ? 'مبلغ السلفة يجب أن يكون أكبر من صفر.' : 'Advance amount must be greater than zero.');
+      return;
+    }
+    if (!Number.isFinite(repaid) || repaid < 0 || repaid > amount) {
+      toast.error(isRTL ? 'المبلغ المسدد لا يمكن أن يتجاوز إجمالي السلفة أو يكون سالباً.' : 'Repaid amount must be between 0 and advance amount.');
+      return;
+    }
+    const safe = getActiveUnlockedSafe();
+    if (!safe) {
       toast.error(isRTL ? 'الخزينة النشطة غير متاحة أو مغلقة لإغلاق الوردية.' : 'Active safe is unavailable or locked for a closed shift.');
       return;
     }
+    const netOutflow = round2(amount - repaid);
+    if (!editingAdvance && netOutflow > 0 && safe.balance < netOutflow) {
+      toast.error(isRTL ? `رصيد الخزينة (${formatCurrency(safe.balance)}) غير كافٍ لصرف السلفة.` : `Insufficient safe balance (${formatCurrency(safe.balance)}) for this advance.`);
+      return;
+    }
     const emp = employees.find(e => e.id === advanceForm.employeeId);
-    const status = advanceStatusOf(advanceForm as EmployeeAdvance);
+    const normalized = { ...advanceForm, amount: round2(amount), repaidAmount: round2(repaid) } as EmployeeAdvance;
+    const status = advanceStatusOf(normalized);
     if (editingAdvance) {
-      dispatch({ type: 'UPDATE_EMPLOYEE_ADVANCE', payload: { ...editingAdvance, ...advanceForm, employeeName: emp?.name || '', status } as EmployeeAdvance });
+      dispatch({ type: 'UPDATE_EMPLOYEE_ADVANCE', payload: { ...editingAdvance, ...normalized, employeeName: emp?.name || '', status } as EmployeeAdvance });
     } else {
-      const newAdvance = { ...advanceForm, id: generateId('adv'), employeeName: emp?.name || '', status, createdAt: new Date().toISOString() } as EmployeeAdvance;
+      const newAdvance = { ...normalized, id: generateId('adv'), employeeName: emp?.name || '', status, createdAt: new Date().toISOString() } as EmployeeAdvance;
       dispatch({ type: 'ADD_EMPLOYEE_ADVANCE', payload: newAdvance });
     }
     setShowAdvanceModal(false);
@@ -164,18 +228,36 @@ export function HR() {
   };
 
   const handleDeleteAdvance = (id: string) => {
-    if (confirm(t('notifications.confirmDelete'))) dispatch({ type: 'DELETE_EMPLOYEE_ADVANCE', payload: id });
+    if (confirm(t('notifications.confirmDelete'))) {
+      dispatch({ type: 'DELETE_EMPLOYEE_ADVANCE', payload: id });
+      toast.success(isRTL ? 'تم حذف السلفة.' : 'Advance deleted.');
+    }
   };
 
   const handleRepayAdvance = (a: EmployeeAdvance) => {
-    if (!getActiveUnlockedSafe()) {
+    const safe = getActiveUnlockedSafe();
+    if (!safe) {
       toast.error(isRTL ? 'الخزينة النشطة غير متاحة أو مغلقة لإغلاق الوردية.' : 'Active safe is unavailable or locked for a closed shift.');
       return;
     }
+    const remaining = round2(a.amount - (a.repaidAmount || 0));
+    const safeLabel = isRTL ? safe.nameAr : safe.name;
+    const confirmed = window.confirm(
+      isRTL
+        ? `تسجيل سداد سلفة بمبلغ ${formatCurrency(remaining)} إلى ${safeLabel}؟`
+        : `Confirm advance repayment of ${formatCurrency(remaining)} into ${safeLabel}?`,
+    );
+    if (!confirmed) return;
     dispatch({ type: 'UPDATE_EMPLOYEE_ADVANCE', payload: { ...a, repaidAmount: a.amount, status: 'repaid' } as EmployeeAdvance });
+    toast.success(isRTL ? `تم تسجيل سداد السلفة (${formatCurrency(remaining)}).` : `Advance repaid (${formatCurrency(remaining)}).`);
   };
 
   const handleCheckIn = (employeeId: string) => {
+    const today = toLocalDateKey();
+    if (selectedDate > today) {
+      toast.error(isRTL ? 'لا يمكن تسجيل حضور لتاريخ مستقبلي.' : 'Cannot record attendance for a future date.');
+      return;
+    }
     const existing = todayAttendance.find(a => a.employeeId === employeeId);
     if (existing) {
       dispatch({ type: 'UPDATE_ATTENDANCE', payload: { ...existing, checkIn: new Date().toTimeString().substring(0, 5) } });
@@ -188,13 +270,28 @@ export function HR() {
       };
       dispatch({ type: 'ADD_ATTENDANCE', payload: newRecord });
     }
+    toast.success(t('notifications.saved'));
   };
 
   const handleCheckOut = (employeeId: string) => {
     const existing = todayAttendance.find(a => a.employeeId === employeeId);
     if (existing) {
       dispatch({ type: 'UPDATE_ATTENDANCE', payload: { ...existing, checkOut: new Date().toTimeString().substring(0, 5) } });
+      toast.success(t('notifications.saved'));
     }
+  };
+
+  const handleDeleteAttendance = (record: AttendanceRecord) => {
+    if (!window.confirm(t('notifications.confirmDelete'))) return;
+    dispatch({ type: 'DELETE_ATTENDANCE', payload: record.id });
+    toast.success(isRTL ? 'تم حذف سجل الحضور.' : 'Attendance record deleted.');
+  };
+
+  const handleSaveAttendanceEdit = () => {
+    if (!editingAttendance) return;
+    dispatch({ type: 'UPDATE_ATTENDANCE', payload: editingAttendance });
+    setEditingAttendance(null);
+    toast.success(t('notifications.saved'));
   };
 
   const getStatusIcon = (status: string) => {
@@ -275,14 +372,32 @@ export function HR() {
   };
 
   const handlePayPayroll = (pay: PayrollRecord) => {
-    if (!getActiveUnlockedSafe()) {
+    const safe = getActiveUnlockedSafe();
+    if (!safe) {
       toast.error(isRTL ? 'الخزينة النشطة غير متاحة أو مغلقة لإغلاق الوردية.' : 'Active safe is unavailable or locked for a closed shift.');
       return;
     }
+    if (safe.balance < pay.netSalary) {
+      toast.error(
+        isRTL
+          ? `رصيد الخزينة (${formatCurrency(safe.balance)}) غير كافٍ لصرف راتب ${pay.employeeName} (${formatCurrency(pay.netSalary)}).`
+          : `Insufficient safe balance (${formatCurrency(safe.balance)}) to pay ${pay.employeeName} (${formatCurrency(pay.netSalary)}).`,
+      );
+      return;
+    }
+    const safeLabel = isRTL ? safe.nameAr : safe.name;
+    const confirmed = window.confirm(
+      isRTL
+        ? `صرف راتب ${pay.employeeName} بمبلغ ${formatCurrency(pay.netSalary)} من ${safeLabel}؟`
+        : `Pay salary for ${pay.employeeName} of ${formatCurrency(pay.netSalary)} from ${safeLabel}?`,
+    );
+    if (!confirmed) return;
     dispatch({ type: 'UPDATE_PAYROLL', payload: { ...pay, status: 'paid' } });
+    toast.success(isRTL ? `تم صرف راتب ${pay.employeeName} (${formatCurrency(pay.netSalary)}).` : `Paid ${pay.employeeName} (${formatCurrency(pay.netSalary)}).`);
   };
 
   const monthPayroll = payrollRecords.filter(p => p.month === monthNames[selectedMonth] && p.year === selectedYear);
+  const unpaidPayrollTotal = round2(monthPayroll.filter(p => p.status !== 'paid').reduce((s, p) => s + p.netSalary, 0));
 
   return (
     <div className="space-y-4">
@@ -308,7 +423,15 @@ export function HR() {
         </div>
         <div className="bg-card rounded-xl border border-border p-5">
           <div className={`flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
-            <div><p className="text-xs text-muted-foreground uppercase">{t('hr.outstanding')}</p><p className="text-2xl font-bold text-amber-600 dark:text-amber-400 font-mono mt-1">{formatCurrency(outstandingAdvances)}</p></div>
+            <div>
+              <p className="text-xs text-muted-foreground uppercase">{t('hr.outstanding')}</p>
+              <p className="text-2xl font-bold text-amber-600 dark:text-amber-400 font-mono mt-1">{formatCurrency(unpaidPayrollTotal)}</p>
+              {outstandingAdvances > 0 && (
+                <p className="text-[11px] text-muted-foreground mt-0.5 font-mono">
+                  {t('hr.advances')}: {formatCurrency(outstandingAdvances)}
+                </p>
+              )}
+            </div>
             <div className="w-11 h-11 rounded-lg bg-amber-50 dark:bg-amber-950/50 flex items-center justify-center"><DollarSign size={22} className="text-amber-500 dark:text-amber-400" /></div>
           </div>
         </div>
@@ -337,7 +460,7 @@ export function HR() {
         {view === 'attendance' && (
           <div className={`flex gap-2 items-center ${isRTL ? 'mr-auto' : 'ml-auto'}`}>
             <Calendar size={16} className="text-muted-foreground" />
-            <input type="date" value={selectedDate} onChange={e => setSelectedDate(e.target.value)} className="px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary" />
+            <input type="date" max={toLocalDateKey()} value={selectedDate} onChange={e => setSelectedDate(e.target.value)} className="px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary" />
           </div>
         )}
         {view === 'payroll' && (
@@ -461,6 +584,16 @@ export function HR() {
                         <div className={`flex gap-1 ${isRTL ? 'flex-row-reverse' : ''}`}>
                           {!record?.checkIn && <button onClick={() => handleCheckIn(emp.id)} className="px-2 py-1 text-xs bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400 rounded hover:bg-emerald-100 dark:hover:bg-emerald-900/50">{t('hr.checkIn')}</button>}
                           {record?.checkIn && !record?.checkOut && <button onClick={() => handleCheckOut(emp.id)} className="px-2 py-1 text-xs bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400 rounded hover:bg-amber-100 dark:hover:bg-amber-900/50">{t('hr.checkOut')}</button>}
+                          {record && can('hr', 'edit') && (
+                            <button onClick={() => setEditingAttendance({ ...record })} title={t('common.edit')} className="p-1.5 rounded hover:bg-primary/10 text-primary">
+                              <Edit2 size={14} />
+                            </button>
+                          )}
+                          {record && can('hr', 'delete') && (
+                            <button onClick={() => handleDeleteAttendance(record)} title={t('common.delete')} className="p-1.5 rounded hover:bg-destructive/10 text-red-600 dark:text-red-400">
+                              <Trash2 size={14} />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -593,6 +726,47 @@ export function HR() {
           {employeeAdvances.length === 0 && (
             <p className="text-sm text-muted-foreground text-center py-8">{t('common.noData')}</p>
           )}
+        </div>
+      )}
+
+      {/* Attendance Edit Modal */}
+      {editingAttendance && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
+          <div className="bg-card rounded-xl shadow-xl w-full max-w-md">
+            <div className={`p-5 border-b border-border flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
+              <h3 className="text-lg font-semibold">{isRTL ? 'تعديل سجل الحضور' : 'Edit Attendance Record'}</h3>
+              <button onClick={() => setEditingAttendance(null)} className="p-1.5 rounded hover:bg-accent"><X size={18} /></button>
+            </div>
+            <div className="p-5 space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-muted-foreground mb-1">{t('hr.checkIn')}</label>
+                  <input type="time" value={editingAttendance.checkIn} onChange={e => setEditingAttendance({ ...editingAttendance, checkIn: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono bg-background" />
+                </div>
+                <div>
+                  <label className="block text-xs text-muted-foreground mb-1">{t('hr.checkOut')}</label>
+                  <input type="time" value={editingAttendance.checkOut} onChange={e => setEditingAttendance({ ...editingAttendance, checkOut: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono bg-background" />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs text-muted-foreground mb-1">{t('hr.status')}</label>
+                <select value={editingAttendance.status} onChange={e => setEditingAttendance({ ...editingAttendance, status: e.target.value as AttendanceRecord['status'] })} className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-card">
+                  <option value="present">{t('hr.fields.present')}</option>
+                  <option value="late">{t('hr.fields.late')}</option>
+                  <option value="absent">{t('hr.fields.absent')}</option>
+                  <option value="leave">{isRTL ? 'إجازة / مستأذن' : 'Leave / Excused'}</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-muted-foreground mb-1">{t('common.notes')}</label>
+                <input value={editingAttendance.notes} onChange={e => setEditingAttendance({ ...editingAttendance, notes: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-background" />
+              </div>
+              <div className={`flex justify-end gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                <button onClick={() => setEditingAttendance(null)} className="px-4 py-2 border border-border rounded-lg text-sm text-muted-foreground">{t('common.cancel')}</button>
+                <button onClick={handleSaveAttendanceEdit} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90">{t('common.save')}</button>
+              </div>
+            </div>
+          </div>
         </div>
       )}
 

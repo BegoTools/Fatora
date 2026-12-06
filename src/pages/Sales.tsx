@@ -6,9 +6,12 @@ import { printDocument } from '@/services/printDocument';
 
 import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
-import { generateId, generateInvoiceNumber } from '@/db';
+import { generateId, generateInvoiceNumber, awaitLatestCloudSync, getKnownRemoteVersion, getRemoteTenantVersion, pullLatestFromCloud } from '@/db';
 import { round2, computeInvoiceTax } from '@/services/tax';
 import { getInvoiceEffectiveRemaining, isTreasuryAccountLocked } from '@/services/treasuryControls';
+import { verifyManagerOverride } from '@/services/auth';
+import { isValidEmail, isValidPhone } from '@/lib/validation';
+import { toLocalDateKey } from '@/services/reporting';
 import type { Item, SaleInvoice, ExtraCharge, Customer, AuditLogEntry, TenderAllocation } from '@/types';
 import { InvoiceView } from '@/components/invoice/InvoiceView';
 import { buildInvoicePrintHtml } from '@/components/invoice/invoicePrint';
@@ -48,7 +51,11 @@ export function Sales() {
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
   const { state, dispatch } = useApp();
-  const { user, can } = useAuth();
+  const { user, can, isOwner } = useAuth();
+  const maxDiscountPct = (isOwner || user?.role === 'admin' || user?.role === 'manager' || can('settings', 'edit'))
+    ? 100
+    : Math.max(0, Math.min(100, Number(state.data.company.cashierMaxDiscountPercent ?? 10)));
+  const canEditInvoiceDate = isOwner || can('sales', 'edit');
   const { items, salesInvoices, customers, treasuryAccounts, activeBranchId } = state.data;
   const branchSalesInvoices = useMemo(() => salesInvoices.filter(invoice => !activeBranchId || !invoice.branchId || invoice.branchId === activeBranchId), [salesInvoices, activeBranchId]);
 
@@ -71,6 +78,12 @@ export function Sales() {
   const [extraChargeDesc, setExtraChargeDesc] = useState('');
   const [extraChargeAmount, setExtraChargeAmount] = useState('');
   const [editingInvoiceId, setEditingInvoiceId] = useState<string | null>(null);
+  const [invoiceDate, setInvoiceDate] = useState<string>(() => toLocalDateKey());
+  const [managerApproval, setManagerApproval] = useState<{ approverName: string; reason: string; approvedAt: string } | null>(null);
+  const [showApprovalModal, setShowApprovalModal] = useState(false);
+  const [approvalForm, setApprovalForm] = useState({ email: '', password: '', reason: '' });
+  const [approvalError, setApprovalError] = useState('');
+  const [verifyingApproval, setVerifyingApproval] = useState(false);
   const [lastInvoiceScope, setLastInvoiceScope] = useState<'global' | 'customer'>('global');
   const [splitTenders, setSplitTenders] = useState<PosSplitTender[]>([
     { method: 'cash', amount: 0 }, { method: 'card', amount: 0 }, { method: 'wallet', amount: 0 }, { method: 'credit', amount: 0 },
@@ -92,12 +105,13 @@ export function Sales() {
 
   const activeItems = items.filter(i => i.isActive && i.stockQuantity > 0);
   const filteredProducts = useMemo(() => {
-    if (!searchQuery) return activeItems;
-    const q = searchQuery.toLowerCase();
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return activeItems;
     return activeItems.filter(i =>
       i.name.toLowerCase().includes(q) ||
       i.nameAr.toLowerCase().includes(q) ||
-      i.barcode.includes(q)
+      i.barcode.toLowerCase().includes(q) ||
+      (i.barcodes || []).some(b => b.toLowerCase().includes(q))
     );
   }, [activeItems, searchQuery]);
 
@@ -173,11 +187,18 @@ export function Sales() {
     ? currentSplitSummary.change
     : Math.max(0, round2(paidAmount - grandTotalDue));
 
+  const allowNegStock = state.data.sectorProfile?.allowNegativeStock === true;
+
   const addToCart = (item: Item) => {
     const existing = cart.find(ci => ci.item.id === item.id);
     if (existing) {
+      const nextQty = round2(existing.quantity + 1);
+      if (!allowNegStock && nextQty > item.stockQuantity) {
+        toast.warning(isRTL ? `المتوفر بالمخزون من ${item.nameAr} هو ${item.stockQuantity} فقط` : `Only ${item.stockQuantity} in stock for ${item.name}`);
+        return;
+      }
       setCart(cart.map(ci =>
-        ci.item.id === item.id ? { ...ci, quantity: ci.quantity + 1 } : ci
+        ci.item.id === item.id ? { ...ci, quantity: nextQty } : ci
       ));
     } else {
       setCart([...cart, { item, quantity: 1, unitPrice: item.salePrice, discount: 0 }]);
@@ -189,33 +210,66 @@ export function Sales() {
       if (ci.item.id === itemId) {
         const minQty = isFractionalItem(ci.item) ? 0.01 : 1;
         const newQty = Math.max(minQty, round2(ci.quantity + delta));
-        return { ...ci, quantity: newQty };
+        if (!allowNegStock && delta > 0 && newQty > ci.item.stockQuantity) {
+          toast.warning(isRTL ? `لا توجد كمية إضافية متاحة (${ci.item.stockQuantity})` : `Max available stock is ${ci.item.stockQuantity}`);
+          return ci;
+        }
+        const maxDisc = round2(ci.unitPrice * newQty);
+        return { ...ci, quantity: newQty, discount: Math.min(ci.discount, maxDisc) };
       }
       return ci;
     }).filter(ci => ci.quantity > 0));
   };
 
   const setQuantity = (itemId: string, value: number) => {
-    setCart(cart.map(ci => {
-      if (ci.item.id !== itemId) return ci;
-      const qty = isFractionalItem(ci.item)
-        ? Math.max(0.01, round2(Number(value) || 0.01))
-        : Math.max(1, Math.floor(value) || 1);
-      return { ...ci, quantity: qty };
-    }));
+    if (!Number.isFinite(value) || value <= 0) {
+      toast.error(isRTL ? 'يجب أن تكون الكمية أكبر من صفر' : 'Quantity must be greater than zero');
+      return;
+    }
+    const target = cart.find(ci => ci.item.id === itemId);
+    if (!target) return;
+    if (!isFractionalItem(target.item) && !Number.isInteger(value)) {
+      toast.error(isRTL ? 'هذا الصنف يُباع بأعداد صحيحة فقط' : 'Quantity must be a whole number for this item');
+      return;
+    }
+    if (!allowNegStock && value > target.item.stockQuantity) {
+      toast.error(isRTL ? `الكمية المتاحة بالمخزون هي ${target.item.stockQuantity} فقط` : `Requested quantity exceeds stock (${target.item.stockQuantity})`);
+      return;
+    }
+    const qty = isFractionalItem(target.item) ? round2(value) : Math.floor(value);
+    setCart(cart.map(ci => (ci.item.id === itemId ? { ...ci, quantity: qty, discount: Math.min(ci.discount, round2(ci.unitPrice * qty)) } : ci)));
   };
 
   // تعديل سعر البيع داخل الفاتورة فقط (لا يؤثر على سعر المنتج بالمخزون)
   const setPrice = (itemId: string, value: number) => {
-    const price = Math.max(0, value || 0);
-    setCart(cart.map(ci => (ci.item.id === itemId ? { ...ci, unitPrice: price } : ci)));
+    if (!Number.isFinite(value) || value < 0) {
+      toast.error(isRTL ? 'لا يمكن أن يكون سعر البيع سالباً' : 'Unit price cannot be negative');
+      return;
+    }
+    const price = round2(value);
+    setCart(cart.map(ci => (ci.item.id === itemId ? { ...ci, unitPrice: price, discount: Math.min(ci.discount, round2(price * ci.quantity)) } : ci)));
   };
 
   const setDiscount = (itemId: string, value: number) => {
-    const discount = Math.max(0, value || 0);
-    // The stored discount is for the complete line, not for one unit.
-    // Capping it at unitPrice made legitimate discounts impossible whenever qty > 1.
-    setCart(cart.map(ci => (ci.item.id === itemId ? { ...ci, discount: Math.min(discount, ci.unitPrice * ci.quantity) } : ci)));
+    if (!Number.isFinite(value) || value < 0) {
+      toast.error(isRTL ? 'لا يمكن أن يكون الخصم سالباً' : 'Discount cannot be negative');
+      return;
+    }
+    const target = cart.find(ci => ci.item.id === itemId);
+    if (!target) return;
+    const lineGross = round2(target.unitPrice * target.quantity);
+    const requested = round2(Math.min(value, lineGross));
+    const maxAllowed = managerApproval ? lineGross : round2(lineGross * (maxDiscountPct / 100));
+    if (requested > maxAllowed + 0.001) {
+      toast.warning(
+        isRTL
+          ? `الحد الأقصى لخصم الكاشير هو ${maxDiscountPct}%. يلزم اعتماد المدير للخصم الأعلى.`
+          : `Cashier discount cap is ${maxDiscountPct}%. Manager approval required above this limit.`,
+      );
+      setCart(cart.map(ci => (ci.item.id === itemId ? { ...ci, discount: maxAllowed } : ci)));
+      return;
+    }
+    setCart(cart.map(ci => (ci.item.id === itemId ? { ...ci, discount: requested } : ci)));
   };
 
   const removeFromCart = (itemId: string) => {
@@ -230,6 +284,8 @@ export function Sales() {
     setAmountPaid('');
     setAmountPaidManuallyEdited(false);
     setExtraCharges([]);
+    setManagerApproval(null);
+    setInvoiceDate(toLocalDateKey());
     setSplitTenders([{ method: 'cash', amount: 0 }, { method: 'card', amount: 0 }, { method: 'wallet', amount: 0 }, { method: 'credit', amount: 0 }]);
   };
 
@@ -241,9 +297,56 @@ export function Sales() {
     setPaymentMethod('cash');
   };
 
-  const handleCheckout = (targetStatus: 'posted' | 'draft' = 'posted') => {
+  const handleVerifyManagerApproval = async () => {
+    if (verifyingApproval) return;
+    setApprovalError('');
+    if (!approvalForm.email.trim() || !approvalForm.password) {
+      setApprovalError(isRTL ? 'أدخل بريد وكلمة سر المدير أو المالك' : 'Enter manager or owner email and password');
+      return;
+    }
+    setVerifyingApproval(true);
+    try {
+      const res = await verifyManagerOverride(approvalForm.email, approvalForm.password);
+      if (!res.ok) {
+        setApprovalError(isRTL ? 'بيانات الاعتماد غير صحيحة أو الحساب ليس مديراً/مالكاً' : 'Invalid credentials or insufficient role');
+        return;
+      }
+      setManagerApproval({
+        approverName: res.approverName,
+        reason: approvalForm.reason.trim() || 'Discount override approved',
+        approvedAt: new Date().toISOString(),
+      });
+      setShowApprovalModal(false);
+      setApprovalForm({ email: '', password: '', reason: '' });
+      toast.success(isRTL ? `تم اعتماد تجاوز الخصم بواسطة ${res.approverName}` : `Discount override approved by ${res.approverName}`);
+    } finally {
+      setVerifyingApproval(false);
+    }
+  };
+
+  const handleCheckout = async (targetStatus: 'posted' | 'draft' = 'posted') => {
     if (cart.length === 0) return;
     if (!beginCheckout(checkoutGuard.current)) return;
+
+    // H5: Block 0.00 or negative invoices on posting
+    if (targetStatus === 'posted' && grandTotalDue <= 0) {
+      toast.error(isRTL ? 'لا يمكن ترحيل فاتورة بإجمالي صفر أو أقل.' : 'Cannot post an invoice with a zero total.');
+      endCheckout(checkoutGuard.current);
+      return;
+    }
+
+    // H5: Enforce role discount limit unless Manager/Owner approved
+    if (!managerApproval && maxDiscountPct < 100) {
+      const hasExcessDiscount = cart.some(ci => {
+        const gross = round2(ci.unitPrice * ci.quantity);
+        return ci.discount > round2(gross * (maxDiscountPct / 100)) + 0.01;
+      });
+      if (hasExcessDiscount) {
+        toast.error(isRTL ? `يوجد خصم يتجاوز حد الكاشير (${maxDiscountPct}%). اطلب اعتماد المدير أولاً.` : `Discount exceeds cashier limit (${maxDiscountPct}%). Request manager approval.`);
+        endCheckout(checkoutGuard.current);
+        return;
+      }
+    }
 
     const splitValidation = validateSplitTender(splitTenders, grandTotalDue);
     if (splitValidation.error === 'over-total') {
@@ -312,7 +415,11 @@ export function Sales() {
       discount: ci.discount,
       total: round2((ci.unitPrice * ci.quantity) - ci.discount),
     }));
-    const now = new Date().toISOString();
+    const nowObj = new Date();
+    const chosenDay = invoiceDate && /^\d{4}-\d{2}-\d{2}$/.test(invoiceDate) ? invoiceDate : toLocalDateKey(nowObj);
+    const now = chosenDay === toLocalDateKey(nowObj)
+      ? nowObj.toISOString()
+      : `${chosenDay}T${nowObj.toISOString().slice(11)}`;
     let cashChangeToTrim = splitValidation.change;
     const tenders: TenderAllocation[] = [];
     for (const tender of splitTenders) {
@@ -390,9 +497,27 @@ export function Sales() {
       return;
     }
 
+    // C1: Check remote cloud version before numbering & committing to catch concurrent registers early
+    let activeSalesList = salesInvoices;
+    if (user?.teamId && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      const remoteVer = await getRemoteTenantVersion(user.teamId);
+      const localVer = getKnownRemoteVersion();
+      if (remoteVer !== null && localVer !== null && remoteVer > localVer) {
+        const pullRes = await pullLatestFromCloud(user.teamId);
+        if (pullRes.status === 'updated') {
+          activeSalesList = pullRes.state.salesInvoices || salesInvoices;
+        } else if (pullRes.status === 'conflict') {
+          toast.error(isRTL ? 'تم تعديل البيانات من جهاز آخر — اضغط شارة المزامنة لإعادة ترحيل مبيعاتك بأرقام جديدة.' : 'Another register saved concurrently — click the sync badge to merge your sales safely.');
+          endCheckout(checkoutGuard.current);
+          return;
+        }
+      }
+    }
+
+    const nextInvoiceNumber = generateInvoiceNumber('INV', activeSalesList.map(i => i.invoiceNumber));
     const newInvoice: SaleInvoice = {
       id: generateId('sale'),
-      invoiceNumber: generateInvoiceNumber('INV', salesInvoices.map(i => i.invoiceNumber)),
+      invoiceNumber: nextInvoiceNumber,
       customerId: selectedCustomer || null,
       customerName,
       items: lineItems,
@@ -416,6 +541,11 @@ export function Sales() {
       paymentStatus,
       lifecycleStatus: targetStatus,
       ...(targetStatus === 'posted' ? { postedAt: now, postedBy: user?.name || 'System' } : {}),
+      ...(managerApproval ? {
+        managerApprovedBy: managerApproval.approverName,
+        managerApprovalReason: managerApproval.reason,
+        managerApprovedAt: managerApproval.approvedAt,
+      } : {}),
       notes: '',
       createdAt: now,
       createdBy: user?.name || 'System',
@@ -423,12 +553,20 @@ export function Sales() {
     };
 
     dispatch({ type: 'ADD_SALE', payload: newInvoice });
-    if (targetStatus === 'posted') {
-      toast.success(isRTL ? 'تم ترحيل الفاتورة وتحديث المخزون والخزينة بنجاح.' : 'Invoice posted and stock/treasury updated.');
-      setLastInvoice(newInvoice);
-      setShowReceipt(true);
+    // Flush reducer-computed state & check cloud optimistic lock if signed in
+    const saveOutcome = await awaitLatestCloudSync();
+    if (saveOutcome.conflict) {
+      toast.error(isRTL ? 'تم الحفظ من جهاز آخر في نفس اللحظة! الفاتورة محفوظة محليًا — اضغط شارة المزامنة لإعادة ترحيلها برقم جديد.' : 'Another register saved simultaneously! Click the sync badge to re-post with a new invoice number.');
+    } else if (!saveOutcome.cloudOk) {
+      toast.warning(isRTL ? 'تم حفظ الفاتورة محليًا وهي في انتظار المزامنة السحابية.' : 'Invoice saved locally; pending cloud sync.');
+    } else if (targetStatus === 'posted') {
+      toast.success(isRTL ? 'تم ترحيل الفاتورة ومزامنتها سحابيًا بنجاح.' : 'Invoice posted and synced to cloud.');
     } else {
       toast.info(isRTL ? 'حُفظت الفاتورة كمسودة دون أثر مالي حتى يتم اعتمادها وترحيلها.' : 'Invoice saved as a draft with no financial impact until approved and posted.');
+    }
+    if (targetStatus === 'posted') {
+      setLastInvoice(newInvoice);
+      setShowReceipt(true);
     }
     clearCart();
   };
@@ -669,7 +807,7 @@ export function Sales() {
         document.getElementById('pos-amount-paid-input')?.focus();
       } else if (e.key === 'F9') {
         e.preventDefault();
-        handleCheckout();
+        void handleCheckout();
       } else if (e.key === 'F8') {
         e.preventDefault();
         suspendCurrentSale();
@@ -773,7 +911,18 @@ export function Sales() {
   };
 
   const handleSaveCustomer = () => {
-    if (!customerForm.name.trim()) return;
+    if (!customerForm.name.trim()) {
+      toast.error(isRTL ? 'أدخل اسم العميل' : 'Customer name is required');
+      return;
+    }
+    if (!isValidPhone(customerForm.phone)) {
+      toast.error(isRTL ? 'رقم الهاتف غير صالح' : 'Please enter a valid phone number');
+      return;
+    }
+    if (!isValidEmail(customerForm.email)) {
+      toast.error(isRTL ? 'صيغة البريد الإلكتروني غير صالحة' : 'Please enter a valid email address');
+      return;
+    }
     const customer: Customer = {
       id: generateId('cust'),
       name: customerForm.name.trim(),
@@ -792,8 +941,8 @@ export function Sales() {
 
   const invoicesPerPage = 10;
   const filteredInvoices = useMemo(() => {
-    if (!searchQuery) return branchSalesInvoices;
-    const q = searchQuery.toLowerCase();
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return branchSalesInvoices;
     return branchSalesInvoices.filter(i =>
       i.invoiceNumber.toLowerCase().includes(q) ||
       i.customerName?.toLowerCase().includes(q)
@@ -820,6 +969,7 @@ export function Sales() {
       cust,
       lastSaleInvoice.previousBalance,
       { ownerName1: state.data.company.ownerName1, ownerName2: state.data.company.ownerName2 },
+      state.data.items,
     );
     const html = buildInvoicePrintHtml(norm, state.data.company, state.data.invoiceDesign, 'sale', isRTL);
     printDocument(html);
@@ -875,6 +1025,21 @@ export function Sales() {
                   type="text"
                   value={searchQuery}
                   onChange={e => { setSearchQuery(e.target.value); setCurrentPage(1); }}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      const code = searchQuery.trim().toLowerCase();
+                      if (!code) return;
+                      const exact = activeItems.find(it =>
+                        it.barcode.toLowerCase() === code || (it.barcodes || []).some(b => b.toLowerCase() === code)
+                      );
+                      if (exact) {
+                        e.preventDefault();
+                        addToCart(exact);
+                        setSearchQuery('');
+                        setCurrentPage(1);
+                      }
+                    }
+                  }}
                   placeholder={`${t('sales.productSearch')} (F2)`}
                   className={`w-full ${isRTL ? 'pr-9 pl-3' : 'pl-9 pr-3'} py-2.5 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent bg-card text-foreground`}
                 />
@@ -1021,7 +1186,33 @@ export function Sales() {
               )}
             </div>
 
-            <div className="px-4 py-2 border-t border-border">
+            <div className="px-4 py-2 border-t border-border space-y-2">
+              {canEditInvoiceDate && (
+                <div className={`flex items-center justify-between gap-2 text-xs ${isRTL ? 'flex-row-reverse' : ''}`}>
+                  <label className="text-muted-foreground">{t('common.date')}</label>
+                  <input
+                    type="date"
+                    max={toLocalDateKey()}
+                    value={invoiceDate}
+                    onChange={e => setInvoiceDate(e.target.value)}
+                    className="px-2 py-1 border border-border rounded bg-card font-mono text-xs"
+                  />
+                </div>
+              )}
+              {maxDiscountPct < 100 && (
+                <div className={`flex items-center justify-between gap-2 text-[11px] ${isRTL ? 'flex-row-reverse' : ''}`}>
+                  <span className="text-muted-foreground">
+                    {managerApproval
+                      ? (isRTL ? `معتمد بواسطة: ${managerApproval.approverName}` : `Override by: ${managerApproval.approverName}`)
+                      : (isRTL ? `حد الخصم: ${maxDiscountPct}%` : `Max discount: ${maxDiscountPct}%`)}
+                  </span>
+                  {!managerApproval && (
+                    <button type="button" onClick={() => { setApprovalError(''); setShowApprovalModal(true); }} className="text-primary hover:underline font-medium">
+                      {isRTL ? 'اعتماد مدير لخصم أعلى' : 'Manager Override'}
+                    </button>
+                  )}
+                </div>
+              )}
               <select
                 value={selectedCustomer}
                 onChange={e => setSelectedCustomer(e.target.value)}
@@ -1172,7 +1363,7 @@ export function Sales() {
               )}
               {editingInvoiceId ? (
                 <button
-                  onClick={() => handleCheckout('draft')}
+                  onClick={() => void handleCheckout('draft')}
                   disabled={!can('sales', 'edit') || cart.length === 0}
                   className="w-full py-3 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
                 >
@@ -1181,14 +1372,14 @@ export function Sales() {
               ) : (
                 <div className="space-y-2">
                   <button
-                    onClick={() => handleCheckout('posted')}
+                    onClick={() => void handleCheckout('posted')}
                     disabled={!can('sales', 'create') || cart.length === 0}
                     className="w-full py-3 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
                   >
                     <Receipt size={18} /> {isRTL ? 'ترحيل فوري وطباعة (F9)' : 'Post & Checkout (F9)'}
                   </button>
                   <button
-                    onClick={() => handleCheckout('draft')}
+                    onClick={() => void handleCheckout('draft')}
                     disabled={!can('sales', 'create') || cart.length === 0}
                     className="w-full py-2 border border-border text-foreground rounded-lg text-sm font-medium hover:bg-accent transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                   >
@@ -1342,7 +1533,10 @@ export function Sales() {
                 <div key={idx} className={`flex justify-between text-sm ${isRTL ? 'flex-row-reverse' : ''}`}>
                   <div className={`flex-1 ${isRTL ? 'text-right' : ''}`}>
                     <p className="text-foreground">{item.itemName}</p>
-                    <p className="text-xs text-muted-foreground/60">{item.quantity} x {formatCurrency(item.unitPrice)}</p>
+                    <p className="text-xs text-muted-foreground/60">
+                      {item.quantity} x {formatCurrency(item.unitPrice)}
+                      {(item.discount || 0) > 0 ? ` (-${formatCurrency(item.discount)})` : ''}
+                    </p>
                   </div>
                   <span className="font-mono">{formatCurrency(item.total)}</span>
                 </div>
@@ -1353,6 +1547,18 @@ export function Sales() {
                 <span className="text-muted-foreground">{t('sales.subtotal')}</span>
                 <span className="font-mono">{formatCurrency(lastInvoice.subtotal)}</span>
               </div>
+              {(lastInvoice.discount || 0) > 0 && (
+                <div className={`flex justify-between text-sm text-destructive ${isRTL ? 'flex-row-reverse' : ''}`}>
+                  <span>{t('common.discount')}</span>
+                  <span className="font-mono">-{formatCurrency(lastInvoice.discount)}</span>
+                </div>
+              )}
+              {(lastInvoice.taxAmount || 0) > 0 && (
+                <div className={`flex justify-between text-xs text-muted-foreground ${isRTL ? 'flex-row-reverse' : ''}`}>
+                  <span>{isRTL ? 'ضريبة القيمة المضافة' : 'VAT'}</span>
+                  <span className="font-mono">{formatCurrency(lastInvoice.taxAmount || 0)}</span>
+                </div>
+              )}
               <div className={`flex justify-between text-lg font-bold ${isRTL ? 'flex-row-reverse' : ''}`}>
                 <span>{t('sales.total')}</span>
                 <span className="font-mono text-primary">{formatCurrency(lastInvoice.total)}</span>
@@ -1481,6 +1687,30 @@ export function Sales() {
                 className="flex-1 py-2 border border-border rounded-lg text-sm text-muted-foreground hover:bg-accent"
               >
                 {t('common.cancel')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showApprovalModal && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
+          <div className="bg-card rounded-xl shadow-xl w-full max-w-sm p-5 space-y-3">
+            <div className={`flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
+              <h3 className="text-base font-bold text-foreground">{isRTL ? 'اعتماد خصم إضافي من المدير' : 'Manager Discount Approval'}</h3>
+              <button onClick={() => setShowApprovalModal(false)} className="p-1 rounded hover:bg-accent"><X size={16} /></button>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {isRTL ? `حد الخصم المسموح للكاشير هو ${maxDiscountPct}%. أدخل بيانات حساب المدير أو المالك للاعتماد.` : `Cashier discount limit is ${maxDiscountPct}%. Enter manager or owner credentials to approve.`}
+            </p>
+            <input type="email" value={approvalForm.email} onChange={e => setApprovalForm({ ...approvalForm, email: e.target.value })} placeholder={t('common.email')} dir="ltr" className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-background" />
+            <input type="password" value={approvalForm.password} onChange={e => setApprovalForm({ ...approvalForm, password: e.target.value })} placeholder={t('settings.password')} dir="ltr" className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-background" />
+            <input type="text" value={approvalForm.reason} onChange={e => setApprovalForm({ ...approvalForm, reason: e.target.value })} placeholder={isRTL ? 'سبب الخصم' : 'Reason for override'} className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-background" />
+            {approvalError && <p className="text-xs text-destructive">{approvalError}</p>}
+            <div className={`flex gap-2 justify-end ${isRTL ? 'flex-row-reverse' : ''}`}>
+              <button onClick={() => setShowApprovalModal(false)} className="px-3 py-1.5 border border-border rounded-lg text-sm">{t('common.cancel')}</button>
+              <button onClick={() => void handleVerifyManagerApproval()} disabled={verifyingApproval} className="px-4 py-1.5 bg-primary text-primary-foreground rounded-lg text-sm font-medium disabled:opacity-50">
+                {verifyingApproval ? (isRTL ? 'جارٍ التحقق...' : 'Verifying...') : t('common.confirm')}
               </button>
             </div>
           </div>
