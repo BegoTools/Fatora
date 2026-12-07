@@ -38,11 +38,12 @@ export function Purchases() {
   const [editingOrder, setEditingOrder] = useState<PurchaseInvoice | null>(null);
 
   const [selectedSupplier, setSelectedSupplier] = useState('');
-  const [orderItems, setOrderItems] = useState<{ itemId: string; quantity: number; unitPrice: number; unitFactor?: number }[]>([]);
+  const [orderItems, setOrderItems] = useState<{ itemId: string; quantity: number; unitPrice: number; unitFactor?: number; batchNumber?: string; expiryDate?: string }[]>([]);
   const [shippingCost, setShippingCost] = useState(0);
   const [extraCharges, setExtraCharges] = useState<ExtraCharge[]>([]);
   const [newExtraDesc, setNewExtraDesc] = useState('');
   const [newExtraAmount, setNewExtraAmount] = useState(0);
+  const showExpiryDate = Boolean(state.data.sectorProfile?.showExpiryDate);
   const [applyVat, setApplyVat] = useState(() => (state.data.company?.vatRate ?? 0.14) > 0);
   const [statementSupplier, setStatementSupplier] = useState<Supplier | null>(null);
   const [stmtFrom, setStmtFrom] = useState('');
@@ -79,7 +80,15 @@ export function Purchases() {
       toast.error(isRTL ? 'تأكد من صحة الكميات (> 0) والأسعار (>= 0) لكل سطر.' : 'Ensure every line has quantity > 0 and unit price >= 0.');
       return;
     }
-    if (!Number.isFinite(shippingCost) || shippingCost < 0 || extraCharges.some(ec => !Number.isFinite(ec.amount) || ec.amount < 0)) {
+    if (!Number.isFinite(newExtraAmount) || newExtraAmount < 0) {
+      toast.error(isRTL ? 'الرسوم الإضافية يجب أن تكون قيمة غير سالبة.' : 'Extra charges cannot be negative.');
+      return;
+    }
+    const pendingExtraCharge: ExtraCharge[] = newExtraAmount > 0
+      ? [{ id: generateId('ec'), description: newExtraDesc.trim() || (isRTL ? 'رسوم إضافية' : 'Extra Charge'), amount: round2(newExtraAmount) }]
+      : [];
+    const effectiveExtraCharges = [...extraCharges, ...pendingExtraCharge];
+    if (!Number.isFinite(shippingCost) || shippingCost < 0 || effectiveExtraCharges.some(ec => !Number.isFinite(ec.amount) || ec.amount < 0)) {
       toast.error(isRTL ? 'مصاريف الشحن والمصاريف الإضافية يجب أن تكون قيماً غير سالبة.' : 'Shipping and extra charges cannot be negative.');
       return;
     }
@@ -102,6 +111,8 @@ export function Purchases() {
         unitPrice: basePrice,
         discount: 0,
         total: factor > 1 ? lineGross : round2(baseQty * basePrice),
+        ...(oi.batchNumber?.trim() ? { batchNumber: oi.batchNumber.trim() } : {}),
+        ...(oi.expiryDate?.trim() ? { expiryDate: oi.expiryDate.trim() } : {}),
       };
     });
     const subtotal = round2(mappedItems.reduce((sum, l) => sum + l.total, 0));
@@ -114,7 +125,7 @@ export function Purchases() {
       pricesIncludeVat,
       invoiceDiscount: 0,
     });
-    const extraChargesSum = round2(extraCharges.reduce((sum, ec) => sum + ec.amount, 0));
+    const extraChargesSum = round2(effectiveExtraCharges.reduce((sum, ec) => sum + ec.amount, 0));
     const total = round2(taxRes.totalInclTax + shippingCost + extraChargesSum);
 
     if (editingOrder) {
@@ -125,7 +136,7 @@ export function Purchases() {
         items: mappedItems,
         subtotal,
         discount: 0,
-        extraCharges,
+        extraCharges: effectiveExtraCharges,
         shippingCost,
         taxRate: vatRate,
         taxableAmount: taxRes.taxableAmount,
@@ -146,7 +157,7 @@ export function Purchases() {
         items: mappedItems,
         subtotal,
         discount: 0,
-        extraCharges,
+        extraCharges: effectiveExtraCharges,
         shippingCost,
         taxRate: vatRate,
         taxableAmount: taxRes.taxableAmount,
@@ -181,9 +192,17 @@ export function Purchases() {
   const startEditOrder = (invoice: PurchaseInvoice) => {
     setEditingOrder(invoice);
     setSelectedSupplier(invoice.supplierId);
-    setOrderItems(invoice.items.map(it => ({ itemId: it.itemId, quantity: it.quantity, unitPrice: it.unitPrice })));
+    setOrderItems(invoice.items.map(it => ({
+      itemId: it.itemId,
+      quantity: it.quantity,
+      unitPrice: it.unitPrice,
+      ...(it.batchNumber ? { batchNumber: it.batchNumber } : {}),
+      ...(it.expiryDate ? { expiryDate: it.expiryDate } : {}),
+    })));
     setShippingCost(invoice.shippingCost || 0);
     setExtraCharges(invoice.extraCharges || []);
+    setNewExtraDesc('');
+    setNewExtraAmount(0);
     setShowAddModal(true);
   };
 
@@ -346,7 +365,9 @@ export function Purchases() {
 
   const orderTotal = orderTaxResult.subtotal;
   const orderTaxAmount = orderTaxResult.taxAmount;
-  const grandTotal = round2(orderTaxResult.totalInclTax + shippingCost + extraCharges.reduce((sum, ec) => sum + ec.amount, 0));
+  const pendingExtraChargeSum = Number.isFinite(newExtraAmount) && newExtraAmount > 0 ? round2(newExtraAmount) : 0;
+  const effectiveExtraChargesSum = round2(extraCharges.reduce((sum, ec) => sum + ec.amount, 0) + pendingExtraChargeSum);
+  const grandTotal = round2(orderTaxResult.totalInclTax + shippingCost + effectiveExtraChargesSum);
 
   const supplierStatementData = useMemo(
     () => (statementSupplier ? buildSupplierStatement(state.data, statementSupplier.id, stmtFrom || undefined, stmtTo || undefined) : null),
@@ -579,7 +600,8 @@ export function Purchases() {
                 {orderItems.map((oi, idx) => {
                   const selectedItem = items.find(it => it.id === oi.itemId);
                   return (
-                  <div key={idx} className="grid grid-cols-12 gap-2 items-end">
+                  <div key={idx} className="space-y-1.5 rounded-lg border border-border/60 p-2">
+                  <div className="grid grid-cols-12 gap-2 items-end">
                     <div className={selectedItem?.subUnits?.length ? 'col-span-4' : 'col-span-5'}>
                       <select value={oi.itemId} onChange={e => updateOrderItem(idx, 'itemId', e.target.value)} className="w-full px-2 py-2 border border-border rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-primary bg-card">
                         {items.map(it => <option key={it.id} value={it.id}>{isRTL ? it.nameAr : it.name}</option>)}
@@ -606,6 +628,25 @@ export function Purchases() {
                     <div className="col-span-3"><input type="number" value={oi.unitPrice} onChange={e => updateOrderItem(idx, 'unitPrice', Number(e.target.value))} min={0} step={0.01} className="w-full px-2 py-2 border border-border rounded-lg text-xs font-mono" /></div>
                     <div className="col-span-1"><button onClick={() => setOrderItems(orderItems.filter((_, i) => i !== idx))} className="p-2 text-red-600 dark:text-red-400 hover:bg-destructive/10 rounded"><Trash2 size={14} /></button></div>
                   </div>
+                  {(showExpiryDate || oi.batchNumber || oi.expiryDate) && (
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={oi.batchNumber || ''}
+                        onChange={e => updateOrderItem(idx, 'batchNumber', e.target.value)}
+                        placeholder={isRTL ? 'رقم التشغيلة (Batch #)' : 'Batch Number'}
+                        className="px-2 py-1.5 border border-border rounded text-xs bg-card"
+                      />
+                      <input
+                        type="date"
+                        value={oi.expiryDate || ''}
+                        onChange={e => updateOrderItem(idx, 'expiryDate', e.target.value)}
+                        aria-label={isRTL ? 'تاريخ الانتهاء' : 'Expiry Date'}
+                        className="px-2 py-1.5 border border-border rounded text-xs font-mono bg-card"
+                      />
+                    </div>
+                  )}
+                  </div>
                   );
                 })}
               </div>
@@ -616,10 +657,56 @@ export function Purchases() {
               <div>
                 <label className="block text-xs font-medium text-muted-foreground mb-1">{t('common.extraCharges')}</label>
                 <div className={`flex gap-2 mb-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                  <input type="text" value={newExtraDesc} onChange={e => setNewExtraDesc(e.target.value)} placeholder={t('common.description')} className="flex-1 px-3 py-2 border border-border rounded-lg text-sm" />
-                  <input type="number" value={newExtraAmount} onChange={e => setNewExtraAmount(Number(e.target.value))} min={0} step={0.01} className="w-24 px-3 py-2 border border-border rounded-lg text-sm font-mono" />
-                  <button onClick={() => { if (newExtraDesc && newExtraAmount > 0) { setExtraCharges([...extraCharges, { id: generateId('ec'), description: newExtraDesc, amount: newExtraAmount }]); setNewExtraDesc(''); setNewExtraAmount(0); } }} className="px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium">{t('common.add')}</button>
+                  <input
+                    type="text"
+                    value={newExtraDesc}
+                    onChange={e => setNewExtraDesc(e.target.value)}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter' && newExtraAmount > 0) {
+                        e.preventDefault();
+                        setExtraCharges([...extraCharges, { id: generateId('ec'), description: newExtraDesc.trim() || (isRTL ? 'رسوم إضافية' : 'Extra Charge'), amount: round2(newExtraAmount) }]);
+                        setNewExtraDesc('');
+                        setNewExtraAmount(0);
+                      }
+                    }}
+                    placeholder={t('common.description')}
+                    className="flex-1 px-3 py-2 border border-border rounded-lg text-sm"
+                  />
+                  <input
+                    type="number"
+                    value={newExtraAmount}
+                    onChange={e => setNewExtraAmount(Number(e.target.value))}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter' && newExtraAmount > 0) {
+                        e.preventDefault();
+                        setExtraCharges([...extraCharges, { id: generateId('ec'), description: newExtraDesc.trim() || (isRTL ? 'رسوم إضافية' : 'Extra Charge'), amount: round2(newExtraAmount) }]);
+                        setNewExtraDesc('');
+                        setNewExtraAmount(0);
+                      }
+                    }}
+                    min={0}
+                    step={0.01}
+                    className="w-24 px-3 py-2 border border-border rounded-lg text-sm font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (newExtraAmount > 0) {
+                        setExtraCharges([...extraCharges, { id: generateId('ec'), description: newExtraDesc.trim() || (isRTL ? 'رسوم إضافية' : 'Extra Charge'), amount: round2(newExtraAmount) }]);
+                        setNewExtraDesc('');
+                        setNewExtraAmount(0);
+                      }
+                    }}
+                    className="px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium"
+                  >
+                    {t('common.add')}
+                  </button>
                 </div>
+                {pendingExtraChargeSum > 0 && (
+                  <p className="text-[11px] text-primary mb-1.5">
+                    {isRTL ? `سيُحتسب المبلغ (${formatCurrency(pendingExtraChargeSum)}) تلقائيًا مع الإجمالي عند الحفظ.` : `Entered charge (${formatCurrency(pendingExtraChargeSum)}) will be included automatically on save.`}
+                  </p>
+                )}
                 {extraCharges.map((ec, idx) => (
                   <div key={idx} className={`flex items-center justify-between bg-muted/50 rounded px-2 py-1 mb-1 ${isRTL ? 'flex-row-reverse' : ''}`}>
                     <span className="text-sm">{ec.description}</span>
@@ -640,8 +727,8 @@ export function Purchases() {
                   <div className={`flex justify-between ${isRTL ? 'flex-row-reverse' : ''}`}><span className="text-muted-foreground">{isRTL ? 'ضريبة المدخلات (VAT)' : 'Input VAT'}</span><span className="font-mono">{formatCurrency(orderTaxAmount)}</span></div>
                 )}
                 <div className={`flex justify-between ${isRTL ? 'flex-row-reverse' : ''}`}><span className="text-muted-foreground">{t('purchases.shippingCost')}</span><span className="font-mono">{formatCurrency(shippingCost)}</span></div>
-                {extraCharges.length > 0 && (
-                  <div className={`flex justify-between ${isRTL ? 'flex-row-reverse' : ''}`}><span className="text-muted-foreground">{t('common.extraCharges')}</span><span className="font-mono">{formatCurrency(extraCharges.reduce((s, ec) => s + ec.amount, 0))}</span></div>
+                {effectiveExtraChargesSum > 0 && (
+                  <div className={`flex justify-between ${isRTL ? 'flex-row-reverse' : ''}`}><span className="text-muted-foreground">{t('common.extraCharges')}</span><span className="font-mono">{formatCurrency(effectiveExtraChargesSum)}</span></div>
                 )}
                 <div className={`flex justify-between font-bold text-base border-t border-border pt-1 ${isRTL ? 'flex-row-reverse' : ''}`}><span>{t('common.total')}</span><span className="font-mono text-primary">{formatCurrency(grandTotal)}</span></div>
               </div>

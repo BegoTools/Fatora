@@ -23,13 +23,15 @@ export function Dashboard() {
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
   const { state } = useApp();
-  const { can, isOwner } = useAuth();
+  const { can, isOwner, user } = useAuth();
   const { items, salesInvoices, returns = [], exchanges = [], employees, notifications, activeBranchId } = state.data;
 
   const canViewSales = isOwner || can('sales', 'view');
   const canViewReports = isOwner || can('reports', 'view');
   const canViewInventory = isOwner || can('inventory', 'view');
   const canViewHr = isOwner || can('hr', 'view');
+  const canViewCompanyWideSales = isOwner || canViewReports || can('treasury', 'view') || can('settings', 'view');
+  const isOperatorScoped = !canViewCompanyWideSales && canViewSales;
   const canViewFinancialRevenue = canViewSales || canViewReports;
 
   const [teamAccounts, setTeamAccounts] = useState<User[]>([]);
@@ -40,16 +42,39 @@ export function Dashboard() {
     return () => { active = false; };
   }, [canViewHr]);
 
+  const userId = user?.id;
+  const userName = user?.name;
+
   const branchScopedState = useMemo(() => {
-    if (!activeBranchId) return state.data;
-    const inB = <T extends { branchId?: string }>(row: T) => !row.branchId || row.branchId === activeBranchId;
+    const inB = <T extends { branchId?: string }>(row: T) => !activeBranchId || !row.branchId || row.branchId === activeBranchId;
+    const inOperatorScope = <T extends { createdById?: string; createdBy?: string }>(row: T) => {
+      if (!isOperatorScoped) return true;
+      if (row.createdById && userId) return row.createdById === userId;
+      if (!row.createdById && userName) return row.createdBy === userName;
+      return false;
+    };
     return {
       ...state.data,
-      salesInvoices: salesInvoices.filter(inB),
-      returns: returns.filter(inB),
-      exchanges: exchanges.filter(inB),
+      salesInvoices: salesInvoices.filter(row => inB(row) && inOperatorScope(row)),
+      returns: returns.filter(row => inB(row) && inOperatorScope(row)),
+      exchanges: exchanges.filter(row => inB(row) && inOperatorScope(row)),
     };
-  }, [state.data, activeBranchId, salesInvoices, returns, exchanges]);
+  }, [state.data, activeBranchId, salesInvoices, returns, exchanges, isOperatorScoped, userId, userName]);
+
+  const [nowMs] = useState(() => Date.now());
+  const expiringItems = useMemo(() => {
+    if (!canViewInventory) return [];
+    const horizonMs = nowMs + 60 * 86_400_000;
+    return items
+      .filter(i => i.isActive && i.stockQuantity > 0 && Boolean(i.expiryDate))
+      .map(i => {
+        const expMs = new Date(`${i.expiryDate!.slice(0, 10)}T23:59:59`).getTime();
+        const daysLeft = Math.ceil((expMs - nowMs) / 86_400_000);
+        return { item: i, expMs, daysLeft };
+      })
+      .filter(entry => Number.isFinite(entry.expMs) && entry.expMs <= horizonMs)
+      .sort((a, b) => a.expMs - b.expMs);
+  }, [items, canViewInventory, nowMs]);
 
   const postedSales = useMemo(
     () => branchScopedState.salesInvoices.filter(s => (s.lifecycleStatus || 'posted') === 'posted'),
@@ -90,7 +115,7 @@ export function Dashboard() {
     const totalStaff = totalStaffKeys.size;
     const inactiveStaff = Math.max(0, totalStaff - activeStaff);
 
-    const unreadAlerts = notifications.filter(n => !n.isRead && n.type === 'warning').length;
+    const unreadAlerts = notifications.filter(n => !n.isRead && n.type === 'warning').length + expiringItems.length;
     return {
       lowStockItems,
       outOfStockItems,
@@ -104,7 +129,7 @@ export function Dashboard() {
       inactiveStaff,
       unreadAlerts,
     };
-  }, [items, branchScopedState, canViewFinancialRevenue, employees, teamAccounts, notifications]);
+  }, [items, branchScopedState, canViewFinancialRevenue, employees, teamAccounts, notifications, expiringItems.length]);
 
   const { lowStockItems, outOfStockItems, activeItems, todayRevenue, revenueChangePct, revenueTrend, activeStaff, totalStaff, inactiveStaff, unreadAlerts } = dashboardStats;
 
@@ -200,7 +225,9 @@ export function Dashboard() {
 
   const kpiCards = [
     ...(canViewFinancialRevenue ? [{
-      title: `${t('dashboard.kpi.todaySales')} ${isRTL ? '(صافي بدون ضريبة)' : '(Net, excl. VAT)'}`,
+      title: isOperatorScoped
+        ? (isRTL ? 'مبيعاتي اليوم (صافي بدون ضريبة)' : "My Today's Sales (Net, excl. VAT)")
+        : `${t('dashboard.kpi.todaySales')} ${isRTL ? '(صافي بدون ضريبة)' : '(Net, excl. VAT)'}`,
       value: round2(todayRevenue).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
       suffix: ` ${state.data.company.currencySymbol}`,
       change: revenueChangePct,
@@ -244,6 +271,13 @@ export function Dashboard() {
   return (
     <div className="space-y-6">
       <PageAIInput contextType={isRTL ? 'الرئيسية' : 'Dashboard'} />
+      {isOperatorScoped && (
+        <div className="rounded-xl border border-primary/20 bg-primary/5 px-4 py-2.5 text-xs text-primary font-medium">
+          {isRTL
+            ? 'عرض الوردية الشخصية: الأرقام والمخططات التالية تخص مبيعاتك ومرتجعاتك فقط وليس إجمالي الشركة.'
+            : 'Operator view: sales totals and charts below reflect your own transactions only, not company-wide revenue.'}
+        </div>
+      )}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {kpiCards.map((kpi, idx) => (
           <div
@@ -380,6 +414,25 @@ export function Dashboard() {
             </span>
           </div>
           <div className="space-y-3 max-h-64 overflow-y-auto">
+            {canViewInventory && (state.data.sectorProfile?.showExpiryDate || expiringItems.length > 0) && expiringItems.slice(0, 5).map(({ item, daysLeft }) => (
+              <div
+                key={`exp-${item.id}`}
+                className={`flex items-start gap-3 p-3 rounded-lg border ${daysLeft < 0 ? 'bg-red-50/70 dark:bg-red-950/30 border-red-200 dark:border-red-900' : 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-200 dark:border-amber-900'}`}
+              >
+                <div className={`w-8 h-8 rounded-full flex items-center justify-center flex-shrink-0 ${daysLeft < 0 ? 'bg-red-100 text-red-600' : 'bg-amber-100 text-amber-600'}`}>
+                  <AlertTriangle size={14} />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <p className="text-sm font-medium text-foreground">
+                    {t('dashboard.alerts.expiringItems')}: {isRTL ? item.nameAr : item.name}
+                  </p>
+                  <p className="text-xs text-muted-foreground font-mono">
+                    {item.batchNumber ? `${isRTL ? 'تشغيلة' : 'Batch'}: ${item.batchNumber} · ` : ''}
+                    {item.expiryDate} · {daysLeft < 0 ? (isRTL ? 'منتهي الصلاحية' : 'Expired') : (isRTL ? `متبقي ${daysLeft} يوم` : `${daysLeft}d left`)}
+                  </p>
+                </div>
+              </div>
+            ))}
             {notifications.filter(n => !n.isRead).slice(0, 5).map(notif => (
               <div
                 key={notif.id}
@@ -399,7 +452,7 @@ export function Dashboard() {
                 </div>
               </div>
             ))}
-            {notifications.filter(n => !n.isRead).length === 0 && (
+            {notifications.filter(n => !n.isRead).length === 0 && expiringItems.length === 0 && (
               <p className="text-sm text-muted-foreground text-center py-4">{t('common.all')} {t('common.completed')}</p>
             )}
           </div>

@@ -4,7 +4,7 @@ import { toast } from 'sonner';
 import { Plus, Search, Pencil, Trash2, X, Wallet, FileText, ArrowLeft, ArrowRight, Eye, Download, Printer } from 'lucide-react';
 import { hasCustomerReferences, useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
-import { generateId, saveStateNow } from '@/db';
+import { generateId, awaitLatestCloudSync } from '@/db';
 import type { Customer, AuditLogEntry, CustomerAdjustment, SaleInvoice } from '@/types';
 import { InvoiceView } from '@/components/invoice/InvoiceView';
 import { exportCustomerStatement } from '@/services/exportReports';
@@ -21,7 +21,7 @@ const inp = 'w-full px-3 py-2 border border-border rounded-lg text-sm focus:outl
 export function Customers() {
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
-  const { state, dispatch } = useApp();
+  const { state, dispatch, readOnly } = useApp();
   const { user, can } = useAuth();
   const canAdjustCustomerBalance = can('customers', 'edit');
   const { customers, salesInvoices, returns = [], exchanges = [], creditDebitNotes = [], customerTransactions = [], treasuryAccounts } = state.data;
@@ -172,13 +172,17 @@ export function Customers() {
 
   const saveReceipt = async () => {
     if (!receiptTarget) return;
+    if (readOnly) {
+      toast.warning(isRTL ? 'التطبيق في وضع القراءة فقط.' : 'Application is in read-only mode.');
+      return;
+    }
     try {
       const result = postPartyVoucher(state.data, {
         kind: 'receipt', accountId: receiptForm.accountId, customerId: receiptTarget.id, amount: receiptForm.amount,
         referenceNumber: receiptForm.referenceNumber || `RV-${Date.now()}`, description: receiptForm.description || 'Customer settlement', createdBy: user?.name || 'System',
       });
       dispatch({ type: 'COMMIT_STATE', payload: result.updatedState });
-      const persist = await saveStateNow(result.updatedState);
+      const persist = await awaitLatestCloudSync();
       setReceiptTarget(null); setReceiptForm({ accountId: '', amount: 0, referenceNumber: '', description: '' });
       if (persist.conflict) {
         toast.error(isRTL ? 'تعارض في المزامنة — تم حفظ الإيصال محليًا فقط.' : 'Sync conflict — receipt saved locally only.');

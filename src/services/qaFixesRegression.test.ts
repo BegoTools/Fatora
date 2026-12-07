@@ -3,6 +3,9 @@ import * as dbModule from '@/db';
 import { appReducer, applyWeightedAverageReceipt } from '@/context/AppContext';
 import { getDefaultState } from '@/db';
 import { parseStrictNumber } from '@/lib/validation';
+import { normalizeInvoice } from '@/components/invoice/invoiceModel';
+import { BUILTIN_SECTORS } from '@/services/sectors';
+import { MAIN_WAREHOUSE_ID } from '@/services/warehouse';
 import { generateBalanceSheet, generateIncomeStatement, previewExchangeTotals } from '@/services/financials';
 import { computeNextInvoiceNumbers } from '@/services/saleReplay';
 import { getInvoiceEffectiveRemaining, postEquityVoucher } from '@/services/treasuryControls';
@@ -340,5 +343,206 @@ describe('Fatora ERP QA v1.0.6 -> v1.0.7 Regression Suite', () => {
     expect(updated[0].stockQuantity).toBe(20);
     expect(updated[0].averageCost).toBe(50);
     expect(updated[0].purchasePrice).toBe(60);
+  });
+
+  it('H2: ADD_EXCHANGE rejects a zero-stock replacement item instead of turning the exchange into a return', () => {
+    const origItem = makeItem('item-orig', 5, 50, 100);
+    const zeroRepl = makeItem('item-zero', 0, 50, 100);
+    const origSale: SaleInvoice = {
+      id: 'sale-h2',
+      invoiceNumber: 'INV-H2',
+      customerId: 'cust-1',
+      customerName: 'Cust',
+      items: [{ itemId: origItem.id, itemName: origItem.name, quantity: 1, unitPrice: 100, discount: 0, total: 100 }],
+      subtotal: 100,
+      discount: 0,
+      extraCharges: [],
+      total: 100,
+      paid: 100,
+      remaining: 0,
+      paymentMethod: 'cash',
+      paymentStatus: 'paid',
+      notes: '',
+      createdAt: TS,
+      createdBy: 'Admin',
+    };
+    const ctx = makeContext({ items: [origItem, zeroRepl], salesInvoices: [origSale] });
+    const exchange: ExchangeInvoice = {
+      id: 'ex-h2',
+      exchangeNumber: 'EXC-H2',
+      originalInvoiceId: origSale.id,
+      originalInvoiceNumber: origSale.invoiceNumber,
+      customerId: 'cust-1',
+      customerName: 'Cust',
+      returnedItems: [{ itemId: origItem.id, itemName: origItem.name, quantity: 1, unitPrice: 100, discount: 0, total: 100 }],
+      newItems: [{ itemId: zeroRepl.id, itemName: zeroRepl.name, quantity: 1, unitPrice: 100, discount: 0, total: 100 }],
+      returnedTotal: 100,
+      newTotal: 100,
+      priceDifference: 0,
+      paid: 0,
+      notes: '',
+      createdAt: TS,
+      createdBy: 'Admin',
+    };
+
+    const next = appReducer(ctx, { type: 'ADD_EXCHANGE', payload: exchange });
+    expect(next.data.exchanges).toHaveLength(0);
+    expect(next.data.items.find(i => i.id === origItem.id)?.stockQuantity).toBe(5);
+  });
+
+  it('H3 & Extra Collection Sync: keeps credit sale partial after downward exchange and settles to paid on full collection', () => {
+    const itemA = makeItem('item-a', 5, 3000, 5000);
+    const itemB = makeItem('item-b', 5, 2500, 3933);
+    const creditSale: SaleInvoice = {
+      id: 'sale-h3',
+      invoiceNumber: 'INV-H3',
+      customerId: 'cust-h3',
+      customerName: 'Tarek',
+      items: [{ itemId: itemA.id, itemName: itemA.name, quantity: 1, unitPrice: 5000, discount: 0, total: 5000 }],
+      subtotal: 5000,
+      discount: 0,
+      extraCharges: [],
+      total: 5000,
+      paid: 0,
+      remaining: 5000,
+      paymentMethod: 'credit',
+      paymentStatus: 'unpaid',
+      notes: '',
+      createdAt: TS,
+      createdBy: 'Admin',
+    };
+    const cust = makeCustomer('cust-h3', 5000);
+    const ctx = makeContext({ items: [itemA, itemB], customers: [cust], salesInvoices: [creditSale] });
+
+    const exchange: ExchangeInvoice = {
+      id: 'ex-h3',
+      exchangeNumber: 'EXC-H3',
+      originalInvoiceId: creditSale.id,
+      originalInvoiceNumber: creditSale.invoiceNumber,
+      customerId: cust.id,
+      customerName: cust.name,
+      returnedItems: [{ itemId: itemA.id, itemName: itemA.name, quantity: 1, unitPrice: 5000, discount: 0, total: 5000 }],
+      newItems: [{ itemId: itemB.id, itemName: itemB.name, quantity: 1, unitPrice: 3933, discount: 0, total: 3933 }],
+      returnedTotal: 5000,
+      newTotal: 3933,
+      priceDifference: -1067,
+      paid: 0,
+      notes: '',
+      createdAt: TS,
+      createdBy: 'Admin',
+    };
+
+    const afterEx = appReducer(ctx, { type: 'ADD_EXCHANGE', payload: exchange });
+    const invAfterEx = afterEx.data.salesInvoices.find(s => s.id === creditSale.id)!;
+    expect(invAfterEx.remaining).toBe(3933);
+    expect(invAfterEx.paymentStatus).toBe('partial');
+
+    const normalized = normalizeInvoice(invAfterEx, afterEx.data.customers[0], 0, undefined, undefined, {
+      exchanges: afterEx.data.exchanges,
+    });
+    expect(normalized.netAmount).toBe(3933);
+    expect(normalized.effectiveRemaining).toBe(3933);
+
+    const afterCollect = appReducer(afterEx, {
+      type: 'UPDATE_SALE',
+      payload: { ...invAfterEx, paid: 3933, remaining: 0, paymentStatus: 'paid' },
+    });
+    const settled = afterCollect.data.salesInvoices.find(s => s.id === creditSale.id)!;
+    expect(settled.remaining).toBe(0);
+    expect(settled.paymentStatus).toBe('paid');
+  });
+
+  it('M3: BUILTIN_SECTORS.pharmacy enables expiry tracking without clothing size/color and ADD_PURCHASE propagates batch/expiry', () => {
+    expect(BUILTIN_SECTORS.pharmacy.showExpiryDate).toBe(true);
+    expect(BUILTIN_SECTORS.pharmacy.showColorSize).toBe(false);
+    expect(BUILTIN_SECTORS.pharmacy.allowNegativeStock).toBe(false);
+
+    const med = makeItem('item-med', 10, 20, 35);
+    const ctx = makeContext({
+      items: [med],
+      suppliers: [{
+        id: 'sup-1',
+        name: 'PharmaDist',
+        nameAr: 'فارما ديست',
+        phone: '0100000000',
+        email: '',
+        address: '',
+        balance: 0,
+        isActive: true,
+        createdAt: TS,
+      }],
+    });
+    const next = appReducer(ctx, {
+      type: 'ADD_PURCHASE',
+      payload: {
+        id: 'pur-m3',
+        invoiceNumber: 'PO-M3',
+        supplierId: 'sup-1',
+        supplierName: 'PharmaDist',
+        items: [{
+          itemId: med.id,
+          itemName: med.name,
+          quantity: 5,
+          unitPrice: 22,
+          discount: 0,
+          total: 110,
+          batchNumber: 'B-2026-09',
+          expiryDate: '2027-06-30',
+        }],
+        subtotal: 110,
+        discount: 0,
+        shippingCost: 0,
+        extraCharges: [],
+        total: 110,
+        paid: 110,
+        remaining: 0,
+        paymentStatus: 'paid',
+        notes: '',
+        createdAt: TS,
+        createdBy: 'Admin',
+      },
+    });
+    const updatedMed = next.data.items.find(i => i.id === med.id)!;
+    expect(updatedMed.batchNumber).toBe('B-2026-09');
+    expect(updatedMed.expiryDate).toBe('2027-06-30');
+  });
+
+  it('L5: enforces safe ADD/DELETE guards for warehouses and branches', () => {
+    const stockedItem: Item = {
+      ...makeItem('item-wh', 4, 10, 20),
+      stockByWarehouse: [{ warehouseId: 'wh-branch', quantity: 4 }],
+    };
+    let ctx = makeContext({
+      items: [stockedItem],
+      activeBranchId: 'br-active',
+      branches: [
+        { id: 'br-active', name: 'Main Branch', nameAr: 'الفرع الرئيسي', isActive: true, createdAt: TS },
+        { id: 'br-spare', name: 'Spare Branch', nameAr: 'فرع إضافي', isActive: true, createdAt: TS },
+      ],
+    });
+
+    ctx = appReducer(ctx, {
+      type: 'ADD_WAREHOUSE',
+      payload: { id: 'wh-branch', name: 'Branch WH', nameAr: 'مخزن الفرع', code: 'WH-2', isMain: false, isActive: true, createdAt: TS },
+    });
+    ctx = appReducer(ctx, {
+      type: 'ADD_WAREHOUSE',
+      payload: { id: 'wh-empty', name: 'Empty WH', nameAr: 'مخزن فارغ', code: 'WH-3', isMain: false, isActive: true, createdAt: TS },
+    });
+
+    // Cannot delete main warehouse or stocked warehouse
+    ctx = appReducer(ctx, { type: 'DELETE_WAREHOUSE', payload: MAIN_WAREHOUSE_ID });
+    ctx = appReducer(ctx, { type: 'DELETE_WAREHOUSE', payload: 'wh-branch' });
+    expect(ctx.data.warehouses?.some(w => w.id === 'wh-branch')).toBe(true);
+
+    // Can delete empty unreferenced warehouse
+    ctx = appReducer(ctx, { type: 'DELETE_WAREHOUSE', payload: 'wh-empty' });
+    expect(ctx.data.warehouses?.some(w => w.id === 'wh-empty')).toBe(false);
+
+    // Cannot delete active branch, can delete unused spare branch
+    ctx = appReducer(ctx, { type: 'DELETE_BRANCH', payload: 'br-active' });
+    ctx = appReducer(ctx, { type: 'DELETE_BRANCH', payload: 'br-spare' });
+    expect(ctx.data.branches?.some(b => b.id === 'br-active')).toBe(true);
+    expect(ctx.data.branches?.some(b => b.id === 'br-spare')).toBe(false);
   });
 });

@@ -13,7 +13,7 @@ type Selection = { startRow: number; startColumn: number; endRow: number; endCol
 type PendingTemplateImport = { source: 'Excel' | 'PDF' | 'Vision'; name: string; layout: InvoiceSpreadsheetLayout };
 type CopiedCell = Pick<InvoiceSheetCell, 'value' | 'imageData' | 'imageAlt' | 'qrValue' | 'style' | 'rowSpan' | 'columnSpan'> & { rowOffset: number; columnOffset: number };
 const normalise = (selection: Selection) => ({ startRow: Math.min(selection.startRow, selection.endRow), endRow: Math.max(selection.startRow, selection.endRow), startColumn: Math.min(selection.startColumn, selection.endColumn), endColumn: Math.max(selection.startColumn, selection.endColumn) });
-const sampleValues: Record<string, string> = { '{{company.name}}': 'اسم الشركة', '{{company.logo}}': 'Logo', '{{company.phone}}': '01000000000', '{{company.email}}': 'email@example.com', '{{company.address}}': 'عنوان الشركة', '{{company.taxId}}': '123-456-789', '{{invoice.number}}': 'INV-00001', '{{invoice.dateTime}}': new Date().toLocaleString('ar-EG'), '{{customer.name}}': 'اسم العميل', '{{owner.name1}}': 'اسم المالك الأول', '{{owner.name2}}': 'اسم المالك الثاني', '{{seller.name}}': 'البائع', '{{management.name}}': 'الإدارة', '{{invoice.subtotal}}': '1,096.49 ج.م', '{{invoice.discount}}': '0.00 ج.م', '{{invoice.tax}}': '153.51 ج.م', '{{invoice.total}}': '1,250.00 ج.م', '{{customer.balance}}': '150.00 ج.م', '{{invoice.paid}}': '500.00 ج.م', '{{invoice.net}}': '900.00 ج.م', ...Object.fromEntries(Array.from({ length: 15 }, (_, i) => [[`{{item.${i}.code}}`, i < 2 ? `P-${1001 + i}` : ''], [`{{item.${i}.name}}`, i < 2 ? `صنف ${i + 1}` : ''], [`{{item.${i}.qty}}`, i < 2 ? '5' : ''], [`{{item.${i}.price}}`, i < 2 ? '50.00 ج.م' : ''], [`{{item.${i}.discount}}`, i < 2 ? '0.00 ج.م' : ''], [`{{item.${i}.total}}`, i < 2 ? '250.00 ج.م' : '']]).flat()) };
+const sampleValues: Record<string, string> = { '{{company.name}}': 'اسم الشركة', '{{company.logo}}': 'Logo', '{{company.phone}}': '01000000000', '{{company.email}}': 'email@example.com', '{{company.address}}': 'عنوان الشركة', '{{company.taxId}}': '123-456-789', '{{invoice.number}}': 'INV-00001', '{{invoice.dateTime}}': new Date().toLocaleString('ar-EG'), '{{customer.name}}': 'اسم العميل', '{{owner.name1}}': 'اسم المالك الأول', '{{owner.name2}}': 'اسم المالك الثاني', '{{seller.name}}': 'البائع', '{{management.name}}': 'الإدارة', '{{invoice.subtotal}}': '1,096.49 ج.م', '{{invoice.discount}}': '0.00 ج.م', '{{invoice.tax}}': '153.51 ج.م', '{{invoice.total}}': '1,250.00 ج.م', '{{invoice.adjustments}}': '0.00 ج.م', '{{customer.balance}}': '150.00 ج.م', '{{invoice.paid}}': '500.00 ج.م', '{{invoice.net}}': '900.00 ج.م', ...Object.fromEntries(Array.from({ length: 15 }, (_, i) => [[`{{item.${i}.code}}`, i < 2 ? `P-${1001 + i}` : ''], [`{{item.${i}.name}}`, i < 2 ? `صنف ${i + 1}` : ''], [`{{item.${i}.qty}}`, i < 2 ? '5' : ''], [`{{item.${i}.price}}`, i < 2 ? '50.00 ج.م' : ''], [`{{item.${i}.discount}}`, i < 2 ? '0.00 ج.م' : ''], [`{{item.${i}.total}}`, i < 2 ? '250.00 ج.م' : '']]).flat()) };
 const tokens = Object.keys(sampleValues);
 const MAX_EXCEL_TEMPLATE_BYTES = 10 * 1024 * 1024;
 const MAX_PDF_TEMPLATE_BYTES = 15 * 1024 * 1024;
@@ -502,6 +502,7 @@ function XLSXColumnName(index: number): string {
 
 const EN_PREVIEW_LABELS: Record<string, string> = {
   'رقم هاتف الشركة': 'Company Phone',
+  'الرقم الضريبي': 'Tax ID',
   'التاريخ والوقت': 'Date & Time',
   'رقم الفاتورة': 'Invoice #',
   'رقم الفاتورة:': 'Invoice #:',
@@ -515,6 +516,7 @@ const EN_PREVIEW_LABELS: Record<string, string> = {
   'السعر': 'Price',
   'الإجمالي': 'Total',
   'الإجمالي Total': 'Total',
+  'ضريبة القيمة المضافة VAT': 'VAT',
   'حساب سابق': 'Previous Balance',
   'تحت الحساب': 'Paid / Deposit',
   'الصافي Net': 'Net Balance',
@@ -540,6 +542,7 @@ export function InvoiceSpreadsheetPreview({ sheet, invoice, company, design, isR
     '{{invoice.discount}}': formatMoney(invoice.discount || 0, currency),
     '{{invoice.tax}}': formatMoney(invoice.taxAmount || 0, currency),
     '{{invoice.total}}': formatMoney(invoice.total, currency),
+    '{{invoice.adjustments}}': formatMoney(invoice.adjustmentsCredit || 0, currency),
     '{{customer.balance}}': formatMoney(invoice.previousBalance || 0, currency),
     '{{invoice.paid}}': formatMoney(invoice.downPayment || 0, currency),
     '{{invoice.net}}': formatMoney(invoice.netAmount ?? invoice.total + (invoice.previousBalance || 0) - (invoice.downPayment || 0), currency),
@@ -587,6 +590,27 @@ export function InvoiceSpreadsheetPreview({ sheet, invoice, company, design, isR
         ? values[cell.value]
         : (!isRTL && EN_PREVIEW_LABELS[cell.value]) || cell.value;
     const content = isSafeCellImage(cell.imageData) ? <img src={cell.imageData} alt={cell.imageAlt || 'صورة الفاتورة'} className="h-full w-full object-contain" /> : cell.value === '{{company.logo}}' ? (design.showLogo && design.logo ? <img src={design.logo} alt="Logo" className="h-full w-full object-contain" /> : null) : resolvedVal;
-    return <div key={cell.id} style={boxStyle} className="px-2 py-1 whitespace-normal break-words">{content}</div>;
-  })}</div></div>;
+    return <div key={cell.id} style={boxStyle} className={`px-2 py-1 ${cell.value === '{{company.phone}}' ? 'whitespace-nowrap' : 'whitespace-normal break-words'}`}>{content}</div>;
+  })}</div>{!hideSummary && invoice.adjustmentLines && invoice.adjustmentLines.length > 0 && (
+    <div className="mt-3 rounded border border-black bg-slate-50 p-3 text-xs text-black" style={{ width: sheet.columnWidths.reduce((s, w) => s + w, 0) }}>
+      <p className="font-bold border-b border-slate-300 pb-1 mb-1.5">
+        {isRTL ? 'ملخص الاستبدالات والمرتجعات المرتبطة بالفاتورة' : 'Linked Exchanges & Returns'}
+      </p>
+      <div className="space-y-1">
+        {invoice.adjustmentLines.map((adj, idx) => (
+          <div key={idx} className="flex justify-between gap-3">
+            <span>
+              <strong>{adj.kind === 'exchange' ? (isRTL ? 'استبدال' : 'Exchange') : (isRTL ? 'مرتجع' : 'Return')} #{adj.ref}</strong>: {isRTL ? 'مرتجع:' : 'Returned:'} {adj.returnedSummary}
+              {adj.replacementSummary ? ` ← ${isRTL ? 'بديل:' : 'New:'} ${adj.replacementSummary}` : ''}
+            </span>
+            <span dir="ltr" className="font-mono whitespace-nowrap">{formatMoney(adj.netDelta, currency)}</span>
+          </div>
+        ))}
+      </div>
+      <div className="mt-2 pt-1.5 border-t border-slate-400 flex justify-between font-bold">
+        <span>{isRTL ? 'صافي الرصيد المستحق بعد التسوية' : 'Adjusted Balance Due'}</span>
+        <span className="font-mono">{formatMoney(invoice.effectiveRemaining ?? invoice.netAmount ?? invoice.total, currency)}</span>
+      </div>
+    </div>
+  )}</div>;
 }

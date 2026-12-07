@@ -65,6 +65,15 @@ export function Exchange() {
     ? round2(Math.min(Math.abs(priceDifference), selectedInvoice ? cashAvailableForSale(state.data, selectedInvoice) : 0))
     : 0;
 
+  const allowNegativeStock = state.data.sectorProfile?.allowNegativeStock === true;
+  const getAvailableReplacementStock = (itemId: string) => {
+    const dbStock = items.find(i => i.id === itemId)?.stockQuantity || 0;
+    const returnedNow = returnedItems
+      .filter(r => r.itemId === itemId)
+      .reduce((sum, r) => sum + r.quantity, 0);
+    return round2(dbStock + returnedNow);
+  };
+
   useEffect(() => {
     if (!showModal) return;
     if (isWalkIn || !paidManuallyEdited) {
@@ -78,9 +87,20 @@ export function Exchange() {
   };
 
   const addNewRow = (itemId: string) => {
+    if (!itemId) return;
     const it = items.find(i => i.id === itemId);
     if (!it) return;
     if (newRows.some(r => r.itemId === itemId)) return;
+    const availableStock = getAvailableReplacementStock(itemId);
+    if (!allowNegativeStock && availableStock <= 0) {
+      toast.error(
+        isRTL
+          ? `الصنف "${it.nameAr || it.name}" غير متوفر بالمخزون (الرصيد: 0).`
+          : `Item "${it.name}" is out of stock (available: 0).`,
+      );
+      setAddItemId('');
+      return;
+    }
     // The reducer snapshots again on posting; retaining it in the UI payload
     // makes the draft/preview truthful as well.
     setNewRows([...newRows, { itemId: it.id, itemName: isRTL ? it.nameAr : it.name, quantity: 1, unitPrice: it.salePrice, unitCost: it.averageCost ?? it.purchasePrice, discount: 0, total: it.salePrice }]);
@@ -88,13 +108,46 @@ export function Exchange() {
   };
 
   const updateRow = (itemId: string, patch: Partial<SaleItem>) => {
-    setNewRows(newRows.map(r => (r.itemId === itemId ? { ...r, ...patch, total: (patch.quantity ?? r.quantity) * (patch.unitPrice ?? r.unitPrice) } : r)));
+    if (patch.quantity !== undefined) {
+      const availableStock = getAvailableReplacementStock(itemId);
+      if (!allowNegativeStock && patch.quantity > availableStock) {
+        const it = items.find(i => i.id === itemId);
+        toast.warning(
+          isRTL
+            ? `الكمية المتاحة من "${it?.nameAr || it?.name || itemId}" هي ${availableStock} فقط.`
+            : `Only ${availableStock} in stock for "${it?.name || itemId}".`,
+        );
+        patch = { ...patch, quantity: Math.max(1, availableStock) };
+      }
+    }
+    setNewRows(newRows.map(r => (r.itemId === itemId ? { ...r, ...patch, total: round2((patch.quantity ?? r.quantity) * (patch.unitPrice ?? r.unitPrice)) } : r)));
   };
 
   const save = () => {
     if (returnedItems.length === 0) {
       toast.error(isRTL ? 'يجب اختيار صنف مرتجع واحد على الأقل لإتمام الاستبدال.' : 'Select at least one returned item to create an exchange.');
       return;
+    }
+    if (newRows.length === 0) {
+      toast.error(
+        isRTL
+          ? 'عملية الاستبدال تتطلب إضافة صنف بديل واحد على الأقل. للإرجاع دون بديل استخدم شاشة المرتجعات.'
+          : 'An exchange requires at least one replacement item. Use Returns for a return without replacement.',
+      );
+      return;
+    }
+    if (!allowNegativeStock) {
+      for (const row of newRows) {
+        const availableStock = getAvailableReplacementStock(row.itemId);
+        if (row.quantity > availableStock || availableStock <= 0) {
+          toast.error(
+            isRTL
+              ? `الرصيد المتاح للصنف البديل "${row.itemName}" (${availableStock}) لا يكفي للكمية المطلوبة (${row.quantity}).`
+              : `Insufficient stock for replacement item "${row.itemName}" (available: ${availableStock}, requested: ${row.quantity}).`,
+          );
+          return;
+        }
+      }
     }
     const cust = selectedInvoice?.customerId ? customers.find(c => c.id === selectedInvoice.customerId) : undefined;
     const rawPaid = paid === '' ? 0 : Math.max(0, Math.abs(Number(paid) || 0));
@@ -231,9 +284,15 @@ export function Exchange() {
                 <div className={`flex gap-2 mb-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
                   <select value={addItemId} onChange={e => addNewRow(e.target.value)} className={inp}>
                     <option value="">{t('exchange.addProduct')}</option>
-                    {items.filter(i => i.isActive).map(i => (
-                      <option key={i.id} value={i.id}>{isRTL ? i.nameAr : i.name} — {formatCurrency(i.salePrice)}</option>
-                    ))}
+                    {items.filter(i => i.isActive).map(i => {
+                      const avail = getAvailableReplacementStock(i.id);
+                      const disabled = !allowNegativeStock && avail <= 0;
+                      return (
+                        <option key={i.id} value={i.id} disabled={disabled}>
+                          {isRTL ? i.nameAr : i.name} — {formatCurrency(i.salePrice)} ({isRTL ? 'الرصيد' : 'Stock'}: {avail}{disabled ? (isRTL ? ' — غير متوفر' : ' — Out of stock') : ''})
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
                 {newRows.length > 0 && (
@@ -306,9 +365,15 @@ export function Exchange() {
                 <textarea value={notes} onChange={e => setNotes(e.target.value)} rows={2} className={inp} />
               </div>
 
+              {returnedItems.length > 0 && newRows.length === 0 && (
+                <p className="text-xs text-amber-600 dark:text-amber-400">
+                  {isRTL ? 'أضف صنفًا بديلًا واحدًا على الأقل لإتمام الاستبدال (أو استخدم شاشة المرتجعات للإرجاع فقط).' : 'Add at least one replacement item to complete the exchange (or use Returns for a return only).'}
+                </p>
+              )}
+
               <div className={`flex justify-end gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
                 <button onClick={() => setShowModal(false)} className="px-4 py-2 border border-border rounded-lg text-sm text-muted-foreground">{t('common.cancel')}</button>
-                <button onClick={save} disabled={returnedItems.length === 0} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50">{t('common.save')}</button>
+                <button onClick={save} disabled={returnedItems.length === 0 || newRows.length === 0} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50">{t('common.save')}</button>
               </div>
             </div>
           </div>

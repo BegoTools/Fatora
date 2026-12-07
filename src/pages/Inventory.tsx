@@ -5,11 +5,23 @@ import { toast } from 'sonner';
 import {
   Plus, Search, Edit2, Trash2, Package, AlertTriangle, X, ChevronRight, ChevronLeft,
   Barcode, Download, Upload, Layers, Tag, Ruler, Boxes, Printer, ImagePlus,
+  Warehouse as WarehouseIcon, ArrowLeftRight, ClipboardList, Check, Ban,
 } from 'lucide-react';
 import { hasItemReferences, useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { generateId } from '@/db';
 import type { Item, Category, ItemSubUnit } from '@/types';
+import {
+  MAIN_WAREHOUSE_ID,
+  approveStockCount,
+  approveStockTransfer,
+  cancelStockTransfer,
+  createStockCount,
+  createStockTransfer,
+  dispatchStockTransfer,
+  postStockCount,
+  receiveStockTransfer,
+} from '@/services/warehouse';
 import { PageAIInput } from '@/components/ai/PageAIInput';
 import { exportInventoryToExcel } from '@/services/exportInventory';
 import { MAX_IMPORT_ROWS, sanitizeWorkbookRows } from '@/services/excel';
@@ -35,15 +47,21 @@ const emptyForm = (defaultCat: string): Partial<Item> => ({
   unit: 'piece', purchasePrice: 0, salePrice: 0, wholesalePrice: 0,
   stockQuantity: 0, minStockLevel: 0, description: '', isActive: true,
   subUnits: [], size: '', color: '', manufacturer: '', profitMargin: 0, supplierId: '',
+  batchNumber: '', expiryDate: '',
 });
 
 export function Inventory() {
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
   const { state, dispatch } = useApp();
-  const { can, isOwner } = useAuth();
-  const { items, categories, suppliers } = state.data;
+  const { user, can, isOwner } = useAuth();
+  const { items, categories, suppliers, warehouses = [], stockTransfers = [], stockCounts = [] } = state.data;
   const currency = state.data.company.currencySymbol || '';
+  const showColorSize = Boolean(state.data.sectorProfile?.showColorSize);
+  const showExpiryDate = Boolean(state.data.sectorProfile?.showExpiryDate);
+
+  type InventoryTab = 'items' | 'warehouses' | 'transfers' | 'counts' | 'catalog';
+  const [activeTab, setActiveTab] = useState<InventoryTab>('items');
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
@@ -84,6 +102,32 @@ export function Inventory() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [barcodeModal, setBarcodeModal] = useState(false);
 
+  // warehouses, transfers, counts, catalog state
+  const [whName, setWhName] = useState('');
+  const [whNameAr, setWhNameAr] = useState('');
+  const [whCode, setWhCode] = useState('');
+  const [whAddress, setWhAddress] = useState('');
+  const [editingWarehouseId, setEditingWarehouseId] = useState<string | null>(null);
+
+  const [trFrom, setTrFrom] = useState(MAIN_WAREHOUSE_ID);
+  const [trTo, setTrTo] = useState('');
+  const [trItemId, setTrItemId] = useState('');
+  const [trQty, setTrQty] = useState('1');
+  const [trLines, setTrLines] = useState<{ itemId: string; quantity: number }[]>([]);
+  const [trNotes, setTrNotes] = useState('');
+
+  const [cntWarehouseId, setCntWarehouseId] = useState(MAIN_WAREHOUSE_ID);
+  const [cntItemId, setCntItemId] = useState('');
+  const [cntQty, setCntQty] = useState('');
+  const [cntReason, setCntReason] = useState('');
+  const [cntLines, setCntLines] = useState<{ itemId: string; expectedQuantity: number; countedQuantity: number; reason?: string }[]>([]);
+  const [cntNotes, setCntNotes] = useState('');
+
+  const [catName, setCatName] = useState('');
+  const [catNameAr, setCatNameAr] = useState('');
+  const [editingCatId, setEditingCatId] = useState<string | null>(null);
+  const [newCustomUnit, setNewCustomUnit] = useState('');
+
   const rootCategories = categories.filter(c => !c.parentId);
 
   const getCategoryName = (catId: string) => {
@@ -92,13 +136,20 @@ export function Inventory() {
     return isRTL ? cat.nameAr : cat.name;
   };
 
-  const unitOptions = [
+  const baseUnitOptions = [
     { value: 'piece', label: isRTL ? 'قطعة' : 'Piece' },
     { value: 'box', label: isRTL ? 'صندوق' : 'Box' },
     { value: 'kg', label: isRTL ? 'كيلو جرام' : 'Kilogram' },
     { value: 'liter', label: isRTL ? 'لتر' : 'Liter' },
     { value: 'meter', label: isRTL ? 'متر' : 'Meter' },
     { value: 'carton', label: isRTL ? 'كرتونة' : 'Carton' },
+  ];
+  const customUnits = state.data.company.customUnits || [];
+  const unitOptions = [
+    ...baseUnitOptions,
+    ...customUnits
+      .filter(u => !baseUnitOptions.some(b => b.value.toLowerCase() === u.value.toLowerCase()))
+      .map(u => ({ value: u.value, label: isRTL ? (u.labelAr || u.label) : (u.label || u.labelAr) })),
   ];
 
   const filteredItems = useMemo(() => {
@@ -225,6 +276,8 @@ export function Inventory() {
       categoryId,
       barcodes: extraBarcodes,
       subUnits: formData.subUnits || [],
+      batchNumber: (formData.batchNumber || '').trim() || undefined,
+      expiryDate: (formData.expiryDate || '').trim() || undefined,
     } as Item;
     if (editingItem) {
       dispatch({ type: 'UPDATE_ITEM', payload: { ...editingItem, ...payload, stockQuantity: editingItem.stockQuantity } });
@@ -369,6 +422,7 @@ export function Inventory() {
       categories,
       currencySymbol: currency,
       isRTL,
+      includeCost: canViewCost,
     });
   };
 
@@ -486,6 +540,8 @@ export function Inventory() {
               size: pick(r, 'size', 'المقاس') ? String(pick(r, 'size', 'المقاس')) : '',
               color: pick(r, 'color', 'اللون') ? String(pick(r, 'color', 'اللون')) : '',
               manufacturer: pick(r, 'manufacturer', 'الشركة المصنعة') ? String(pick(r, 'manufacturer', 'الشركة المصنعة')) : '',
+              batchNumber: pick(r, 'batchNumber', 'رقم التشغيلة', 'Batch #') ? String(pick(r, 'batchNumber', 'رقم التشغيلة', 'Batch #')) : '',
+              expiryDate: pick(r, 'expiryDate', 'تاريخ الانتهاء', 'Expiry Date') ? String(pick(r, 'expiryDate', 'تاريخ الانتهاء', 'Expiry Date')) : '',
               profitMargin,
               barcodes: r.barcodes ? String(r.barcodes).split(';').map((s: string) => s.trim()).filter(Boolean) : [],
               subUnits: [],
@@ -576,9 +632,267 @@ export function Inventory() {
     </div>
   );
 
+  const operatorName = user?.name || 'System';
+
+  const getItemWarehouseQty = (item: Item, warehouseId: string): number => {
+    const recorded = item.stockByWarehouse;
+    if (!recorded?.length) return warehouseId === MAIN_WAREHOUSE_ID ? item.stockQuantity : 0;
+    const exact = recorded.find(x => x.warehouseId === warehouseId);
+    if (exact) return exact.quantity;
+    if (warehouseId === MAIN_WAREHOUSE_ID) {
+      return item.stockQuantity - recorded.reduce((total, line) => total + line.quantity, 0);
+    }
+    return 0;
+  };
+
+  const getWarehouseStock = (warehouseId: string, itemId: string): number => {
+    const item = items.find(i => i.id === itemId);
+    return item ? getItemWarehouseQty(item, warehouseId) : 0;
+  };
+
+  const getItemNameById = (itemId: string) => {
+    const it = items.find(i => i.id === itemId);
+    return it ? (isRTL ? it.nameAr : it.name) : itemId;
+  };
+
+  const getWarehouseNameById = (warehouseId: string) => {
+    const wh = warehouses.find(w => w.id === warehouseId);
+    if (!wh) return warehouseId === MAIN_WAREHOUSE_ID ? (isRTL ? 'المخزن الرئيسي' : 'Main Warehouse') : warehouseId;
+    return isRTL ? wh.nameAr : wh.name;
+  };
+
+  const handleSaveWarehouse = () => {
+    const name = whName.trim() || whNameAr.trim();
+    const nameAr = whNameAr.trim() || name;
+    const code = (whCode.trim() || `WH-${warehouses.length + 1}`).toUpperCase();
+    if (!name) {
+      toast.error(isRTL ? 'أدخل اسم المخزن' : 'Enter warehouse name');
+      return;
+    }
+    if (editingWarehouseId) {
+      const existing = warehouses.find(w => w.id === editingWarehouseId);
+      if (!existing) return;
+      dispatch({
+        type: 'UPDATE_WAREHOUSE',
+        payload: { ...existing, name, nameAr, code, address: whAddress.trim() || undefined },
+      });
+      toast.success(isRTL ? 'تم تحديث المخزن' : 'Warehouse updated');
+    } else {
+      dispatch({
+        type: 'ADD_WAREHOUSE',
+        payload: {
+          id: generateId('wh'),
+          name,
+          nameAr,
+          code,
+          address: whAddress.trim() || undefined,
+          isMain: false,
+          isActive: true,
+          createdAt: new Date().toISOString(),
+        },
+      });
+      toast.success(isRTL ? 'تمت إضافة المخزن' : 'Warehouse added');
+    }
+    setEditingWarehouseId(null);
+    setWhName('');
+    setWhNameAr('');
+    setWhCode('');
+    setWhAddress('');
+  };
+
+  const handleDeleteWarehouse = (id: string) => {
+    if (id === MAIN_WAREHOUSE_ID) {
+      toast.error(isRTL ? 'لا يمكن حذف المخزن الرئيسي' : 'Main warehouse cannot be deleted');
+      return;
+    }
+    const whStock = items.some(item => getItemWarehouseQty(item, id) > 0);
+    if (whStock) {
+      toast.error(isRTL ? 'لا يمكن حذف مخزن يحتوي على رصيد أصناف' : 'Cannot delete a warehouse with existing stock');
+      return;
+    }
+    const hasPendingTransfer = stockTransfers.some(t => t.fromWarehouseId === id || t.toWarehouseId === id);
+    if (hasPendingTransfer) {
+      toast.error(isRTL ? 'المخزن مرتبط بتحويلات مخزنية' : 'Warehouse is referenced by stock transfers');
+      return;
+    }
+    dispatch({ type: 'DELETE_WAREHOUSE', payload: id });
+    toast.success(isRTL ? 'تم حذف المخزن' : 'Warehouse deleted');
+  };
+
+  const handleCreateTransfer = () => {
+    if (!trTo || trFrom === trTo) {
+      toast.error(isRTL ? 'اختر مخزن مصدر ومخزن وجهة مختلفين' : 'Choose distinct source and destination warehouses');
+      return;
+    }
+    if (trLines.length === 0) {
+      toast.error(isRTL ? 'أضف صنفًا واحدًا على الأقل للتحويل' : 'Add at least one item to transfer');
+      return;
+    }
+    try {
+      const res = createStockTransfer(state.data, {
+        fromWarehouseId: trFrom,
+        toWarehouseId: trTo,
+        items: trLines,
+        notes: trNotes.trim() || undefined,
+        date: new Date().toISOString().split('T')[0],
+        createdBy: operatorName,
+      });
+      dispatch({ type: 'COMMIT_STATE', payload: res.updatedState });
+      setTrLines([]);
+      setTrNotes('');
+      toast.success(isRTL ? `تم إنشاء مسودة التحويل ${res.transferRecord.transferNumber}` : `Transfer draft ${res.transferRecord.transferNumber} created`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : (isRTL ? 'تعذر إنشاء التحويل' : 'Failed to create transfer'));
+    }
+  };
+
+  const handleTransferAction = (transferId: string, action: 'approve' | 'dispatch' | 'receive' | 'cancel') => {
+    try {
+      let res;
+      if (action === 'approve') res = approveStockTransfer(state.data, transferId, operatorName);
+      else if (action === 'dispatch') res = dispatchStockTransfer(state.data, transferId, operatorName);
+      else if (action === 'cancel') res = cancelStockTransfer(state.data, transferId, operatorName);
+      else {
+        const tr = stockTransfers.find(t => t.id === transferId);
+        if (!tr) return;
+        res = receiveStockTransfer(
+          state.data,
+          transferId,
+          tr.items.map(l => ({ itemId: l.itemId, quantity: Math.max(0, l.quantity - (l.receivedQuantity ?? 0)) })),
+          operatorName,
+        );
+      }
+      dispatch({ type: 'COMMIT_STATE', payload: res.updatedState });
+      toast.success(isRTL ? 'تم تحديث حالة التحويل' : 'Transfer status updated');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : (isRTL ? 'تعذر تنفيذ العملية' : 'Operation failed'));
+    }
+  };
+
+  const handleCreateStockCount = () => {
+    if (cntLines.length === 0) {
+      toast.error(isRTL ? 'أضف صنفًا واحدًا على الأقل للجرد' : 'Add at least one item to count');
+      return;
+    }
+    try {
+      const res = createStockCount(state.data, {
+        warehouseId: cntWarehouseId,
+        lines: cntLines,
+        notes: cntNotes.trim() || undefined,
+        date: new Date().toISOString().split('T')[0],
+        createdBy: operatorName,
+      });
+      dispatch({ type: 'COMMIT_STATE', payload: res.updatedState });
+      setCntLines([]);
+      setCntNotes('');
+      toast.success(isRTL ? `تم إنشاء مسودة الجرد ${res.countRecord.countNumber}` : `Stock count ${res.countRecord.countNumber} created`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : (isRTL ? 'تعذر إنشاء الجرد' : 'Failed to create stock count'));
+    }
+  };
+
+  const handleStockCountAction = (countId: string, action: 'approve' | 'post') => {
+    try {
+      const res = action === 'approve'
+        ? approveStockCount(state.data, countId, operatorName)
+        : postStockCount(state.data, countId, operatorName);
+      dispatch({ type: 'COMMIT_STATE', payload: res.updatedState });
+      toast.success(action === 'approve' ? (isRTL ? 'تم اعتماد الجرد' : 'Stock count approved') : (isRTL ? 'تم ترحيل الجرد وتحديث الأرصدة' : 'Stock count posted'));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : (isRTL ? 'تعذر تحديث الجرد' : 'Failed to update stock count'));
+    }
+  };
+
+  const handleSaveCategory = () => {
+    const name = catName.trim() || catNameAr.trim();
+    const nameAr = catNameAr.trim() || name;
+    if (!name) {
+      toast.error(isRTL ? 'أدخل اسم الفئة' : 'Enter category name');
+      return;
+    }
+    if (editingCatId) {
+      const existing = categories.find(c => c.id === editingCatId);
+      if (!existing) return;
+      dispatch({ type: 'UPDATE_CATEGORY', payload: { ...existing, name, nameAr } });
+      toast.success(isRTL ? 'تم تحديث الفئة' : 'Category updated');
+    } else {
+      dispatch({
+        type: 'ADD_CATEGORY',
+        payload: { id: generateId('cat'), name, nameAr, parentId: null, color: '#6366f1', createdAt: new Date().toISOString() },
+      });
+      toast.success(isRTL ? 'تمت إضافة الفئة' : 'Category added');
+    }
+    setEditingCatId(null);
+    setCatName('');
+    setCatNameAr('');
+  };
+
+  const handleDeleteCategory = (id: string) => {
+    if (items.some(i => i.categoryId === id)) {
+      toast.error(isRTL ? 'لا يمكن حذف فئة مرتبطة بأصناف' : 'Cannot delete category with assigned items');
+      return;
+    }
+    if (categories.some(c => c.parentId === id)) {
+      toast.error(isRTL ? 'لا يمكن حذف فئة تحتوي على فئات فرعية' : 'Cannot delete parent category with sub-categories');
+      return;
+    }
+    dispatch({ type: 'DELETE_CATEGORY', payload: id });
+    toast.success(isRTL ? 'تم حذف الفئة' : 'Category deleted');
+  };
+
+  const handleAddCustomUnit = () => {
+    const label = newCustomUnit.trim();
+    if (!label) return;
+    const slug = label.toLowerCase().replace(/\s+/g, '_');
+    if (
+      unitOptions.some(o => o.value.toLowerCase() === slug || o.label.toLowerCase() === label.toLowerCase()) ||
+      customUnits.some(u => u.value.toLowerCase() === slug || u.label.toLowerCase() === label.toLowerCase() || u.labelAr.toLowerCase() === label.toLowerCase())
+    ) {
+      toast.error(isRTL ? 'هذه الوحدة موجودة بالفعل' : 'Unit already exists');
+      return;
+    }
+    dispatch({
+      type: 'UPDATE_COMPANY',
+      payload: { ...state.data.company, customUnits: [...customUnits, { value: slug, label, labelAr: label }] },
+    });
+    setNewCustomUnit('');
+    toast.success(isRTL ? 'تمت إضافة الوحدة' : 'Unit added');
+  };
+
+  const handleRemoveCustomUnit = (unitValue: string) => {
+    dispatch({
+      type: 'UPDATE_COMPANY',
+      payload: { ...state.data.company, customUnits: customUnits.filter(x => x.value !== unitValue) },
+    });
+    toast.success(isRTL ? 'تم حذف الوحدة' : 'Unit removed');
+  };
+
   return (
     <div className="space-y-4">
       <PageAIInput contextType={isRTL ? 'المخزون' : 'Inventory'} />
+
+      {/* ── Sub-tabs for Items, Warehouses, Transfers, Stock Counts, Categories & Units ── */}
+      <div className={`flex flex-wrap gap-1.5 bg-card border border-border rounded-xl p-1.5 ${isRTL ? 'flex-row-reverse' : ''}`}>
+        {([
+          { id: 'items', label: isRTL ? 'الأصناف' : 'Items', icon: <Package size={14} /> },
+          { id: 'warehouses', label: isRTL ? 'المخازن' : 'Warehouses', icon: <WarehouseIcon size={14} /> },
+          { id: 'transfers', label: isRTL ? 'تحويلات المخزون' : 'Transfers', icon: <ArrowLeftRight size={14} /> },
+          { id: 'counts', label: isRTL ? 'جرد المخزون' : 'Stock Counts', icon: <ClipboardList size={14} /> },
+          { id: 'catalog', label: isRTL ? 'الفئات والوحدات' : 'Categories & Units', icon: <Tag size={14} /> },
+        ] as { id: InventoryTab; label: string; icon: React.ReactNode }[]).map(tab => (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => setActiveTab(tab.id)}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${activeTab === tab.id ? 'bg-primary text-primary-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground hover:bg-accent'} ${isRTL ? 'flex-row-reverse' : ''}`}
+          >
+            {tab.icon}
+            <span>{tab.label}</span>
+          </button>
+        ))}
+      </div>
+
+      {activeTab === 'items' && (<>
 
       <div className={`grid grid-cols-1 sm:grid-cols-2 ${canViewCost ? 'lg:grid-cols-4' : 'lg:grid-cols-3'} gap-4`}>
         <StatCard label={t('common.total')} value={totalItems} icon={<Package size={20} className="text-primary" />} bg="bg-primary/10" color="text-foreground" />
@@ -674,6 +988,8 @@ export function Inventory() {
                           <div className="flex flex-wrap gap-1 mt-0.5">
                             {item.size && <span className="text-[10px] bg-surface-container-high text-on-surface px-1.5 py-0.5 rounded">{t('inventory.size')}: {item.size}</span>}
                             {item.color && <span className="text-[10px] bg-surface-container-high text-on-surface px-1.5 py-0.5 rounded">{t('inventory.color')}: {item.color}</span>}
+                            {item.batchNumber && <span className="text-[10px] bg-sky-100 text-sky-800 dark:bg-sky-900/40 dark:text-sky-300 px-1.5 py-0.5 rounded font-numeric">{isRTL ? `تشغيلة: ${item.batchNumber}` : `Batch: ${item.batchNumber}`}</span>}
+                            {item.expiryDate && <span className="text-[10px] bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300 px-1.5 py-0.5 rounded font-numeric">{isRTL ? `انتهاء: ${item.expiryDate}` : `Exp: ${item.expiryDate}`}</span>}
                             {(item.subUnits || []).map((s, i) => <span key={i} className="text-[10px] bg-secondary-container text-on-secondary-container px-1.5 py-0.5 rounded">{s.name} ×{s.factor}</span>)}
                           </div>
                         </div>
@@ -700,7 +1016,9 @@ export function Inventory() {
                           <button onClick={() => openStock('receipt', item)} title={t('inventory.stockReceipt')} className="p-1.5 rounded hover:bg-emerald-100 text-emerald-600"><Boxes size={14} /></button>
                           <button onClick={() => openStock('issue', item)} title={t('inventory.stockIssue')} className="p-1.5 rounded hover:bg-amber-100 text-amber-600"><Layers size={14} /></button>
                           <button onClick={() => openStock('damage', item)} title={t('inventory.stockDamage')} className="p-1.5 rounded hover:bg-red-100 text-red-600"><AlertTriangle size={14} /></button>
-                          <button onClick={() => setVariantsModal(item)} title={t('inventory.bulkVariants')} className="p-1.5 rounded hover:bg-primary/10 text-primary"><Ruler size={14} /></button>
+                          {showColorSize && (
+                            <button onClick={() => setVariantsModal(item)} title={t('inventory.bulkVariants')} className="p-1.5 rounded hover:bg-primary/10 text-primary"><Ruler size={14} /></button>
+                          )}
                         </>)}
                         {can('inventory', 'delete') && (<button onClick={() => handleDelete(item.id)} className="p-1.5 rounded hover:bg-destructive/10 text-red-600 dark:text-red-400 transition-colors"><Trash2 size={14} /></button>)}
                       </div>
@@ -724,6 +1042,384 @@ export function Inventory() {
           </div>
         )}
       </div>
+      </>)}
+
+      {/* ── Warehouses Tab ── */}
+      {activeTab === 'warehouses' && (
+        <div className="space-y-4">
+          {can('inventory', 'edit') && (
+            <div className="bg-card rounded-xl border border-border p-4 space-y-3">
+              <h3 className="text-sm font-bold text-foreground">{editingWarehouseId ? (isRTL ? 'تعديل مخزن' : 'Edit Warehouse') : (isRTL ? 'إضافة مخزن جديد' : 'Add Warehouse')}</h3>
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                <input value={whNameAr} onChange={e => setWhNameAr(e.target.value)} placeholder={isRTL ? 'الاسم بالعربية' : 'Arabic Name'} className="px-3 py-2 border border-border rounded-lg text-sm" />
+                <input value={whName} onChange={e => setWhName(e.target.value)} placeholder={isRTL ? 'الاسم بالإنجليزية' : 'English Name'} className="px-3 py-2 border border-border rounded-lg text-sm" />
+                <input value={whCode} onChange={e => setWhCode(e.target.value)} placeholder={isRTL ? 'الكود (مثال WH-2)' : 'Code (e.g. WH-2)'} className="px-3 py-2 border border-border rounded-lg text-sm font-numeric" />
+                <input value={whAddress} onChange={e => setWhAddress(e.target.value)} placeholder={isRTL ? 'العنوان (اختياري)' : 'Address (optional)'} className="px-3 py-2 border border-border rounded-lg text-sm" />
+              </div>
+              <div className={`flex gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                <button type="button" onClick={handleSaveWarehouse} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-xs font-medium hover:bg-primary/90">
+                  {editingWarehouseId ? (isRTL ? 'حفظ التعديل' : 'Save Changes') : (isRTL ? 'إضافة مخزن' : 'Add Warehouse')}
+                </button>
+                {editingWarehouseId && (
+                  <button type="button" onClick={() => { setEditingWarehouseId(null); setWhName(''); setWhNameAr(''); setWhCode(''); setWhAddress(''); }} className="px-3 py-2 border border-border rounded-lg text-xs text-muted-foreground">
+                    {t('common.cancel')}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          <div className="bg-card rounded-xl border border-border overflow-hidden">
+            <table className="w-full text-sm">
+              <thead className="bg-muted/50 text-xs text-muted-foreground">
+                <tr>
+                  <th className={`py-3 px-4 ${isRTL ? 'text-right' : 'text-left'}`}>{isRTL ? 'الكود' : 'Code'}</th>
+                  <th className={`py-3 px-4 ${isRTL ? 'text-right' : 'text-left'}`}>{isRTL ? 'اسم المخزن' : 'Warehouse'}</th>
+                  <th className="py-3 px-4 text-center">{isRTL ? 'إجمالي الوحدات' : 'Total Units'}</th>
+                  <th className="py-3 px-4 text-center">{isRTL ? 'الحالة' : 'Status'}</th>
+                  <th className="py-3 px-4 text-center">{t('common.actions')}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {warehouses.map(wh => {
+                  const totalUnits = items.reduce((sum, item) => sum + getItemWarehouseQty(item, wh.id), 0);
+                  return (
+                    <tr key={wh.id} className="hover:bg-accent/30">
+                      <td className="py-3 px-4 font-mono text-xs">{wh.code}</td>
+                      <td className="py-3 px-4 font-medium">
+                        <div>{isRTL ? wh.nameAr : wh.name}</div>
+                        {wh.address && <div className="text-[11px] text-muted-foreground">{wh.address}</div>}
+                      </td>
+                      <td className="py-3 px-4 text-center font-numeric font-medium">{totalUnits}</td>
+                      <td className="py-3 px-4 text-center">
+                        <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${wh.isActive ? 'bg-emerald-100 text-emerald-700' : 'bg-muted text-muted-foreground'}`}>
+                          {wh.isMain ? (isRTL ? 'رئيسي' : 'Main') : (wh.isActive ? (isRTL ? 'نشط' : 'Active') : (isRTL ? 'معطل' : 'Inactive'))}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="flex items-center justify-center gap-1">
+                          {can('inventory', 'edit') && (
+                            <>
+                              <button type="button" onClick={() => { setEditingWarehouseId(wh.id); setWhName(wh.name); setWhNameAr(wh.nameAr); setWhCode(wh.code); setWhAddress(wh.address || ''); }} className="p-1.5 rounded hover:bg-primary/10 text-primary"><Edit2 size={14} /></button>
+                              {!wh.isMain && (
+                                <button type="button" onClick={() => handleDeleteWarehouse(wh.id)} className="p-1.5 rounded hover:bg-red-100 text-red-600"><Trash2 size={14} /></button>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* ── Transfers Tab ── */}
+      {activeTab === 'transfers' && (
+        <div className="space-y-4">
+          {can('inventory', 'edit') && (
+            <div className="bg-card rounded-xl border border-border p-4 space-y-3">
+              <h3 className="text-sm font-bold text-foreground">{isRTL ? 'إنشاء تحويل مخزني جديد' : 'Create Stock Transfer'}</h3>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs text-muted-foreground mb-1">{isRTL ? 'من مخزن' : 'From Warehouse'}</label>
+                  <select value={trFrom} onChange={e => setTrFrom(e.target.value)} className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-card">
+                    {warehouses.filter(w => w.isActive).map(w => <option key={w.id} value={w.id}>{isRTL ? w.nameAr : w.name}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-muted-foreground mb-1">{isRTL ? 'إلى مخزن' : 'To Warehouse'}</label>
+                  <select value={trTo} onChange={e => setTrTo(e.target.value)} className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-card">
+                    <option value="">{isRTL ? '-- اختر الوجهة --' : '-- Select Destination --'}</option>
+                    {warehouses.filter(w => w.isActive && w.id !== trFrom).map(w => <option key={w.id} value={w.id}>{isRTL ? w.nameAr : w.name}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-muted-foreground mb-1">{isRTL ? 'ملاحظات' : 'Notes'}</label>
+                  <input value={trNotes} onChange={e => setTrNotes(e.target.value)} placeholder={isRTL ? 'ملاحظات التحويل' : 'Transfer notes'} className="w-full px-3 py-2 border border-border rounded-lg text-sm" />
+                </div>
+              </div>
+              <div className={`flex flex-wrap items-end gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                <div className="flex-1 min-w-[200px]">
+                  <label className="block text-xs text-muted-foreground mb-1">{isRTL ? 'الصنف' : 'Item'}</label>
+                  <select value={trItemId} onChange={e => setTrItemId(e.target.value)} className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-card">
+                    <option value="">{isRTL ? '-- اختر صنف --' : '-- Select Item --'}</option>
+                    {items.map(i => <option key={i.id} value={i.id}>{isRTL ? i.nameAr : i.name} ({isRTL ? 'المتاح:' : 'Avail:'} {getWarehouseStock(trFrom, i.id)})</option>)}
+                  </select>
+                </div>
+                <div className="w-28">
+                  <label className="block text-xs text-muted-foreground mb-1">{isRTL ? 'الكمية' : 'Qty'}</label>
+                  <input type="number" min={1} value={trQty} onChange={e => setTrQty(e.target.value)} className="w-full px-3 py-2 border border-border rounded-lg text-sm font-numeric" />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const q = Number(trQty);
+                    if (!trItemId || !(q > 0)) return;
+                    setTrLines(prev => {
+                      const existing = prev.find(l => l.itemId === trItemId);
+                      if (existing) return prev.map(l => l.itemId === trItemId ? { ...l, quantity: l.quantity + q } : l);
+                      return [...prev, { itemId: trItemId, quantity: q }];
+                    });
+                    setTrItemId('');
+                    setTrQty('1');
+                  }}
+                  className="px-3 py-2 border border-border rounded-lg text-xs font-medium hover:bg-accent"
+                >
+                  {isRTL ? '+ إضافة سطر' : '+ Add Line'}
+                </button>
+                <button type="button" onClick={handleCreateTransfer} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-xs font-medium hover:bg-primary/90">
+                  {isRTL ? 'حفظ مسودة التحويل' : 'Create Transfer'}
+                </button>
+              </div>
+              {trLines.length > 0 && (
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {trLines.map(l => (
+                    <span key={l.itemId} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-muted text-xs">
+                      <span>{getItemNameById(l.itemId)} × {l.quantity}</span>
+                      <button type="button" onClick={() => setTrLines(prev => prev.filter(x => x.itemId !== l.itemId))} className="text-red-500"><X size={12} /></button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="bg-card rounded-xl border border-border overflow-hidden">
+            <table className="w-full text-sm">
+              <thead className="bg-muted/50 text-xs text-muted-foreground">
+                <tr>
+                  <th className={`py-3 px-4 ${isRTL ? 'text-right' : 'text-left'}`}>{isRTL ? 'رقم التحويل' : 'Transfer #'}</th>
+                  <th className={`py-3 px-4 ${isRTL ? 'text-right' : 'text-left'}`}>{isRTL ? 'من ← إلى' : 'Route'}</th>
+                  <th className={`py-3 px-4 ${isRTL ? 'text-right' : 'text-left'}`}>{isRTL ? 'الأصناف' : 'Items'}</th>
+                  <th className="py-3 px-4 text-center">{isRTL ? 'الحالة' : 'Status'}</th>
+                  <th className="py-3 px-4 text-center">{t('common.actions')}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {stockTransfers.length === 0 ? (
+                  <tr><td colSpan={5} className="py-8 text-center text-muted-foreground text-xs">{isRTL ? 'لا توجد تحويلات مخزنية بعد' : 'No stock transfers yet'}</td></tr>
+                ) : stockTransfers.map(tr => {
+                  const status = tr.status || 'draft';
+                  return (
+                    <tr key={tr.id} className="hover:bg-accent/30">
+                      <td className="py-3 px-4 font-mono text-xs">{tr.transferNumber}<div className="text-[11px] text-muted-foreground">{tr.date}</div></td>
+                      <td className="py-3 px-4 text-xs">{getWarehouseNameById(tr.fromWarehouseId)} → {getWarehouseNameById(tr.toWarehouseId)}</td>
+                      <td className="py-3 px-4 text-xs">{tr.items.map(i => `${getItemNameById(i.itemId)} (${i.quantity})`).join(', ')}</td>
+                      <td className="py-3 px-4 text-center">
+                        <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                          status === 'posted' ? 'bg-emerald-100 text-emerald-700' :
+                          status === 'cancelled' ? 'bg-red-100 text-red-700' :
+                          'bg-amber-100 text-amber-800'
+                        }`}>{status}</span>
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="flex items-center justify-center gap-1">
+                          {can('inventory', 'edit') && status === 'draft' && (
+                            <button type="button" onClick={() => handleTransferAction(tr.id, 'approve')} className="px-2 py-1 rounded bg-sky-100 text-sky-700 text-[11px] font-medium">{isRTL ? 'اعتماد' : 'Approve'}</button>
+                          )}
+                          {can('inventory', 'edit') && status === 'approved' && (
+                            <button type="button" onClick={() => handleTransferAction(tr.id, 'dispatch')} className="px-2 py-1 rounded bg-indigo-100 text-indigo-700 text-[11px] font-medium">{isRTL ? 'صرف' : 'Dispatch'}</button>
+                          )}
+                          {can('inventory', 'edit') && status === 'in_transit' && (
+                            <button type="button" onClick={() => handleTransferAction(tr.id, 'receive')} className="px-2 py-1 rounded bg-emerald-100 text-emerald-700 text-[11px] font-medium inline-flex items-center gap-1"><Check size={12} />{isRTL ? 'استلام' : 'Receive'}</button>
+                          )}
+                          {can('inventory', 'edit') && (status === 'draft' || status === 'approved') && (
+                            <button type="button" onClick={() => handleTransferAction(tr.id, 'cancel')} className="px-2 py-1 rounded bg-red-100 text-red-700 text-[11px] font-medium inline-flex items-center gap-1"><Ban size={12} />{isRTL ? 'إلغاء' : 'Cancel'}</button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* ── Stock Counts Tab ── */}
+      {activeTab === 'counts' && (
+        <div className="space-y-4">
+          {can('inventory', 'edit') && (
+            <div className="bg-card rounded-xl border border-border p-4 space-y-3">
+              <h3 className="text-sm font-bold text-foreground">{isRTL ? 'جرد مخزني جديد' : 'New Stock Count'}</h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-muted-foreground mb-1">{isRTL ? 'المخزن' : 'Warehouse'}</label>
+                  <select value={cntWarehouseId} onChange={e => setCntWarehouseId(e.target.value)} className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-card">
+                    {warehouses.filter(w => w.isActive).map(w => <option key={w.id} value={w.id}>{isRTL ? w.nameAr : w.name}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-muted-foreground mb-1">{isRTL ? 'ملاحظات' : 'Notes'}</label>
+                  <input value={cntNotes} onChange={e => setCntNotes(e.target.value)} placeholder={isRTL ? 'ملاحظات الجرد' : 'Stock count notes'} className="w-full px-3 py-2 border border-border rounded-lg text-sm" />
+                </div>
+              </div>
+              <div className={`flex flex-wrap items-end gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                <div className="flex-1 min-w-[200px]">
+                  <label className="block text-xs text-muted-foreground mb-1">{isRTL ? 'الصنف' : 'Item'}</label>
+                  <select value={cntItemId} onChange={e => setCntItemId(e.target.value)} className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-card">
+                    <option value="">{isRTL ? '-- اختر صنف --' : '-- Select Item --'}</option>
+                    {items.map(i => <option key={i.id} value={i.id}>{isRTL ? i.nameAr : i.name} ({isRTL ? 'الدفتري:' : 'Book:'} {getWarehouseStock(cntWarehouseId, i.id)})</option>)}
+                  </select>
+                </div>
+                <div className="w-32">
+                  <label className="block text-xs text-muted-foreground mb-1">{isRTL ? 'الكمية الفعلية' : 'Counted Qty'}</label>
+                  <input type="number" min={0} value={cntQty} onChange={e => setCntQty(e.target.value)} className="w-full px-3 py-2 border border-border rounded-lg text-sm font-numeric" />
+                </div>
+                <div className="w-40">
+                  <label className="block text-xs text-muted-foreground mb-1">{isRTL ? 'السبب' : 'Reason'}</label>
+                  <input value={cntReason} onChange={e => setCntReason(e.target.value)} placeholder={isRTL ? 'اختياري' : 'Optional'} className="w-full px-3 py-2 border border-border rounded-lg text-sm" />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!cntItemId || cntQty === '' || Number(cntQty) < 0) return;
+                    const expectedQuantity = getWarehouseStock(cntWarehouseId, cntItemId);
+                    const countedQuantity = Number(cntQty);
+                    setCntLines(prev => {
+                      const filtered = prev.filter(l => l.itemId !== cntItemId);
+                      return [...filtered, { itemId: cntItemId, expectedQuantity, countedQuantity, reason: cntReason.trim() || undefined }];
+                    });
+                    setCntItemId('');
+                    setCntQty('');
+                    setCntReason('');
+                  }}
+                  className="px-3 py-2 border border-border rounded-lg text-xs font-medium hover:bg-accent"
+                >
+                  {isRTL ? '+ إضافة للجرد' : '+ Add Line'}
+                </button>
+                <button type="button" onClick={handleCreateStockCount} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-xs font-medium hover:bg-primary/90">
+                  {isRTL ? 'حفظ الجرد' : 'Save Count'}
+                </button>
+              </div>
+              {cntLines.length > 0 && (
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {cntLines.map(l => {
+                    const variance = l.countedQuantity - l.expectedQuantity;
+                    return (
+                      <span key={l.itemId} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-muted text-xs">
+                        <span>{getItemNameById(l.itemId)}: {l.expectedQuantity} → {l.countedQuantity} ({variance >= 0 ? `+${variance}` : variance})</span>
+                        <button type="button" onClick={() => setCntLines(prev => prev.filter(x => x.itemId !== l.itemId))} className="text-red-500"><X size={12} /></button>
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="bg-card rounded-xl border border-border overflow-hidden">
+            <table className="w-full text-sm">
+              <thead className="bg-muted/50 text-xs text-muted-foreground">
+                <tr>
+                  <th className={`py-3 px-4 ${isRTL ? 'text-right' : 'text-left'}`}>{isRTL ? 'رقم الجرد' : 'Count #'}</th>
+                  <th className={`py-3 px-4 ${isRTL ? 'text-right' : 'text-left'}`}>{isRTL ? 'المخزن' : 'Warehouse'}</th>
+                  <th className={`py-3 px-4 ${isRTL ? 'text-right' : 'text-left'}`}>{isRTL ? 'الفروقات' : 'Variances'}</th>
+                  <th className="py-3 px-4 text-center">{isRTL ? 'الحالة' : 'Status'}</th>
+                  <th className="py-3 px-4 text-center">{t('common.actions')}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {stockCounts.length === 0 ? (
+                  <tr><td colSpan={5} className="py-8 text-center text-muted-foreground text-xs">{isRTL ? 'لا توجد عمليات جرد بعد' : 'No stock counts yet'}</td></tr>
+                ) : stockCounts.map(cnt => (
+                  <tr key={cnt.id} className="hover:bg-accent/30">
+                    <td className="py-3 px-4 font-mono text-xs">{cnt.countNumber}<div className="text-[11px] text-muted-foreground">{cnt.date}</div></td>
+                    <td className="py-3 px-4 text-xs">{getWarehouseNameById(cnt.warehouseId)}</td>
+                    <td className="py-3 px-4 text-xs">{cnt.lines.map(l => {
+                      const variance = l.countedQuantity - l.expectedQuantity;
+                      return `${getItemNameById(l.itemId)} (${variance >= 0 ? `+${variance}` : variance})`;
+                    }).join(', ')}</td>
+                    <td className="py-3 px-4 text-center">
+                      <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${cnt.status === 'posted' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'}`}>{cnt.status}</span>
+                    </td>
+                    <td className="py-3 px-4">
+                      <div className="flex items-center justify-center gap-1">
+                        {can('inventory', 'edit') && cnt.status === 'draft' && (
+                          <button type="button" onClick={() => handleStockCountAction(cnt.id, 'approve')} className="px-2 py-1 rounded bg-sky-100 text-sky-700 text-[11px] font-medium">{isRTL ? 'اعتماد' : 'Approve'}</button>
+                        )}
+                        {can('inventory', 'edit') && cnt.status === 'approved' && (
+                          <button type="button" onClick={() => handleStockCountAction(cnt.id, 'post')} className="px-2 py-1 rounded bg-emerald-100 text-emerald-700 text-[11px] font-medium">{isRTL ? 'ترحيل الجرد' : 'Post Adjustments'}</button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* ── Categories & Units Tab ── */}
+      {activeTab === 'catalog' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="bg-card rounded-xl border border-border p-4 space-y-3">
+            <h3 className="text-sm font-bold text-foreground">{isRTL ? 'إدارة الفئات' : 'Manage Categories'}</h3>
+            {can('inventory', 'edit') && (
+              <div className="flex flex-wrap gap-2">
+                <input value={catNameAr} onChange={e => setCatNameAr(e.target.value)} placeholder={isRTL ? 'اسم الفئة بالعربية' : 'Arabic name'} className="flex-1 min-w-[140px] px-3 py-2 border border-border rounded-lg text-sm" />
+                <input value={catName} onChange={e => setCatName(e.target.value)} placeholder={isRTL ? 'اسم الفئة بالإنجليزية' : 'English name'} className="flex-1 min-w-[140px] px-3 py-2 border border-border rounded-lg text-sm" />
+                <button type="button" onClick={handleSaveCategory} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-xs font-medium hover:bg-primary/90">
+                  {editingCatId ? (isRTL ? 'حفظ' : 'Save') : (isRTL ? 'إضافة' : 'Add')}
+                </button>
+                {editingCatId && (
+                  <button type="button" onClick={() => { setEditingCatId(null); setCatName(''); setCatNameAr(''); }} className="px-3 py-2 border border-border rounded-lg text-xs text-muted-foreground">{t('common.cancel')}</button>
+                )}
+              </div>
+            )}
+            <div className="divide-y divide-border">
+              {categories.map(cat => (
+                <div key={cat.id} className="py-2.5 flex items-center justify-between gap-2 text-sm">
+                  <div>
+                    <span className="font-medium">{isRTL ? cat.nameAr : cat.name}</span>
+                    <span className="text-xs text-muted-foreground ms-2">({items.filter(i => i.categoryId === cat.id).length})</span>
+                  </div>
+                  {can('inventory', 'edit') && (
+                    <div className="flex items-center gap-1">
+                      <button type="button" onClick={() => { setEditingCatId(cat.id); setCatName(cat.name); setCatNameAr(cat.nameAr); }} className="p-1.5 rounded hover:bg-primary/10 text-primary"><Edit2 size={14} /></button>
+                      <button type="button" onClick={() => handleDeleteCategory(cat.id)} className="p-1.5 rounded hover:bg-red-100 text-red-600"><Trash2 size={14} /></button>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="bg-card rounded-xl border border-border p-4 space-y-3">
+            <h3 className="text-sm font-bold text-foreground">{isRTL ? 'وحدات القياس المخصصة' : 'Custom Measurement Units'}</h3>
+            {can('inventory', 'edit') && (
+              <div className="flex gap-2">
+                <input value={newCustomUnit} onChange={e => setNewCustomUnit(e.target.value)} placeholder={isRTL ? 'مثال: شريط / أنبوب / عبوة' : 'e.g. Strip / Pack / Tube'} className="flex-1 px-3 py-2 border border-border rounded-lg text-sm" />
+                <button type="button" onClick={handleAddCustomUnit} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-xs font-medium hover:bg-primary/90">
+                  {isRTL ? 'إضافة وحدة' : 'Add Unit'}
+                </button>
+              </div>
+            )}
+            <div className="space-y-2">
+              <p className="text-xs text-muted-foreground">{isRTL ? 'الوحدات المتاحة في نماذج الأصناف:' : 'Available item units:'}</p>
+              <div className="flex flex-wrap gap-2">
+                {baseUnitOptions.map(u => (
+                  <span key={u.value} className="px-2.5 py-1 rounded-lg bg-muted text-xs text-muted-foreground">{u.label}</span>
+                ))}
+                {customUnits.map(u => (
+                  <span key={u.value} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-primary/10 text-primary text-xs font-medium">
+                    <span>{isRTL ? (u.labelAr || u.label) : (u.label || u.labelAr)}</span>
+                    {can('inventory', 'edit') && (
+                      <button type="button" onClick={() => handleRemoveCustomUnit(u.value)} className="hover:text-red-500"><X size={12} /></button>
+                    )}
+                  </span>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ── Item Add/Edit Modal ── */}
       {showAddModal && (
@@ -809,14 +1505,30 @@ export function Inventory() {
                     {unitOptions.map(o => (<option key={o.value} value={o.value}>{o.label}</option>))}
                   </select>
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-muted-foreground mb-1">{t('inventory.size')}</label>
-                  <input value={formData.size} onChange={e => setFormData({ ...formData, size: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary" placeholder={isRTL ? 'مثال: كبير' : 'e.g. Large'} />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-muted-foreground mb-1">{t('inventory.color')}</label>
-                  <input value={formData.color} onChange={e => setFormData({ ...formData, color: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary" placeholder={isRTL ? 'مثال: أحمر' : 'e.g. Red'} />
-                </div>
+                {(showColorSize || Boolean(editingItem?.size) || Boolean(editingItem?.color)) && (
+                  <>
+                    <div>
+                      <label className="block text-xs font-medium text-muted-foreground mb-1">{t('inventory.size')}</label>
+                      <input value={formData.size} onChange={e => setFormData({ ...formData, size: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary" placeholder={isRTL ? 'مثال: كبير' : 'e.g. Large'} />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-muted-foreground mb-1">{t('inventory.color')}</label>
+                      <input value={formData.color} onChange={e => setFormData({ ...formData, color: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary" placeholder={isRTL ? 'مثال: أحمر' : 'e.g. Red'} />
+                    </div>
+                  </>
+                )}
+                {(showExpiryDate || Boolean(editingItem?.batchNumber) || Boolean(editingItem?.expiryDate)) && (
+                  <>
+                    <div>
+                      <label className="block text-xs font-medium text-muted-foreground mb-1">{isRTL ? 'رقم التشغيلة (Batch)' : 'Batch Number'}</label>
+                      <input value={formData.batchNumber || ''} onChange={e => setFormData({ ...formData, batchNumber: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary font-numeric" placeholder={isRTL ? 'مثال: B-2026-01' : 'e.g. B-2026-01'} />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-muted-foreground mb-1">{isRTL ? 'تاريخ الانتهاء' : 'Expiry Date'}</label>
+                      <input type="date" value={formData.expiryDate || ''} onChange={e => setFormData({ ...formData, expiryDate: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary font-numeric" />
+                    </div>
+                  </>
+                )}
                 <div>
                   <label className="block text-xs font-medium text-muted-foreground mb-1">{t('inventory.manufacturer')}</label>
                   <input value={formData.manufacturer} onChange={e => setFormData({ ...formData, manufacturer: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary" />

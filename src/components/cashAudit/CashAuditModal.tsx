@@ -3,14 +3,14 @@ import { useTranslation } from 'react-i18next';
 import { FocusTrap } from '@/components/ui/FocusTrap';
 import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
-import { saveStateNow } from '@/db';
+import { awaitLatestCloudSync } from '@/db';
 import { round2 } from '@/services/tax';
 import { performCashAudit } from '@/services/cashAudit';
 import { isTreasuryAccountLocked } from '@/services/treasuryControls';
 import { DollarSign, CheckCircle2, AlertTriangle, ShieldAlert } from 'lucide-react';
 
 export function CashAuditModal({ isOpen, onClose }: { isOpen: boolean; onClose: () => void }) {
-  const { state, dispatch, showToast } = useApp();
+  const { state, dispatch, showToast, readOnly } = useApp();
   const { user } = useAuth();
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
@@ -43,6 +43,10 @@ export function CashAuditModal({ isOpen, onClose }: { isOpen: boolean; onClose: 
 
   const handleAudit = async () => {
     if (!currentTreasury) return;
+    if (readOnly) {
+      showToast(isRTL ? 'التطبيق في وضع القراءة فقط.' : 'Application is in read-only mode.', 'warning');
+      return;
+    }
     if (!isValidActual) {
       showToast(isRTL ? 'أدخل الرصيد النقدي الفعلي المعدود' : 'Enter the actual counted cash balance', 'error');
       return;
@@ -66,9 +70,13 @@ export function CashAuditModal({ isOpen, onClose }: { isOpen: boolean; onClose: 
       });
 
       dispatch({ type: 'COMMIT_STATE', payload: updatedState });
-      await saveStateNow(updatedState);
+      const persist = await awaitLatestCloudSync();
 
-      if (auditRecord.status === 'matched') {
+      if (persist.conflict) {
+        showToast(isRTL ? 'تعارض في المزامنة — تم حفظ الجرد محليًا فقط.' : 'Sync conflict — cash audit saved locally only.', 'error');
+      } else if (!persist.cloudOk) {
+        showToast(isRTL ? 'تم حفظ الجرد محليًا وفي انتظار المزامنة السحابية.' : 'Cash audit saved locally; pending cloud sync.', 'warning');
+      } else if (auditRecord.status === 'matched') {
         showToast(t('cashAudit.matchedSuccess'), 'success');
       } else if (auditRecord.status === 'deficit') {
         showToast(t('cashAudit.deficitRecorded', { amount: Math.abs(auditRecord.difference) }), 'warning');

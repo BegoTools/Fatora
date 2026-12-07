@@ -23,6 +23,7 @@ import {
   setFileCache,
   isTauri,
   clearFileStore,
+  clearTenantLocalCache,
   setActiveTeamId,
   getActiveTeamId,
   flushDurableLocalState,
@@ -143,6 +144,7 @@ export function getDefaultState(): AppState {
     maintenanceReceipts: [],
     warehouses: getDefaultWarehouses(),
     stockTransfers: [],
+    stockCounts: [],
     bundleAssemblies: [],
   };
 }
@@ -181,6 +183,7 @@ export async function saveStateDurable(
 export {
   flushDurableLocalState,
   forceOverwriteTenantState,
+  clearTenantLocalCache,
   saveStateNow,
   awaitLatestCloudSync,
   getKnownRemoteVersion,
@@ -280,6 +283,8 @@ export function migrate(state: Partial<AppState>): AppState {
   migrated.customerTransactions = state.customerTransactions || [];
   migrated.warehouses = state.warehouses || getDefaultWarehouses();
   migrated.stockTransfers = state.stockTransfers || [];
+  migrated.stockCounts = state.stockCounts || [];
+  migrated.branches = state.branches || [];
   migrated.bundleAssemblies = state.bundleAssemblies || [];
   migrated.sectorProfile = state.sectorProfile || base.sectorProfile;
   return migrated;

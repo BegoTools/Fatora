@@ -20,6 +20,12 @@ let writeQueue: Promise<void> = Promise.resolve();
 let isWritePending = false;
 let pendingGeneration = 0;
 
+function enqueueSyncOp<T>(fn: () => Promise<T>): Promise<T> {
+  const run = writeQueue.then(fn, fn);
+  writeQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
 export interface LocalSaveStatus {
   ok: boolean;
   generation: number;
@@ -344,7 +350,7 @@ async function pushTenantStateToSupabase(
   return 'synced';
 }
 
-export async function forceSync(): Promise<boolean> {
+async function forceSyncInternal(): Promise<boolean> {
   const user = await getCurrentUser();
   if (!user || !user.teamId) return true;
 
@@ -370,6 +376,7 @@ export async function forceSync(): Promise<boolean> {
         [syncedHashKey(teamId), stateFingerprint(local)],
         [pendingResetKey(teamId), false],
       ]);
+      lastLocalSaveStatus = { ...lastLocalSaveStatus, pendingCloudSync: false };
       emitSyncStatus('success');
       return true;
     }
@@ -384,6 +391,10 @@ export async function forceSync(): Promise<boolean> {
 
   emitSyncStatus('error');
   return false;
+}
+
+export function forceSync(): Promise<boolean> {
+  return enqueueSyncOp(() => forceSyncInternal());
 }
 
 export async function loadFromFile(expectedTeamId?: string | null): Promise<AppState | null> {
@@ -527,7 +538,7 @@ export async function loadFromFile(expectedTeamId?: string | null): Promise<AppS
   if (typeof storedVersion === 'number' && remoteVersion === storedVersion) {
     knownRemoteVersion = remoteVersion;
     fileCache = local;
-    await forceSync();
+    await forceSyncInternal();
     return local;
   }
 
@@ -612,18 +623,21 @@ export function saveToFile(state: AppState, expectedTeamId?: string | null): Pro
 
         const outcome = await pushTenantStateToSupabase(teamId, currentState, knownRemoteVersion);
         if (outcome === 'synced') {
+          const syncedEntries: Array<[string, unknown]> = [
+            [syncedHashKey(teamId), stateFingerprint(currentState)],
+          ];
           // Only clear dirty flag if no newer local mutation arrived while uploading.
           if (pendingGeneration === writeGeneration) {
-            await idbSetMany([
+            syncedEntries.push(
               [pendingKey(teamId), false],
-              [syncedHashKey(teamId), stateFingerprint(currentState)],
               [pendingResetKey(teamId), false],
-            ]);
+            );
             lastLocalSaveStatus = {
               ...lastLocalSaveStatus,
               pendingCloudSync: false,
             };
           }
+          await idbSetMany(syncedEntries);
           emitSyncStatus('success');
         } else if (outcome === 'conflict') {
           hasUnsyncedConflict = true;
@@ -715,15 +729,31 @@ export async function clearFileStore(teamId?: string | null): Promise<void> {
 }
 
 /**
+ * Removes persisted tenant state and sync metadata from IndexedDB on explicit sign-out
+ * so subsequent users on a shared device cannot read prior company records via DevTools.
+ */
+export async function clearTenantLocalCache(teamId?: string | null): Promise<void> {
+  const targetTeamId = teamId !== undefined ? teamId : activeTeamId;
+  const scope = targetTeamId || 'local';
+  await idbDeleteMany([
+    stateKey(targetTeamId),
+    pendingKey(targetTeamId),
+    versionKey(targetTeamId),
+    syncedHashKey(targetTeamId),
+    pendingResetKey(targetTeamId),
+    `auth_roles:${scope}`,
+    `gist_token_${scope}`,
+  ]);
+}
+
+/**
  * Authoritatively overwrites both local durable storage and Supabase `team_data`
  * for the active tenant (used by Reset-to-Zero so old cloud data never returns on reload).
  */
-export async function forceOverwriteTenantState(
+async function forceOverwriteTenantStateInternal(
   state: AppState,
   expectedTeamId?: string | null,
 ): Promise<{ ok: boolean; cloudSynced: boolean; error?: string }> {
-  await writeQueue.catch(() => { /* drain pending writes */ });
-
   const user = await getCurrentUser().catch(() => null);
   const scopedTeamId = expectedTeamId !== undefined ? expectedTeamId : (activeTeamId ?? user?.teamId ?? null);
 
@@ -839,134 +869,158 @@ export async function forceOverwriteTenantState(
   }
 }
 
-export async function pullLatestFromCloud(
+export function forceOverwriteTenantState(
+  state: AppState,
+  expectedTeamId?: string | null,
+): Promise<{ ok: boolean; cloudSynced: boolean; error?: string }> {
+  return enqueueSyncOp(() => forceOverwriteTenantStateInternal(state, expectedTeamId));
+}
+
+export function pullLatestFromCloud(
   expectedTeamId?: string | null,
 ): Promise<{ status: 'updated'; state: AppState } | { status: 'up_to_date' | 'conflict' | 'error' }> {
-  await writeQueue.catch(() => { /* drain pending writes */ });
+  return enqueueSyncOp(async () => {
+    const user = await getCurrentUser().catch(() => null);
+    const teamId = user?.teamId ?? null;
+    if (!teamId) return { status: 'up_to_date' };
+    if (expectedTeamId && expectedTeamId !== teamId) return { status: 'up_to_date' };
 
-  const user = await getCurrentUser().catch(() => null);
-  const teamId = user?.teamId ?? null;
-  if (!teamId) return { status: 'up_to_date' };
-  if (expectedTeamId && expectedTeamId !== teamId) return { status: 'up_to_date' };
+    const hasPendingSync = Boolean(await idbGet<boolean>(pendingKey(teamId)));
+    if (hasPendingSync) {
+      const pushed = await forceSyncInternal();
+      if (hasUnsyncedConflict) return { status: 'conflict' };
+      if (!pushed) return { status: 'error' };
+    }
 
-  const hasPendingSync = Boolean(await idbGet<boolean>(pendingKey(teamId)));
-  if (hasPendingSync) {
-    const pushed = await forceSync();
-    if (hasUnsyncedConflict) return { status: 'conflict' };
-    if (!pushed) return { status: 'error' };
-  }
+    try {
+      const { data, error } = await withTimeout(
+        fetchRemoteTeamData(teamId),
+      );
 
-  try {
-    const { data, error } = await withTimeout(
-      fetchRemoteTeamData(teamId),
-    );
+      if (error || !data) {
+        emitSyncStatus(typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'error');
+        return { status: 'error' };
+      }
 
-    if (error || !data) {
+      const remoteVersion = typeof (data as { version?: unknown }).version === 'number'
+        ? (data as { version: number }).version
+        : 1;
+      const remoteState =
+        data.state_json && typeof data.state_json === 'object' && Object.keys(data.state_json).length > 0
+          ? (data.state_json as AppState)
+          : null;
+
+      if (knownRemoteVersion === null || remoteVersion > knownRemoteVersion) {
+        if (remoteState) {
+          await applyRemoteStateToCache(teamId, remoteState, remoteVersion);
+          emitRemoteStateUpdated(teamId, remoteState, remoteVersion);
+          return { status: 'updated', state: remoteState };
+        }
+        knownRemoteVersion = remoteVersion;
+        await idbSetMany([[versionKey(teamId), remoteVersion]]);
+      }
+
+      emitSyncStatus('success');
+      return { status: 'up_to_date' };
+    } catch {
       emitSyncStatus(typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'error');
       return { status: 'error' };
     }
-
-    const remoteVersion = typeof (data as { version?: unknown }).version === 'number'
-      ? (data as { version: number }).version
-      : 1;
-    const remoteState =
-      data.state_json && typeof data.state_json === 'object' && Object.keys(data.state_json).length > 0
-        ? (data.state_json as AppState)
-        : null;
-
-    if (knownRemoteVersion === null || remoteVersion > knownRemoteVersion) {
-      if (remoteState) {
-        await applyRemoteStateToCache(teamId, remoteState, remoteVersion);
-        emitRemoteStateUpdated(teamId, remoteState, remoteVersion);
-        return { status: 'updated', state: remoteState };
-      }
-      knownRemoteVersion = remoteVersion;
-      await idbSetMany([[versionKey(teamId), remoteVersion]]);
-    }
-
-    emitSyncStatus('success');
-    return { status: 'up_to_date' };
-  } catch {
-    emitSyncStatus(typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'error');
-    return { status: 'error' };
-  }
+  });
 }
 
-export async function saveStateNow(
+export function saveStateNow(
   state: AppState,
   expectedTeamId?: string | null,
 ): Promise<{ localOk: boolean; cloudOk: boolean; conflict?: boolean; error?: string }> {
-  await writeQueue.catch(() => { /* drain queued writes */ });
-  const user = await getCurrentUser().catch(() => null);
-  const scopedTeamId = expectedTeamId !== undefined ? expectedTeamId : (activeTeamId ?? user?.teamId ?? null);
+  return enqueueSyncOp(async () => {
+    const user = await getCurrentUser().catch(() => null);
+    const scopedTeamId = expectedTeamId !== undefined ? expectedTeamId : (activeTeamId ?? user?.teamId ?? null);
 
-  fileCache = state;
-  pendingGeneration += 1;
-  const writeGeneration = pendingGeneration;
+    fileCache = state;
+    pendingGeneration += 1;
+    const writeGeneration = pendingGeneration;
 
-  try {
-    await idbSetMany([
-      [stateKey(scopedTeamId), state],
-      [pendingKey(scopedTeamId), true],
-    ], true);
-  } catch (err) {
-    emitStorageWriteError('durable_save_failed');
-    return {
-      localOk: false,
-      cloudOk: false,
-      error: err instanceof Error ? err.message : 'Local durable save failed',
-    };
-  }
+    if (user?.teamId && !hasUnsyncedConflict && (!scopedTeamId || scopedTeamId === user.teamId)) {
+      const storedPending = await idbGet<boolean>(pendingKey(user.teamId));
+      const storedSyncedHash = await idbGet<string>(syncedHashKey(user.teamId));
+      if (!storedPending && storedSyncedHash && storedSyncedHash === stateFingerprint(state) && knownRemoteVersion !== null) {
+        lastLocalSaveStatus = {
+          ok: true,
+          generation: writeGeneration,
+          savedAt: new Date().toISOString(),
+          errorCode: null,
+          pendingCloudSync: false,
+        };
+        emitSyncStatus('success');
+        return { localOk: true, cloudOk: true };
+      }
+    }
 
-  lastLocalSaveStatus = {
-    ok: true,
-    generation: writeGeneration,
-    savedAt: new Date().toISOString(),
-    errorCode: null,
-    pendingCloudSync: true,
-  };
-
-  if (!user || !user.teamId) {
-    await idbSetMany([[pendingKey(scopedTeamId), false]], true);
-    lastLocalSaveStatus.pendingCloudSync = false;
-    return { localOk: true, cloudOk: true };
-  }
-
-  if (scopedTeamId && scopedTeamId !== user.teamId) {
-    return { localOk: true, cloudOk: false, error: 'Cross-tenant write blocked' };
-  }
-
-  if (hasUnsyncedConflict) {
-    emitSyncStatus('conflict');
-    return { localOk: true, cloudOk: false, conflict: true, error: 'Pending sync conflict' };
-  }
-
-  const teamId = user.teamId;
-  emitSyncStatus('syncing');
-  try {
-    const outcome = await pushTenantStateToSupabase(teamId, state, knownRemoteVersion);
-    if (outcome === 'synced') {
+    try {
       await idbSetMany([
-        [pendingKey(teamId), false],
-        [syncedHashKey(teamId), stateFingerprint(state)],
-        [pendingResetKey(teamId), false],
+        [stateKey(scopedTeamId), state],
+        [pendingKey(scopedTeamId), true],
       ], true);
-      lastLocalSaveStatus = { ...lastLocalSaveStatus, pendingCloudSync: false };
-      emitSyncStatus('success');
+    } catch (err) {
+      emitStorageWriteError('durable_save_failed');
+      return {
+        localOk: false,
+        cloudOk: false,
+        error: err instanceof Error ? err.message : 'Local durable save failed',
+      };
+    }
+
+    lastLocalSaveStatus = {
+      ok: true,
+      generation: writeGeneration,
+      savedAt: new Date().toISOString(),
+      errorCode: null,
+      pendingCloudSync: true,
+    };
+
+    if (!user || !user.teamId) {
+      await idbSetMany([[pendingKey(scopedTeamId), false]], true);
+      lastLocalSaveStatus.pendingCloudSync = false;
       return { localOk: true, cloudOk: true };
     }
-    if (outcome === 'conflict') {
-      hasUnsyncedConflict = true;
-      emitSyncStatus('conflict');
-      return { localOk: true, cloudOk: false, conflict: true, error: 'Version conflict with another session' };
-    }
-  } catch (err) {
-    emitSyncStatus('error');
-    return { localOk: true, cloudOk: false, error: err instanceof Error ? err.message : 'Cloud sync failed' };
-  }
 
-  emitSyncStatus('error');
-  return { localOk: true, cloudOk: false, error: 'Cloud sync failed' };
+    if (scopedTeamId && scopedTeamId !== user.teamId) {
+      return { localOk: true, cloudOk: false, error: 'Cross-tenant write blocked' };
+    }
+
+    if (hasUnsyncedConflict) {
+      emitSyncStatus('conflict');
+      return { localOk: true, cloudOk: false, conflict: true, error: 'Pending sync conflict' };
+    }
+
+    const teamId = user.teamId;
+    emitSyncStatus('syncing');
+    try {
+      const outcome = await pushTenantStateToSupabase(teamId, state, knownRemoteVersion);
+      if (outcome === 'synced') {
+        await idbSetMany([
+          [pendingKey(teamId), false],
+          [syncedHashKey(teamId), stateFingerprint(state)],
+          [pendingResetKey(teamId), false],
+        ], true);
+        lastLocalSaveStatus = { ...lastLocalSaveStatus, pendingCloudSync: false };
+        emitSyncStatus('success');
+        return { localOk: true, cloudOk: true };
+      }
+      if (outcome === 'conflict') {
+        hasUnsyncedConflict = true;
+        emitSyncStatus('conflict');
+        return { localOk: true, cloudOk: false, conflict: true, error: 'Version conflict with another session' };
+      }
+    } catch (err) {
+      emitSyncStatus('error');
+      return { localOk: true, cloudOk: false, error: err instanceof Error ? err.message : 'Cloud sync failed' };
+    }
+
+    emitSyncStatus('error');
+    return { localOk: true, cloudOk: false, error: 'Cloud sync failed' };
+  });
 }
 
 export async function awaitLatestCloudSync(): Promise<{
@@ -976,7 +1030,10 @@ export async function awaitLatestCloudSync(): Promise<{
   error?: string;
 }> {
   // Give React one macrotask tick to commit reducer dispatch and enqueue onto writeQueue.
-  await new Promise((resolve) => setTimeout(resolve, 40));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  while (isWritePending) {
+    await writeQueue.catch(() => { /* ignore */ });
+  }
   await writeQueue.catch(() => { /* ignore */ });
 
   const localStatus = getLastLocalSaveStatus();
@@ -1029,104 +1086,104 @@ export async function inspectTenantSyncConflict(): Promise<SyncConflictSummary |
   }
 }
 
-export async function resolveTenantSyncConflict(
+export function resolveTenantSyncConflict(
   strategy: 'accept_cloud' | 'keep_local' | 'merge_local_sales',
 ): Promise<{ ok: boolean; state?: AppState; mergedCount?: number; renamedNumbers?: Array<{ from: string; to: string }>; error?: string }> {
-  await writeQueue.catch(() => { /* drain pending writes */ });
-
-  const user = await getCurrentUser().catch(() => null);
-  const teamId = user?.teamId ?? null;
-  if (!teamId) {
-    return { ok: false, error: 'Not signed in' };
-  }
-
-  if (strategy === 'accept_cloud') {
-    try {
-      const { data, error } = await withTimeout(
-        fetchRemoteTeamData(teamId),
-      );
-      if (error || !data) {
-        return { ok: false, error: error?.message || 'Unable to load cloud data' };
-      }
-      const remoteVersion = typeof (data as { version?: unknown }).version === 'number'
-        ? (data as { version: number }).version
-        : 1;
-      const remoteState =
-        data.state_json && typeof data.state_json === 'object' && Object.keys(data.state_json).length > 0
-          ? (data.state_json as AppState)
-          : null;
-      if (!remoteState) {
-        return { ok: false, error: 'Cloud data is empty' };
-      }
-      await applyRemoteStateToCache(teamId, remoteState, remoteVersion);
-      emitRemoteStateUpdated(teamId, remoteState, remoteVersion);
-      return { ok: true, state: remoteState };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Cloud fetch failed' };
+  return enqueueSyncOp(async () => {
+    const user = await getCurrentUser().catch(() => null);
+    const teamId = user?.teamId ?? null;
+    if (!teamId) {
+      return { ok: false, error: 'Not signed in' };
     }
-  }
 
-  if (strategy === 'merge_local_sales') {
+    if (strategy === 'accept_cloud') {
+      try {
+        const { data, error } = await withTimeout(
+          fetchRemoteTeamData(teamId),
+        );
+        if (error || !data) {
+          return { ok: false, error: error?.message || 'Unable to load cloud data' };
+        }
+        const remoteVersion = typeof (data as { version?: unknown }).version === 'number'
+          ? (data as { version: number }).version
+          : 1;
+        const remoteState =
+          data.state_json && typeof data.state_json === 'object' && Object.keys(data.state_json).length > 0
+            ? (data.state_json as AppState)
+            : null;
+        if (!remoteState) {
+          return { ok: false, error: 'Cloud data is empty' };
+        }
+        await applyRemoteStateToCache(teamId, remoteState, remoteVersion);
+        emitRemoteStateUpdated(teamId, remoteState, remoteVersion);
+        return { ok: true, state: remoteState };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : 'Cloud fetch failed' };
+      }
+    }
+
+    if (strategy === 'merge_local_sales') {
+      const local = fileCache ?? (await idbGet<AppState>(stateKey(teamId)));
+      if (!local) {
+        return { ok: false, error: 'No local state available' };
+      }
+      try {
+        const { data, error } = await withTimeout(fetchRemoteTeamData(teamId), 8000);
+        if (error || !data || !data.state_json || typeof data.state_json !== 'object') {
+          return { ok: false, error: error?.message || 'Unable to load cloud data' };
+        }
+        const cloudVersion = typeof (data as { version?: unknown }).version === 'number'
+          ? (data as { version: number }).version
+          : 1;
+        const cloudState = data.state_json as AppState;
+        const cloudSaleIds = new Set((cloudState.salesInvoices || []).map(s => s.id));
+        const cloudReturnIds = new Set((cloudState.returns || []).map(r => r.id));
+        const cloudExchangeIds = new Set((cloudState.exchanges || []).map(e => e.id));
+
+        const unsyncedSales = (local.salesInvoices || []).filter(s => !cloudSaleIds.has(s.id));
+        const unsyncedReturns = (local.returns || []).filter(r => !cloudReturnIds.has(r.id));
+        const unsyncedExchanges = (local.exchanges || []).filter(e => !cloudExchangeIds.has(e.id));
+
+        const { renumberedSales, renamedNumbers } = computeNextInvoiceNumbers(cloudState, unsyncedSales);
+        const replay = getRegisteredConflictReplayHandler();
+        const mergedState: AppState = replay
+          ? replay(cloudState, renumberedSales, unsyncedReturns, unsyncedExchanges)
+          : {
+              ...cloudState,
+              salesInvoices: [...(cloudState.salesInvoices || []), ...renumberedSales],
+              returns: [...(cloudState.returns || []), ...unsyncedReturns],
+              exchanges: [...(cloudState.exchanges || []), ...unsyncedExchanges],
+            };
+
+        const outcome = await pushTenantStateToSupabase(teamId, mergedState, cloudVersion);
+        if (outcome !== 'synced') {
+          return {
+            ok: false,
+            error: outcome === 'conflict'
+              ? 'Cloud updated again during merge — please try Resolve again.'
+              : 'Failed to save merged sales to cloud.',
+          };
+        }
+        await applyRemoteStateToCache(teamId, mergedState, knownRemoteVersion ?? cloudVersion + 1);
+        emitRemoteStateUpdated(teamId, mergedState, knownRemoteVersion ?? cloudVersion + 1);
+        return {
+          ok: true,
+          state: mergedState,
+          mergedCount: renumberedSales.length + unsyncedReturns.length + unsyncedExchanges.length,
+          renamedNumbers,
+        };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : 'Merge failed' };
+      }
+    }
+
     const local = fileCache ?? (await idbGet<AppState>(stateKey(teamId)));
     if (!local) {
       return { ok: false, error: 'No local state available' };
     }
-    try {
-      const { data, error } = await withTimeout(fetchRemoteTeamData(teamId), 8000);
-      if (error || !data || !data.state_json || typeof data.state_json !== 'object') {
-        return { ok: false, error: error?.message || 'Unable to load cloud data' };
-      }
-      const cloudVersion = typeof (data as { version?: unknown }).version === 'number'
-        ? (data as { version: number }).version
-        : 1;
-      const cloudState = data.state_json as AppState;
-      const cloudSaleIds = new Set((cloudState.salesInvoices || []).map(s => s.id));
-      const cloudReturnIds = new Set((cloudState.returns || []).map(r => r.id));
-      const cloudExchangeIds = new Set((cloudState.exchanges || []).map(e => e.id));
-
-      const unsyncedSales = (local.salesInvoices || []).filter(s => !cloudSaleIds.has(s.id));
-      const unsyncedReturns = (local.returns || []).filter(r => !cloudReturnIds.has(r.id));
-      const unsyncedExchanges = (local.exchanges || []).filter(e => !cloudExchangeIds.has(e.id));
-
-      const { renumberedSales, renamedNumbers } = computeNextInvoiceNumbers(cloudState, unsyncedSales);
-      const replay = getRegisteredConflictReplayHandler();
-      const mergedState: AppState = replay
-        ? replay(cloudState, renumberedSales, unsyncedReturns, unsyncedExchanges)
-        : {
-            ...cloudState,
-            salesInvoices: [...(cloudState.salesInvoices || []), ...renumberedSales],
-            returns: [...(cloudState.returns || []), ...unsyncedReturns],
-            exchanges: [...(cloudState.exchanges || []), ...unsyncedExchanges],
-          };
-
-      const outcome = await pushTenantStateToSupabase(teamId, mergedState, cloudVersion);
-      if (outcome !== 'synced') {
-        return {
-          ok: false,
-          error: outcome === 'conflict'
-            ? 'Cloud updated again during merge — please try Resolve again.'
-            : 'Failed to save merged sales to cloud.',
-        };
-      }
-      await applyRemoteStateToCache(teamId, mergedState, knownRemoteVersion ?? cloudVersion + 1);
-      emitRemoteStateUpdated(teamId, mergedState, knownRemoteVersion ?? cloudVersion + 1);
-      return {
-        ok: true,
-        state: mergedState,
-        mergedCount: renumberedSales.length + unsyncedReturns.length + unsyncedExchanges.length,
-        renamedNumbers,
-      };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Merge failed' };
-    }
-  }
-
-  const local = fileCache ?? (await idbGet<AppState>(stateKey(teamId)));
-  if (!local) {
-    return { ok: false, error: 'No local state available' };
-  }
-  const res = await forceOverwriteTenantState(local, teamId);
-  return { ok: res.cloudSynced, state: local, error: res.error };
+    const res = await forceOverwriteTenantStateInternal(local, teamId);
+    return { ok: res.cloudSynced, state: local, error: res.error };
+  });
 }
 
 export async function getDataDir(): Promise<string | null> {

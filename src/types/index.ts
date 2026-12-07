@@ -87,6 +87,8 @@ export interface Item {
   subUnits: ItemSubUnit[]; // conversion units (carton -> strip -> piece)
   size?: string;
   color?: string;
+  batchNumber?: string;
+  expiryDate?: string;
   manufacturer?: string; // brand / manufacturing company
   supplierId?: string;
   purchasePrice: number;
@@ -271,6 +273,8 @@ export interface PurchaseItem {
   unitPrice: number;
   discount: number;
   total: number;
+  batchNumber?: string;
+  expiryDate?: string;
   // ── الضريبة (VAT) لكل سطر ──
   taxable?: boolean;
   taxRate?: number;
@@ -543,6 +547,7 @@ export interface CompanySettings {
   socialInsuranceRate?: number; // نسبة التأمينات الاجتماعية (افتراضي 8%)
   commissionBasis?: 'salary' | 'sales'; // أساس احتساب عمولة الموظف
   cashierMaxDiscountPercent?: number; // الحد الأقصى لنسبة خصم الكاشير (%)
+  customUnits?: Array<{ value: string; label: string; labelAr: string }>;
 }
 
 export interface ExtraCharge {
@@ -775,6 +780,7 @@ export interface AppState {
   // Warehouse State
   warehouses?: import('../services/warehouse').Warehouse[];
   stockTransfers?: import('../services/warehouse').StockTransfer[];
+  stockCounts?: import('../services/warehouse').StockCount[];
   bundleAssemblies?: import('../services/warehouse').BundleAssembly[];
   paymentAllocations?: PaymentAllocation[];
   lockedTreasuryAccounts?: Record<string, TreasuryShiftLock>;
@@ -811,7 +817,7 @@ export interface JournalEntry {
 // ============================================================
 // تهيئة وتخصيص القطاعات (Sector Profiles)
 // ============================================================
-export type SectorTypeId = 'general' | 'clothing' | 'supermarket' | 'electronics' | 'maintenance' | 'distribution' | 'cosmetics';
+export type SectorTypeId = 'general' | 'clothing' | 'supermarket' | 'pharmacy' | 'electronics' | 'maintenance' | 'distribution' | 'cosmetics';
 
 export interface SectorProfile {
   id: SectorTypeId;

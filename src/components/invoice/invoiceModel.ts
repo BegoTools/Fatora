@@ -12,6 +12,9 @@ import type {
   InvoiceDesign,
   Customer,
   Supplier,
+  ReturnInvoice,
+  ExchangeInvoice,
+  PaymentAllocation,
 } from '@/types';
 import { round2 } from '@/lib/money';
 
@@ -23,6 +26,15 @@ export interface NormalizedInvoiceItem {
   unitPrice: number;
   discount?: number;
   total: number;
+}
+
+export interface NormalizedInvoiceAdjustmentLine {
+  ref: string;
+  kind: 'return' | 'exchange';
+  returnedSummary: string;
+  replacementSummary?: string;
+  netDelta: number;
+  paidDelta: number;
 }
 
 export interface NormalizedInvoice {
@@ -40,7 +52,11 @@ export interface NormalizedInvoice {
   previousBalance: number;
   previousBalanceInvoiceRef?: string; // رقم آخر فاتورة صاحبة الرصيد
   downPayment?: number;               // تحت الحساب (مبلغ مقدّم)
-  netAmount?: number;                 // الصافي = الإجمالي + حساب سابق - تحت الحساب
+  netAmount?: number;                 // الصافي = الإجمالي + حساب سابق - تحت الحساب (أو المتبقي بعد التسويات)
+  adjustmentsCredit?: number;
+  voucherAllocated?: number;
+  effectiveRemaining?: number;
+  adjustmentLines?: NormalizedInvoiceAdjustmentLine[];
   ownerName1?: string;                // أسماء المالكين (من إعدادات الشركة)
   ownerName2?: string;
 }
@@ -51,6 +67,11 @@ export function normalizeInvoice(
   previousBalance?: number,
   company?: { ownerName1?: string; ownerName2?: string },
   catalogItems?: Array<{ id: string; barcode?: string }>,
+  adjustments?: {
+    returns?: ReturnInvoice[];
+    exchanges?: ExchangeInvoice[];
+    paymentAllocations?: PaymentAllocation[];
+  },
 ): NormalizedInvoice {
   const partyName =
     'customerName' in invoice ? invoice.customerName : invoice.supplierName;
@@ -58,7 +79,50 @@ export function normalizeInvoice(
   const downPayment = ('downPayment' in invoice && typeof invoice.downPayment === 'number')
     ? invoice.downPayment
     : (invoice.paid ?? 0);
-  const netAmount = round2(invoice.total + prevBal - downPayment);
+
+  let netAmount = round2(invoice.total + prevBal - downPayment);
+  let adjustmentsCredit = 0;
+  let voucherAllocated = 0;
+  let effectiveRemaining: number | undefined;
+  let adjustmentLines: NormalizedInvoiceAdjustmentLine[] | undefined;
+
+  if (adjustments && 'customerName' in invoice) {
+    const linkedReturns = (adjustments.returns || []).filter(r => r.originalInvoiceId === invoice.id);
+    const linkedExchanges = (adjustments.exchanges || []).filter(ex => ex.originalInvoiceId === invoice.id);
+    const linkedAllocs = (adjustments.paymentAllocations || []).filter(a => a.invoiceId === invoice.id);
+
+    const returnCredit = round2(
+      linkedReturns.reduce((sum, r) => sum + Math.max(0, round2((r.total || 0) - (r.refund || 0))), 0),
+    );
+    const exchangeCredit = round2(
+      linkedExchanges.reduce((sum, ex) => sum + Math.max(0, round2(-((ex.priceDifference || 0) - (ex.paid || 0)))), 0),
+    );
+    voucherAllocated = round2(linkedAllocs.reduce((sum, a) => sum + (a.amount || 0), 0));
+    adjustmentsCredit = round2(returnCredit + exchangeCredit);
+
+    if (linkedReturns.length > 0 || linkedExchanges.length > 0 || voucherAllocated > 0) {
+      effectiveRemaining = round2(Math.max(0, invoice.total - (invoice.paid ?? downPayment) - voucherAllocated - adjustmentsCredit));
+      netAmount = round2(effectiveRemaining + prevBal);
+      adjustmentLines = [
+        ...linkedReturns.map((r): NormalizedInvoiceAdjustmentLine => ({
+          ref: r.returnNumber,
+          kind: 'return',
+          returnedSummary: r.items.map(i => `${i.itemName} × ${i.quantity}`).join('، '),
+          netDelta: -round2(r.total || 0),
+          paidDelta: -round2(r.refund || 0),
+        })),
+        ...linkedExchanges.map((ex): NormalizedInvoiceAdjustmentLine => ({
+          ref: ex.exchangeNumber,
+          kind: 'exchange',
+          returnedSummary: ex.returnedItems.map(i => `${i.itemName} × ${i.quantity}`).join('، '),
+          replacementSummary: ex.newItems.map(i => `${i.itemName} × ${i.quantity}`).join('، '),
+          netDelta: round2(ex.priceDifference || 0),
+          paidDelta: round2(ex.paid || 0),
+        })),
+      ];
+    }
+  }
+
   const barcodeMap = catalogItems ? new Map(catalogItems.map(i => [i.id, i.barcode || ''])) : null;
   return {
     invoiceNumber: invoice.invoiceNumber,
@@ -85,6 +149,10 @@ export function normalizeInvoice(
       'previousBalanceInvoiceRef' in invoice ? invoice.previousBalanceInvoiceRef : undefined,
     downPayment,
     netAmount,
+    ...(adjustmentsCredit > 0 ? { adjustmentsCredit } : {}),
+    ...(voucherAllocated > 0 ? { voucherAllocated } : {}),
+    ...(effectiveRemaining !== undefined ? { effectiveRemaining } : {}),
+    ...(adjustmentLines && adjustmentLines.length > 0 ? { adjustmentLines } : {}),
     ownerName1: company?.ownerName1,
     ownerName2: company?.ownerName2,
   };

@@ -19,9 +19,12 @@ describe('Excel invoice template', () => {
   it('preserves the workbook header merge, item area, totals, and footer', () => {
     const sheet = createInvoiceSpreadsheetTemplate();
     expect(sheet.columnWidths).toHaveLength(5);
-    expect(sheet.rowHeights).toHaveLength(33);
+    expect(sheet.rowHeights).toHaveLength(35);
     expect(sheet.cells.find(cell => cell.value === '{{company.name}}')).toMatchObject({ row: 2, column: 0, columnSpan: 4, rowSpan: 3 });
     expect(sheet.cells.find(cell => cell.value === '{{company.logo}}')).toMatchObject({ row: 2, column: 4, rowSpan: 3 });
+    expect(sheet.cells.find(cell => cell.value === '{{company.taxId}}')).toBeDefined();
+    expect(sheet.cells.find(cell => cell.value === '{{invoice.tax}}')).toBeDefined();
+    expect(sheet.cells.find(cell => cell.value === '{{company.phone}}' && cell.row === 33)?.columnSpan).toBeGreaterThanOrEqual(2);
     // Individual item cells: first item row at row 12
     expect(sheet.cells.find(cell => cell.value === '{{item.0.code}}')).toMatchObject({ row: 12, column: 0 });
     expect(sheet.cells.find(cell => cell.value === '{{item.0.name}}')).toMatchObject({ row: 12, column: 1 });
@@ -107,8 +110,22 @@ describe('Excel invoice template', () => {
 
   it('upgrades the old short spreadsheet layout to the workbook layout', () => {
     const upgraded = resolveInvoiceSpreadsheetTemplate({ columnWidths: [80, 80, 80, 80, 80], rowHeights: Array(31).fill(24), cells: [] });
-    expect(upgraded.rowHeights).toHaveLength(33);
+    expect(upgraded.rowHeights).toHaveLength(35);
     expect(upgraded.cells.find(cell => cell.value === '{{company.logo}}')?.rowSpan).toBe(3);
+
+    const legacy33 = {
+      columnWidths: [108, 122, 34, 128, 108],
+      rowHeights: Array(33).fill(22),
+      cells: [
+        { id: '2:4', row: 2, column: 4, value: '{{company.logo}}', imageData: 'data:image/png;base64,customlogo', imageAlt: 'Logo', rowSpan: 3 },
+        { id: '32:2', row: 32, column: 2, value: '{{company.phone}}' },
+      ],
+    };
+    const upgraded33 = resolveInvoiceSpreadsheetTemplate(legacy33);
+    expect(upgraded33.rowHeights).toHaveLength(35);
+    expect(upgraded33.cells.find(c => c.value === '{{company.taxId}}')).toBeDefined();
+    expect(upgraded33.cells.find(c => c.value === '{{invoice.tax}}')).toBeDefined();
+    expect(upgraded33.cells.find(c => c.row === 2 && c.column === 4)?.imageData).toBe('data:image/png;base64,customlogo');
   });
 
   it('imports an Excel worksheet with dimensions, merging, and visible text', () => {
@@ -194,5 +211,57 @@ describe('Excel invoice template', () => {
     }, undefined, 50);
     expect(purchase.downPayment).toBe(80);
     expect(purchase.netAmount).toBe(170);
+  });
+
+  it('reduces netAmount and renders linked exchange adjustments in print HTML', () => {
+    const normalized = normalizeInvoice(
+      {
+        id: 'sale-ex-1',
+        invoiceNumber: 'INV-500',
+        customerId: 'cust-1',
+        customerName: 'Ahmed',
+        items: [{ itemId: 'p1', itemName: 'Widget A', quantity: 1, unitPrice: 5000, discount: 0, total: 5000 }],
+        subtotal: 5000,
+        discount: 0,
+        extraCharges: [],
+        total: 5000,
+        paid: 0,
+        remaining: 5000,
+        paymentMethod: 'credit',
+        paymentStatus: 'unpaid',
+        notes: '',
+        createdAt: '2026-12-07T10:00:00.000Z',
+        createdBy: 'Cashier',
+      },
+      undefined,
+      0,
+      undefined,
+      undefined,
+      {
+        exchanges: [{
+          id: 'ex-1',
+          exchangeNumber: 'EXC-001',
+          originalInvoiceId: 'sale-ex-1',
+          originalInvoiceNumber: 'INV-500',
+          customerId: 'cust-1',
+          customerName: 'Ahmed',
+          returnedItems: [{ itemId: 'p1', itemName: 'Widget A', quantity: 1, unitPrice: 5000, discount: 0, total: 5000 }],
+          newItems: [{ itemId: 'p2', itemName: 'Widget B', quantity: 1, unitPrice: 3933, discount: 0, total: 3933 }],
+          returnedTotal: 5000,
+          newTotal: 3933,
+          priceDifference: -1067,
+          paid: 0,
+          notes: '',
+          createdAt: '2026-12-07T11:00:00.000Z',
+          createdBy: 'Cashier',
+        }],
+      },
+    );
+    expect(normalized.adjustmentsCredit).toBe(1067);
+    expect(normalized.netAmount).toBe(3933);
+    expect(normalized.adjustmentLines).toHaveLength(1);
+    const html = buildInvoicePrintHtml(normalized, company, design, 'sale', true);
+    expect(html).toContain('EXC-001');
+    expect(html).toContain('3,933.00');
   });
 });

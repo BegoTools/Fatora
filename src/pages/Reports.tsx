@@ -23,6 +23,8 @@ export function Reports() {
   const [reportType, setReportType] = useState<'sales' | 'inventory' | 'financial' | 'hr' | 'maintenance'>('sales');
   const [financialSubTab, setFinancialSubTab] = useState<'pnl' | 'trial_balance' | 'balance_sheet' | 'journal' | 'vat'>('pnl');
   const [journalSearch, setJournalSearch] = useState('');
+  const [expiryWindowDays, setExpiryWindowDays] = useState<30 | 60 | 90>(60);
+  const [nowMs] = useState(() => Date.now());
   const currentYear = new Date().getFullYear();
   const [dateFrom, setDateFrom] = useState(`${currentYear}-01-01`);
   const [dateTo, setDateTo] = useState(`${currentYear}-12-31`);
@@ -126,6 +128,19 @@ export function Reports() {
   const inventoryRetailValue = round2(items.reduce((sum, i) => sum + i.salePrice * i.stockQuantity, 0));
   const lowStockItems = items.filter(i => i.stockQuantity <= i.minStockLevel && i.stockQuantity > 0);
   const outOfStockItems = items.filter(i => i.stockQuantity === 0);
+  const showExpiryReport = Boolean(state.data.sectorProfile?.showExpiryDate) || items.some(i => Boolean(i.expiryDate || i.batchNumber));
+  const expiringStockItems = useMemo(() => {
+    const horizonMs = nowMs + expiryWindowDays * 86_400_000;
+    return items
+      .filter(i => i.stockQuantity > 0 && Boolean(i.expiryDate))
+      .map(i => {
+        const expMs = new Date(`${i.expiryDate!.slice(0, 10)}T23:59:59`).getTime();
+        const daysLeft = Math.ceil((expMs - nowMs) / 86_400_000);
+        return { item: i, expMs, daysLeft };
+      })
+      .filter(entry => Number.isFinite(entry.expMs) && entry.expMs <= horizonMs)
+      .sort((a, b) => a.expMs - b.expMs);
+  }, [items, expiryWindowDays, nowMs]);
 
   // HR data
   const departmentCounts: Record<string, number> = {};
@@ -186,8 +201,12 @@ export function Reports() {
       };
     }
     if (reportType === 'inventory') return { ...common, title: t('reports.stockReport'),
-      columns: [t('common.name'), t('common.quantity'), t('inventory.fields.purchasePrice'), t('inventory.fields.salePrice'), t('common.inventoryValue')],
-      rows: items.map(item => [isRTL ? item.nameAr || item.name : item.name, item.stockQuantity, item.averageCost ?? item.purchasePrice, item.salePrice, round2((item.averageCost ?? item.purchasePrice) * item.stockQuantity)]) };
+      columns: showExpiryReport
+        ? [t('common.name'), t('common.quantity'), isRTL ? 'التشغيلة' : 'Batch #', isRTL ? 'تاريخ الانتهاء' : 'Expiry Date', t('inventory.fields.purchasePrice'), t('inventory.fields.salePrice'), t('common.inventoryValue')]
+        : [t('common.name'), t('common.quantity'), t('inventory.fields.purchasePrice'), t('inventory.fields.salePrice'), t('common.inventoryValue')],
+      rows: items.map(item => showExpiryReport
+        ? [isRTL ? item.nameAr || item.name : item.name, item.stockQuantity, item.batchNumber || '—', item.expiryDate || '—', item.averageCost ?? item.purchasePrice, item.salePrice, round2((item.averageCost ?? item.purchasePrice) * item.stockQuantity)]
+        : [isRTL ? item.nameAr || item.name : item.name, item.stockQuantity, item.averageCost ?? item.purchasePrice, item.salePrice, round2((item.averageCost ?? item.purchasePrice) * item.stockQuantity)]) };
     if (reportType === 'financial') {
       if (financialSubTab === 'trial_balance') {
         return {
@@ -426,6 +445,59 @@ export function Reports() {
               )}
             </div>
           </div>
+
+          {showExpiryReport && (
+            <div className="bg-card rounded-xl border border-border p-5 space-y-3">
+              <div className={`flex flex-wrap items-center justify-between gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                <h3 className="text-base font-semibold text-foreground">
+                  {isRTL ? 'تقرير الأصناف المنتهية والقريبة من الانتهاء' : 'Expiring & Expired Stock Report'}
+                </h3>
+                <select
+                  value={expiryWindowDays}
+                  onChange={e => setExpiryWindowDays(Number(e.target.value) as 30 | 60 | 90)}
+                  className="px-2.5 py-1.5 border border-border rounded-lg text-xs bg-background"
+                >
+                  <option value={30}>{isRTL ? 'خلال 30 يومًا' : 'Within 30 days'}</option>
+                  <option value={60}>{isRTL ? 'خلال 60 يومًا' : 'Within 60 days'}</option>
+                  <option value={90}>{isRTL ? 'خلال 90 يومًا' : 'Within 90 days'}</option>
+                </select>
+              </div>
+              {expiringStockItems.length === 0 ? (
+                <p className="text-sm text-muted-foreground text-center py-4">
+                  {isRTL ? 'لا توجد أصناف قريبة من انتهاء الصلاحية ضمن هذه المدة.' : 'No items expiring within the selected window.'}
+                </p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead className="bg-muted/50 text-xs text-muted-foreground">
+                      <tr>
+                        <th className={`px-3 py-2 ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.name')}</th>
+                        <th className={`px-3 py-2 ${isRTL ? 'text-right' : 'text-left'}`}>{isRTL ? 'التشغيلة' : 'Batch #'}</th>
+                        <th className={`px-3 py-2 ${isRTL ? 'text-right' : 'text-left'}`}>{isRTL ? 'تاريخ الانتهاء' : 'Expiry Date'}</th>
+                        <th className="px-3 py-2 text-center">{t('common.quantity')}</th>
+                        <th className="px-3 py-2 text-center">{t('common.status')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border">
+                      {expiringStockItems.map(({ item, daysLeft }) => (
+                        <tr key={item.id}>
+                          <td className="px-3 py-2 font-medium">{isRTL ? item.nameAr || item.name : item.name}</td>
+                          <td className="px-3 py-2 font-mono text-xs text-muted-foreground">{item.batchNumber || '—'}</td>
+                          <td className="px-3 py-2 font-mono text-xs">{item.expiryDate}</td>
+                          <td className="px-3 py-2 text-center font-mono">{item.stockQuantity}</td>
+                          <td className="px-3 py-2 text-center">
+                            <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${daysLeft < 0 ? 'bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300' : 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'}`}>
+                              {daysLeft < 0 ? (isRTL ? 'منتهي' : 'Expired') : (isRTL ? `${daysLeft} يوم` : `${daysLeft}d left`)}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 

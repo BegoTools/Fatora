@@ -11,6 +11,7 @@ export interface InventoryExportOptions {
   categories: Category[];
   currencySymbol?: string;
   isRTL?: boolean;
+  includeCost?: boolean;
 }
 
 /**
@@ -22,30 +23,44 @@ export function exportInventoryToExcel({
   categories,
   currencySymbol = '',
   isRTL = true,
+  includeCost = true,
 }: InventoryExportOptions): Promise<boolean> {
   const getCategoryName = (catId: string) => {
     const cat = categories.find((c) => c.id === catId);
     return isRTL ? (cat?.nameAr || cat?.name || 'بدون فئة') : (cat?.name || cat?.nameAr || 'Uncategorized');
   };
 
+  const hasBatchOrExpiry = items.some((item) => Boolean(item.batchNumber || item.expiryDate));
+
   // بناء صفوف Excel
-  const rows = items.map((item, index) => ({
-    '#': index + 1,
-    'الكود / Code': item.barcode || item.id.split('-')[0],
-    'اسم الصنف (AR) / Item Name': item.nameAr || item.name,
-    'Item Name (EN)': item.name,
-    'الفئة / Category': getCategoryName(item.categoryId),
-    'الوحدة / Unit': item.unit,
-    'الكمية / Qty': item.stockQuantity,
-    'الحد الأدنى / Min Stock': item.minStockLevel,
-    [`سعر الشراء / Purchase Price (${currencySymbol})`]: item.purchasePrice,
-    [`سعر البيع / Sale Price (${currencySymbol})`]: item.salePrice,
-    [`سعر الجملة / Wholesale Price (${currencySymbol})`]: item.wholesalePrice,
-    [`قيمة المخزون / Stock Value (${currencySymbol})`]:
-      +((item.averageCost ?? item.purchasePrice) * item.stockQuantity).toFixed(2),
-    'الحالة / Status': item.isActive ? 'نشط / Active' : 'غير نشط / Inactive',
-    'تاريخ الإضافة / Created At': new Date(item.createdAt).toLocaleDateString('ar-EG'),
-  }));
+  const rows = items.map((item, index) => {
+    const row: Record<string, string | number> = {
+      '#': index + 1,
+      'الكود / Code': item.barcode || item.id.split('-')[0],
+      'اسم الصنف (AR) / Item Name': item.nameAr || item.name,
+      'Item Name (EN)': item.name,
+      'الفئة / Category': getCategoryName(item.categoryId),
+      'الوحدة / Unit': item.unit,
+      'الكمية / Qty': item.stockQuantity,
+      'الحد الأدنى / Min Stock': item.minStockLevel,
+    };
+    if (hasBatchOrExpiry) {
+      row['التشغيلة / Batch #'] = item.batchNumber || '';
+      row['تاريخ الانتهاء / Expiry Date'] = item.expiryDate || '';
+    }
+    if (includeCost) {
+      row[`سعر الشراء / Purchase Price (${currencySymbol})`] = item.purchasePrice;
+    }
+    row[`سعر البيع / Sale Price (${currencySymbol})`] = item.salePrice;
+    row[`سعر الجملة / Wholesale Price (${currencySymbol})`] = item.wholesalePrice;
+    if (includeCost) {
+      row[`قيمة المخزون / Stock Value (${currencySymbol})`] =
+        +((item.averageCost ?? item.purchasePrice) * item.stockQuantity).toFixed(2);
+    }
+    row['الحالة / Status'] = item.isActive ? 'نشط / Active' : 'غير نشط / Inactive';
+    row['تاريخ الإضافة / Created At'] = new Date(item.createdAt).toLocaleDateString('ar-EG');
+    return row;
+  });
 
   const ws = XLSX.utils.json_to_sheet(rows);
 
@@ -61,10 +76,12 @@ export function exportInventoryToExcel({
   // ملف ملخص في ورقة ثانية
   const summaryRows = [
     { 'البيان / Item': 'إجمالي الأصناف / Total Items', 'القيمة / Value': items.length },
-    {
-      'البيان / Item': 'إجمالي قيمة المخزون (تكلفة) / Total Stock Value (Cost)',
-      'القيمة / Value': +items.reduce((s, i) => s + (i.averageCost ?? i.purchasePrice) * i.stockQuantity, 0).toFixed(2),
-    },
+    ...(includeCost
+      ? [{
+          'البيان / Item': 'إجمالي قيمة المخزون (تكلفة) / Total Stock Value (Cost)',
+          'القيمة / Value': +items.reduce((s, i) => s + (i.averageCost ?? i.purchasePrice) * i.stockQuantity, 0).toFixed(2),
+        }]
+      : []),
     {
       'البيان / Item': 'إجمالي قيمة المخزون (بيع) / Total Stock Value (Retail)',
       'القيمة / Value': +items.reduce((s, i) => s + i.salePrice * i.stockQuantity, 0).toFixed(2),

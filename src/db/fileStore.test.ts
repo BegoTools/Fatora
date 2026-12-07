@@ -57,6 +57,8 @@ vi.mock('@/services/supabase', () => ({
 
 import {
   applyRemoteStateToCache,
+  awaitLatestCloudSync,
+  clearTenantLocalCache,
   forceSync,
   getActiveTeamId,
   getFileCache,
@@ -66,6 +68,7 @@ import {
   pullLatestFromCloud,
   resetFileStoreSession,
   resolveTenantSyncConflict,
+  saveStateNow,
   saveToFile,
 } from './fileStore';
 
@@ -234,5 +237,45 @@ describe('fileStore tenant isolation & versioned sync', () => {
     }
     expect(getKnownRemoteVersion()).toBe(15);
     expect(getFileCache()?.company.name).toBe('AZ PHARM Updated');
+  });
+
+  it('serializes overlapping saveToFile and saveStateNow calls without spurious conflicts (H1/M1)', async () => {
+    const base = { ...getDefaultState(), company: { ...getDefaultState().company, name: 'Base Co' } };
+    const edited = { ...base, company: { ...base.company, name: 'Treasury Updated Co' } };
+
+    currentUserMock = { id: 'u1', teamId: 'team-a' };
+    await applyRemoteStateToCache('team-a', base, 10);
+    supabaseHandler.updateResult = { data: { version: 11 }, error: null };
+
+    // Fire debounced-equivalent save and immediate saveStateNow back-to-back
+    const p1 = saveToFile(edited, 'team-a');
+    const p2 = saveStateNow(edited, 'team-a');
+    await Promise.all([p1, p2]);
+    const settled = await awaitLatestCloudSync();
+
+    expect(settled.cloudOk).toBe(true);
+    expect(settled.conflict).toBe(false);
+    expect(getSyncStatus()).toBe('success');
+    expect(getKnownRemoteVersion()).toBe(11);
+    expect(idbStore.get('hasPendingSync:team-a')).toBe(false);
+  });
+
+  it('clearTenantLocalCache clears only the specified tenant keys on logout (L8)', async () => {
+    const stateA = { ...getDefaultState(), company: { ...getDefaultState().company, name: 'Tenant A' } };
+    const stateB = { ...getDefaultState(), company: { ...getDefaultState().company, name: 'Tenant B' } };
+
+    idbStore.set('state:team-a', stateA);
+    idbStore.set('stateVersion:team-a', 7);
+    idbStore.set('syncedHash:team-a', 'hash-a');
+    idbStore.set('hasPendingSync:team-a', false);
+    idbStore.set('state:team-b', stateB);
+
+    await clearTenantLocalCache('team-a');
+
+    expect(idbStore.has('state:team-a')).toBe(false);
+    expect(idbStore.has('stateVersion:team-a')).toBe(false);
+    expect(idbStore.has('syncedHash:team-a')).toBe(false);
+    expect(idbStore.has('hasPendingSync:team-a')).toBe(false);
+    expect((idbStore.get('state:team-b') as typeof stateB)?.company.name).toBe('Tenant B');
   });
 });

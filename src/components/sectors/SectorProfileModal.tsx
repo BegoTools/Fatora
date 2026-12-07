@@ -12,7 +12,10 @@ export function SectorProfileModal({ isOpen, onClose }: { isOpen: boolean; onClo
   const isRTL = i18n.language === 'ar';
   const currentProfile = state.data.sectorProfile || BUILTIN_SECTORS.general;
 
-  const [selectedId, setSelectedId] = useState<SectorTypeId>(currentProfile.id);
+  const isBuiltinCurrent = Boolean(BUILTIN_SECTORS[currentProfile.id]);
+  const [selectedId, setSelectedId] = useState<SectorTypeId>(
+    isBuiltinCurrent ? currentProfile.id : 'general',
+  );
   const [jsonInput, setJsonInput] = useState('');
   const [showJsonTab, setShowJsonTab] = useState(false);
 
@@ -60,7 +63,20 @@ export function SectorProfileModal({ isOpen, onClose }: { isOpen: boolean; onClo
         </div>
 
         {!showJsonTab ? (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
+          <div className="space-y-3">
+            {!isBuiltinCurrent && (
+              <div className="rounded-xl border border-indigo-300 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/30 p-3 text-xs flex items-center justify-between gap-2">
+                <span>
+                  {isRTL
+                    ? `القطاع النشط حاليًا: ${currentProfile.nameAr} (مخصص JSON)`
+                    : `Currently active custom profile: ${currentProfile.name || currentProfile.nameAr}`}
+                </span>
+                <span className="px-2 py-0.5 rounded-full bg-indigo-600 text-white text-[10px] font-bold">
+                  {isRTL ? 'نشط حاليًا' : 'Active'}
+                </span>
+              </div>
+            )}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
             {Object.values(BUILTIN_SECTORS).map(sec => {
               const isCurrent = currentProfile.id === sec.id;
               return (
@@ -95,6 +111,7 @@ export function SectorProfileModal({ isOpen, onClose }: { isOpen: boolean; onClo
                 </div>
               );
             })}
+            </div>
           </div>
         ) : (
           <div className="space-y-3 text-sm">
@@ -126,7 +143,10 @@ export function SectorProfileModal({ isOpen, onClose }: { isOpen: boolean; onClo
               {t('common.cancel')}
             </button>
             <button
-              onClick={() => handleSelectSector(BUILTIN_SECTORS[selectedId])}
+              onClick={() => {
+                const chosen = BUILTIN_SECTORS[selectedId] || BUILTIN_SECTORS.general;
+                handleSelectSector(chosen);
+              }}
               className="px-5 py-2 text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl text-sm font-bold flex items-center gap-1.5"
             >
               <Check className="w-4 h-4" />

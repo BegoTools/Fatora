@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useReducer, useCallback, useEffect, useState, useRef } from 'react';
 import { toast } from 'sonner';
 import type { RealtimeChannel } from '@supabase/supabase-js';
-import type { AppState, ModuleId, Item, Category, Supplier, Customer, SaleInvoice, PurchaseInvoice, ReturnInvoice, ExchangeInvoice, CustomerAdjustment, CreditDebitNote, AuditLogEntry, TreasuryAccount, Transaction, Employee, AttendanceRecord, PayrollRecord, EmployeeAdvance, Installment, FixedAsset, CompanySettings, InvoiceDesign, AppNotification, User, JournalEntry, JournalLine, SectorProfile, MaintenanceReceipt, MaintenanceStatus, CustomerTransaction, SaleItem, FinancialDocumentStatus, TenderAllocation, PaymentMethod } from '@/types';
+import type { AppState, ModuleId, Item, Category, Supplier, Customer, SaleInvoice, PurchaseInvoice, ReturnInvoice, ExchangeInvoice, CustomerAdjustment, CreditDebitNote, AuditLogEntry, TreasuryAccount, Transaction, Employee, AttendanceRecord, PayrollRecord, EmployeeAdvance, Installment, FixedAsset, CompanySettings, InvoiceDesign, AppNotification, User, JournalEntry, JournalLine, SectorProfile, MaintenanceReceipt, MaintenanceStatus, CustomerTransaction, SaleItem, FinancialDocumentStatus, TenderAllocation, PaymentMethod, Branch } from '@/types';
 import { getDefaultState, loadStateAsync, migrate, saveState, generateId } from '@/db';
 import { applyRemoteStateToCache, getKnownRemoteVersion, hasSyncConflict, pullLatestFromCloud } from '@/db/fileStore';
 import { registerConflictReplayHandler } from '@/services/saleReplay';
@@ -11,7 +11,7 @@ import { round6 } from '@/lib/money';
 import { customerLedger } from '@/services/customerStatement';
 import { isTreasuryAccountLocked, getInvoiceEffectiveRemaining, getTreasurySignedDelta, isTreasuryOutflow } from '@/services/treasuryControls';
 import { postJournalEntry, type JournalPostingInput } from '@/services/journal';
-import { MAIN_WAREHOUSE_ID } from '@/services/warehouse';
+import { MAIN_WAREHOUSE_ID, type Warehouse } from '@/services/warehouse';
 import { useAuth } from '@/context/AuthContext';
 import { approveDiscountedCheckout, consumeCoupon, earnLoyaltyPoints, quoteCoupon, redeemLoyaltyPoints, reverseLoyaltyForSale, type LoyaltyAccount, type LoyaltyTier } from '@/services/loyalty';
 
@@ -85,6 +85,12 @@ type Action =
   | { type: 'UPDATE_MAINTENANCE_STATUS'; payload: { id: string; status: MaintenanceStatus; finalCost?: number; collectBalance?: boolean; payCommission?: boolean; paymentMethod?: PaymentMethod } }
   | { type: 'ADD_CUSTOMER_TRANSACTION'; payload: CustomerTransaction }
   | { type: 'SET_TEAM_LICENSE_KEY'; payload: string | undefined }
+  | { type: 'ADD_WAREHOUSE'; payload: Warehouse }
+  | { type: 'UPDATE_WAREHOUSE'; payload: Warehouse }
+  | { type: 'DELETE_WAREHOUSE'; payload: string }
+  | { type: 'ADD_BRANCH'; payload: Branch }
+  | { type: 'UPDATE_BRANCH'; payload: Branch }
+  | { type: 'DELETE_BRANCH'; payload: string }
   | { type: 'RESET_DEMO' };
 
 // ─── State Shape ───────────────────────────────────────────────
@@ -1109,11 +1115,12 @@ function syncOriginalSaleAfterReturnOrExchange(data: AppState, originalInvoiceId
       return sum + lines.reduce((ls, l) => ls + l.quantity, 0);
     }, 0);
 
+  const hasLinkedExchanges = (data.exchanges || []).some(ex => ex.originalInvoiceId === orig.id);
   let nextStatus: SaleInvoice['paymentStatus'] = orig.paymentStatus;
   if (origQty > 0 && returnedQty >= origQty - 0.0001) {
-    nextStatus = 'returned';
+    nextStatus = updatedRemaining <= 0.01 ? (hasLinkedExchanges ? 'paid' : 'returned') : 'partial';
   } else if (returnedQty > 0) {
-    nextStatus = updatedRemaining <= 0.01 ? 'partly_returned' : 'partial';
+    nextStatus = updatedRemaining <= 0.01 ? (hasLinkedExchanges ? 'paid' : 'partly_returned') : 'partial';
   } else if (updatedRemaining <= 0.01) {
     nextStatus = 'paid';
   }
@@ -1513,6 +1520,7 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
           newData.treasuryAccounts = newData.treasuryAccounts.map(item => item.id === account.id ? { ...item, balance: round2(item.balance + tender.amount) } : item);
           newData.transactions = [...newData.transactions, { id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'income', amount: tender.amount, description: `Sale ${sale.invoiceNumber}`, referenceNumber: sale.invoiceNumber, category: 'Sales', date: collectionStamp.slice(0, 10), createdAt: collectionStamp, createdBy: operatorName, branchId: sale.branchId, tenderId: tender.id }];
         }
+        newData = syncOriginalSaleAfterReturnOrExchange(newData, oldInv.id);
         newData = recalcCustomerBalances(newData);
         if (difference > 0) {
           newData = safePostJournal(newData, {
@@ -1671,6 +1679,18 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
       if (state.data.exchanges.some(document => document.id === action.payload.id || document.exchangeNumber === action.payload.exchangeNumber)) return state;
       let ex = normalizeExchangeInvoice(state.data, action.payload);
       if (ex.returnedItems.length === 0) return state;
+      const requestedReplacementLines = (action.payload.newItems || []).filter(item => Number.isFinite(item.quantity) && item.quantity > 0);
+      if (requestedReplacementLines.length > 0) {
+        const fulfilledByItem = new Map<string, number>();
+        ex.newItems.forEach(item => fulfilledByItem.set(item.itemId, round2((fulfilledByItem.get(item.itemId) || 0) + item.quantity)));
+        const requestedByItem = new Map<string, number>();
+        requestedReplacementLines.forEach(item => requestedByItem.set(item.itemId, round2((requestedByItem.get(item.itemId) || 0) + item.quantity)));
+        for (const [itemId, reqQty] of requestedByItem.entries()) {
+          if ((fulfilledByItem.get(itemId) || 0) + 0.0001 < reqQty) {
+            return state;
+          }
+        }
+      }
       if (!ex.customerId && Math.abs((ex.paid || 0) - (ex.priceDifference || 0)) >= 0.01) return state;
       const exchangeOriginal = ex.originalInvoiceId ? state.data.salesInvoices.find(invoice => invoice.id === ex.originalInvoiceId) : undefined;
       const exchangeBranchId = exchangeOriginal?.branchId || resolveDocumentBranch(state.data, ex.branchId, ex.createdById);
@@ -1957,7 +1977,7 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
       }
       const purchaseWithSnapshot: PurchaseInvoice = { ...purchase, previousAverageCosts };
       newData = { ...state.data, purchaseInvoices: [...state.data.purchaseInvoices, purchaseWithSnapshot] };
-      // Update item stock
+      // Update item stock & optional batch/expiry metadata
       const landedCosts = purchaseLandedUnitCosts(purchaseWithSnapshot);
       purchaseWithSnapshot.items.forEach(purchasedItem => {
         newData.items = applyWeightedAverageReceipt(
@@ -1967,6 +1987,17 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
           landedCosts.get(purchasedItem.itemId) ?? purchasedItem.unitPrice,
           MAIN_WAREHOUSE_ID,
         );
+        if (purchasedItem.batchNumber || purchasedItem.expiryDate) {
+          newData.items = newData.items.map(item =>
+            item.id === purchasedItem.itemId
+              ? {
+                  ...item,
+                  ...(purchasedItem.batchNumber ? { batchNumber: purchasedItem.batchNumber } : {}),
+                  ...(purchasedItem.expiryDate ? { expiryDate: purchasedItem.expiryDate } : {}),
+                }
+              : item,
+          );
+        }
       });
       // المورد يُسجّل عليه المتبقي فقط، وليس إجمالي فاتورة تم دفع جزء منها.
       newData.suppliers = newData.suppliers.map(supplier =>
@@ -2965,6 +2996,77 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
       newData = {
         ...state.data,
         teamLicenseKey: action.payload,
+      };
+      saveState(newData);
+      return { ...state, data: newData };
+    }
+
+    case 'ADD_WAREHOUSE': {
+      const existing = state.data.warehouses || [];
+      if (existing.some(w => w.id === action.payload.id)) return state;
+      newData = { ...state.data, warehouses: [...existing, action.payload] };
+      saveState(newData);
+      return { ...state, data: newData };
+    }
+
+    case 'UPDATE_WAREHOUSE': {
+      const existing = state.data.warehouses || [];
+      newData = {
+        ...state.data,
+        warehouses: existing.map(w => (w.id === action.payload.id ? { ...w, ...action.payload } : w)),
+      };
+      saveState(newData);
+      return { ...state, data: newData };
+    }
+
+    case 'DELETE_WAREHOUSE': {
+      if (action.payload === MAIN_WAREHOUSE_ID) return state;
+      const hasStock = state.data.items.some(item =>
+        (item.stockByWarehouse || []).some(entry => entry.warehouseId === action.payload && entry.quantity > 0),
+      );
+      const hasTransfers = (state.data.stockTransfers || []).some(
+        tr => tr.fromWarehouseId === action.payload || tr.toWarehouseId === action.payload,
+      );
+      if (hasStock || hasTransfers) return state;
+      newData = {
+        ...state.data,
+        warehouses: (state.data.warehouses || []).filter(w => w.id !== action.payload),
+      };
+      saveState(newData);
+      return { ...state, data: newData };
+    }
+
+    case 'ADD_BRANCH': {
+      const existing = state.data.branches || [];
+      if (existing.some(b => b.id === action.payload.id)) return state;
+      newData = { ...state.data, branches: [...existing, action.payload] };
+      saveState(newData);
+      return { ...state, data: newData };
+    }
+
+    case 'UPDATE_BRANCH': {
+      const existing = state.data.branches || [];
+      const updatedBranches = existing.map(b => (b.id === action.payload.id ? { ...b, ...action.payload } : b));
+      const deactivatedActive = state.data.activeBranchId === action.payload.id && !action.payload.isActive;
+      newData = {
+        ...state.data,
+        branches: updatedBranches,
+        ...(deactivatedActive ? { activeBranchId: undefined } : {}),
+      };
+      saveState(newData);
+      return { ...state, data: newData };
+    }
+
+    case 'DELETE_BRANCH': {
+      if (state.data.activeBranchId === action.payload) return state;
+      const inUse =
+        state.data.salesInvoices.some(s => s.branchId === action.payload)
+        || state.data.purchaseInvoices.some(p => p.branchId === action.payload)
+        || state.data.treasuryAccounts.some(a => a.branchId === action.payload);
+      if (inUse) return state;
+      newData = {
+        ...state.data,
+        branches: (state.data.branches || []).filter(b => b.id !== action.payload),
       };
       saveState(newData);
       return { ...state, data: newData };

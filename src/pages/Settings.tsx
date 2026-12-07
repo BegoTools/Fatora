@@ -15,7 +15,7 @@ import { getPlatformAdminStatus } from '@/services/ai/providers';
 import { PlatformAdminAIPanel } from '@/components/settings/PlatformAdminAIPanel';
 import * as authService from '@/services/auth';
 import * as rolesService from '@/services/roles';
-import type { User, UserRole, InvoiceDesign, InvoiceLayoutSettings, InvoiceSectionId, InvoiceCustomField, AuditLogEntry } from '@/types';
+import type { User, UserRole, InvoiceDesign, InvoiceLayoutSettings, InvoiceSectionId, InvoiceCustomField, AuditLogEntry, Branch } from '@/types';
 import type { RoleDefinition, RolePermissions, PermissionModule, PermissionAction } from '@/types/permissions';
 import { PERMISSION_MODULES, PERMISSION_ACTIONS, emptyPermissions, normalizePermissions } from '@/types/permissions';
 import { InvoiceSpreadsheetDesigner } from '@/components/invoice/InvoiceSpreadsheetDesigner';
@@ -66,6 +66,9 @@ export function Settings() {
   const [showResetToZeroModal, setShowResetToZeroModal] = useState(false);
   const [resettingToZero, setResettingToZero] = useState(false);
   const [preserveCompanyOnReset, setPreserveCompanyOnReset] = useState(true);
+  const [branchNameEn, setBranchNameEn] = useState('');
+  const [branchNameAr, setBranchNameAr] = useState('');
+  const [editingBranch, setEditingBranch] = useState<Branch | null>(null);
 
   const [showRoleModal, setShowRoleModal] = useState(false);
   const [editingRole, setEditingRole] = useState<RoleDefinition | null>(null);
@@ -178,7 +181,6 @@ export function Settings() {
   };
 
   const handleSaveDesign = () => {
-    dispatch({ type: 'UPDATE_COMPANY', payload: companyForm });
     dispatch({ type: 'UPDATE_INVOICE_DESIGN', payload: designForm });
     toast.success(t('notifications.saved'));
   };
@@ -628,6 +630,152 @@ export function Settings() {
               <Save size={16} /> {t('settings.saveChanges')}
             </button>
           </div>
+
+          {canEditSettings && (
+            <div className="mt-6 pt-6 border-t border-border space-y-4">
+              <div className={`flex items-center justify-between gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                <div>
+                  <h4 className="text-sm font-semibold text-foreground">{isRTL ? 'الفروع (Branches)' : 'Branches'}</h4>
+                  <p className="text-xs text-muted-foreground">
+                    {isRTL ? 'أضف فروع الشركة وبدّل الفرع النشط لتصفية الفواتير والخزائن.' : 'Add company branches and switch the active branch filter.'}
+                  </p>
+                </div>
+                {state.data.activeBranchId && (
+                  <button
+                    type="button"
+                    onClick={() => dispatch({ type: 'SET_ACTIVE_BRANCH', payload: { branchId: null, actorId: currentUser?.id } })}
+                    className="px-2.5 py-1 border border-border rounded-lg text-xs text-muted-foreground hover:bg-accent"
+                  >
+                    {isRTL ? 'عرض كل الفروع' : 'All branches'}
+                  </button>
+                )}
+              </div>
+
+              <div className={`grid grid-cols-1 sm:grid-cols-3 gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                <input
+                  value={branchNameEn}
+                  onChange={e => setBranchNameEn(e.target.value)}
+                  placeholder={isRTL ? 'اسم الفرع (EN)' : 'Branch Name (EN)'}
+                  className="px-3 py-2 border border-border rounded-lg text-xs bg-background"
+                />
+                <input
+                  value={branchNameAr}
+                  onChange={e => setBranchNameAr(e.target.value)}
+                  placeholder={isRTL ? 'اسم الفرع (AR)' : 'Branch Name (AR)'}
+                  className="px-3 py-2 border border-border rounded-lg text-xs bg-background"
+                />
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cleanEn = branchNameEn.trim() || branchNameAr.trim();
+                      const cleanAr = branchNameAr.trim() || cleanEn;
+                      if (!cleanEn) {
+                        toast.error(isRTL ? 'أدخل اسم الفرع.' : 'Enter branch name.');
+                        return;
+                      }
+                      if (editingBranch) {
+                        dispatch({
+                          type: 'UPDATE_BRANCH',
+                          payload: { ...editingBranch, name: cleanEn, nameAr: cleanAr },
+                        });
+                        setEditingBranch(null);
+                      } else {
+                        dispatch({
+                          type: 'ADD_BRANCH',
+                          payload: {
+                            id: generateId('br'),
+                            name: cleanEn,
+                            nameAr: cleanAr,
+                            isActive: true,
+                            createdAt: new Date().toISOString(),
+                          },
+                        });
+                      }
+                      setBranchNameEn('');
+                      setBranchNameAr('');
+                      toast.success(t('notifications.saved'));
+                    }}
+                    className="flex-1 px-3 py-2 bg-primary text-primary-foreground rounded-lg text-xs font-medium hover:bg-primary/90"
+                  >
+                    {editingBranch ? t('common.save') : (isRTL ? 'إضافة فرع' : 'Add Branch')}
+                  </button>
+                  {editingBranch && (
+                    <button
+                      type="button"
+                      onClick={() => { setEditingBranch(null); setBranchNameEn(''); setBranchNameAr(''); }}
+                      className="px-2.5 py-2 border border-border rounded-lg text-xs"
+                    >
+                      {t('common.cancel')}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {(state.data.branches || []).length === 0 ? (
+                <p className="text-xs text-muted-foreground">{isRTL ? 'لا توجد فروع مضافة بعد (يعمل النظام كفرع واحد افتراضي).' : 'No branches defined yet (operating in single-branch mode).'}</p>
+              ) : (
+                <div className="divide-y divide-border border border-border rounded-lg">
+                  {(state.data.branches || []).map(branch => {
+                    const isActiveBranch = state.data.activeBranchId === branch.id;
+                    const inUse =
+                      state.data.salesInvoices.some(s => s.branchId === branch.id)
+                      || state.data.purchaseInvoices.some(p => p.branchId === branch.id)
+                      || state.data.treasuryAccounts.some(a => a.branchId === branch.id);
+                    return (
+                      <div key={branch.id} className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs ${isRTL ? 'flex-row-reverse' : ''}`}>
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium text-foreground">{isRTL ? branch.nameAr : branch.name}</span>
+                          {!branch.isActive && (
+                            <span className="px-1.5 py-0.5 rounded bg-muted text-muted-foreground text-[10px]">{isRTL ? 'معطل' : 'Inactive'}</span>
+                          )}
+                          {isActiveBranch && (
+                            <span className="px-1.5 py-0.5 rounded bg-primary/10 text-primary text-[10px] font-semibold">{isRTL ? 'الفرع النشط' : 'Active'}</span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {branch.isActive && !isActiveBranch && (
+                            <button
+                              type="button"
+                              onClick={() => dispatch({ type: 'SET_ACTIVE_BRANCH', payload: { branchId: branch.id, actorId: currentUser?.id } })}
+                              className="px-2 py-1 rounded border border-border hover:bg-accent text-[11px]"
+                            >
+                              {isRTL ? 'تفعيل' : 'Select'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => { setEditingBranch(branch); setBranchNameEn(branch.name); setBranchNameAr(branch.nameAr); }}
+                            className="p-1 text-primary hover:bg-primary/10 rounded"
+                            title={t('common.edit')}
+                          >
+                            <Pencil size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => dispatch({ type: 'UPDATE_BRANCH', payload: { ...branch, isActive: !branch.isActive } })}
+                            className="px-2 py-1 rounded border border-border hover:bg-accent text-[11px]"
+                          >
+                            {branch.isActive ? (isRTL ? 'تعطيل' : 'Disable') : (isRTL ? 'تشغيل' : 'Enable')}
+                          </button>
+                          {!inUse && !isActiveBranch && (
+                            <button
+                              type="button"
+                              onClick={() => dispatch({ type: 'DELETE_BRANCH', payload: branch.id })}
+                              className="p-1 text-destructive hover:bg-destructive/10 rounded"
+                              title={t('common.delete')}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 

@@ -13,16 +13,16 @@ export function createInvoiceSpreadsheetTemplate(): InvoiceSpreadsheetLayout {
   const itemHeading = { ...border, backgroundColor: '#000000', color: '#ffffff', fontSize: 12, align: 'center' as const };
 
   return {
-    // Workbook columns B:F.  The center gutter (D) is intentionally narrow.
-    columnWidths: [116, 118, 34, 122, 122],
-    // Workbook rows 1:33.  The blue title and logo are merged across rows 3:5.
-    rowHeights: [12, 12, 32, 32, 32, 14, 26, 26, 26, 26, 26, 28, ...Array(15).fill(23), 27, 27, 27, 27, 14, 28],
+    // Workbook columns B:F.  The center gutter (D) is wide enough for qty and footer contact alignment.
+    columnWidths: [116, 118, 52, 114, 112],
+    // Workbook rows 1:35.  The blue title and logo are merged across rows 3:5.
+    rowHeights: [12, 12, 32, 32, 32, 14, 26, 26, 26, 26, 26, 28, ...Array(15).fill(23), 27, 27, 27, 27, 27, 14, 28, 28],
     cells: [
       cell(2, 0, '{{company.name}}', 4, 3, { ...border, backgroundColor: '#4A86E8', color: '#ffffff', fontSize: 30, align: 'center' }),
       cell(2, 4, '{{company.logo}}', 1, 3, { ...border, bold: true, fontSize: 24, align: 'center' }),
 
       cell(6, 0, 'رقم هاتف الشركة', 1, 1, label), cell(6, 1, '{{company.phone}}', 1, 1, input), cell(6, 3, 'التاريخ والوقت', 1, 1, { ...label, fontSize: 10 }), cell(6, 4, '{{invoice.dateTime}}', 1, 1, input),
-      cell(7, 0, 'رقم الفاتورة', 1, 1, label), cell(7, 1, '{{invoice.number}}', 1, 1, input), cell(7, 3, 'رقم الفاتورة:', 1, 1, { ...label, fontSize: 10 }), cell(7, 4, '{{invoice.number}}', 1, 1, input),
+      cell(7, 0, 'الرقم الضريبي', 1, 1, label), cell(7, 1, '{{company.taxId}}', 1, 1, input), cell(7, 3, 'رقم الفاتورة:', 1, 1, { ...label, fontSize: 10 }), cell(7, 4, '{{invoice.number}}', 1, 1, input),
       cell(8, 0, 'اسم يحدده المالك', 1, 1, label), cell(8, 1, '{{owner.name1}}', 1, 1, input), cell(8, 3, 'البائع:', 1, 1, { ...label, fontSize: 10 }), cell(8, 4, '{{seller.name}}', 1, 1, input),
       cell(9, 0, 'اسم يحدده المالك', 1, 1, label), cell(9, 1, '{{owner.name2}}', 1, 1, input), cell(9, 3, 'الإدارة:', 1, 1, { ...label, fontSize: 10 }), cell(9, 4, '{{management.name}}', 1, 1, input),
       cell(10, 0, 'اسم العميل', 1, 1, label), cell(10, 1, '{{customer.name}}', 1, 1, input), cell(10, 3, 'العميل:', 1, 1, { ...label, fontSize: 10 }), cell(10, 4, '{{customer.name}}', 1, 1, input),
@@ -38,11 +38,13 @@ export function createInvoiceSpreadsheetTemplate(): InvoiceSpreadsheetLayout {
       ]).flat(),
 
       cell(27, 0, '{{invoice.total}}', 1, 1, input), cell(27, 1, 'الإجمالي Total', 2, 1, totalLabel),
-      cell(28, 0, '{{customer.balance}}', 1, 1, input), cell(28, 1, 'حساب سابق', 2, 1, totalLabel),
-      cell(29, 0, '{{invoice.paid}}', 1, 1, input), cell(29, 1, 'تحت الحساب', 2, 1, totalLabel),
-      cell(30, 0, '{{invoice.net}}', 1, 1, input), cell(30, 1, 'الصافي Net', 2, 1, totalLabel),
+      cell(28, 0, '{{invoice.tax}}', 1, 1, input), cell(28, 1, 'ضريبة القيمة المضافة VAT', 2, 1, totalLabel),
+      cell(29, 0, '{{customer.balance}}', 1, 1, input), cell(29, 1, 'حساب سابق', 2, 1, totalLabel),
+      cell(30, 0, '{{invoice.paid}}', 1, 1, input), cell(30, 1, 'تحت الحساب', 2, 1, totalLabel),
+      cell(31, 0, '{{invoice.net}}', 1, 1, input), cell(31, 1, 'الصافي Net', 2, 1, totalLabel),
 
-      cell(32, 0, '{{company.email}}', 2, 1, { ...border, fontSize: 13, align: 'center' }), cell(32, 2, '{{company.phone}}', 1, 1, { ...border, fontSize: 13, align: 'center' }), cell(32, 3, '{{company.address}}', 2, 1, { ...border, fontSize: 13, align: 'center' }),
+      cell(33, 0, '{{company.email}}', 2, 1, { ...border, fontSize: 12, align: 'center' }), cell(33, 2, '{{company.phone}}', 3, 1, { ...border, fontSize: 12, align: 'center' }),
+      cell(34, 0, '{{company.address}}', 5, 1, { ...border, fontSize: 12, align: 'center' }),
     ],
   };
 }
@@ -307,6 +309,23 @@ export function resolveInvoiceSpreadsheetTemplate(sheet?: InvoiceSpreadsheetLayo
   const hasOldItemsTable = sheet.cells.some(cell => cell.value === '{{items.table}}');
   if (hasOldItemsTable) {
     return createInvoiceSpreadsheetTemplate();
+  }
+  // Auto-upgrade unmodified v1.0.8 33-row default sheet (which lacked tax/taxId rows and squeezed phone into 34px col 2)
+  const isLegacyDefault33 =
+    sheet.rowHeights.length === 33
+    && sheet.cells.some(c => c.row === 32 && c.column === 2 && c.value === '{{company.phone}}' && (c.columnSpan || 1) === 1)
+    && !sheet.cells.some(c => c.value === '{{invoice.tax}}' || c.value === '{{company.taxId}}');
+  if (isLegacyDefault33) {
+    const upgraded = createInvoiceSpreadsheetTemplate();
+    const oldLogoCell = sheet.cells.find(c => c.value === '{{company.logo}}' || (c.row === 2 && c.column === 4));
+    if (oldLogoCell?.imageData) {
+      upgraded.cells = upgraded.cells.map(c =>
+        c.row === 2 && c.column === 4
+          ? { ...c, value: oldLogoCell.value, imageData: oldLogoCell.imageData, imageAlt: oldLogoCell.imageAlt }
+          : c,
+      );
+    }
+    return upgraded;
   }
   return sheet;
 }

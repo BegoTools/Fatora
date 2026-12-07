@@ -10,13 +10,13 @@ import { round2 } from '@/services/tax';
 import { CashAuditModal } from '@/components/cashAudit/CashAuditModal';
 import type { TreasuryAccount } from '@/types';
 import { closeTreasuryShift, createTreasuryAccountWithOpeningBalance, isTreasuryAccountLocked, isTreasuryOutflow, postEquityVoucher, postPartyVoucher, reopenTreasuryShift, transferTreasuryFunds } from '@/services/treasuryControls';
-import { saveStateNow } from '@/db';
+import { awaitLatestCloudSync } from '@/db';
 import type { FixedAsset } from '@/types';
 
 export function Treasury() {
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
-  const { state, dispatch } = useApp();
+  const { state, dispatch, readOnly } = useApp();
   const { user, can, isOwner } = useAuth();
   const { treasuryAccounts, transactions, customers, suppliers, branches = [], branchMemberships = [], activeBranchId } = state.data;
   const accessibleBranches = useMemo(() => {
@@ -87,6 +87,10 @@ export function Treasury() {
   }, [transactions, searchQuery, activeBranchId]);
 
   const handleAddTransaction = async () => {
+    if (readOnly) {
+      toast.warning(isRTL ? 'التطبيق في وضع القراءة فقط.' : 'Application is in read-only mode.');
+      return;
+    }
     try {
       const account = branchAccounts.find(candidate => candidate.id === transactionForm.accountId);
       if (!account) throw new Error(isRTL ? 'اختر حساب خزينة في الفرع النشط.' : 'Choose a treasury account in the active branch.');
@@ -114,7 +118,7 @@ export function Treasury() {
             ...(transactionForm.partyType === 'supplier' ? { supplierId: transactionForm.partyId } : {}),
           });
       dispatch({ type: 'COMMIT_STATE', payload: result.updatedState });
-      const persist = await saveStateNow(result.updatedState);
+      const persist = await awaitLatestCloudSync();
       setShowTransactionModal(false);
       setTransactionForm({ accountId: '', type: 'income', amount: 0, description: '', referenceNumber: '', category: '', partyType: 'none', partyId: '' });
       if (persist.conflict) {
@@ -128,6 +132,10 @@ export function Treasury() {
   };
 
   const handleTransfer = async () => {
+    if (readOnly) {
+      toast.warning(isRTL ? 'التطبيق في وضع القراءة فقط.' : 'Application is in read-only mode.');
+      return;
+    }
     if (!transferForm.fromAccountId || !transferForm.toAccountId || transferForm.amount <= 0) return;
     if (transferForm.fromAccountId === transferForm.toAccountId) return;
 
@@ -137,7 +145,7 @@ export function Treasury() {
       if (fromAccount.balance < round2(transferForm.amount)) throw new Error(isRTL ? 'رصيد الحساب المحوَّل منه غير كافٍ.' : 'Insufficient balance in the source account.');
       const result = transferTreasuryFunds(state.data, { ...transferForm, referenceNumber: generateId('TV'), createdBy: user?.name || 'System' });
       dispatch({ type: 'COMMIT_STATE', payload: result.updatedState });
-      const persist = await saveStateNow(result.updatedState);
+      const persist = await awaitLatestCloudSync();
       setShowTransferModal(false);
       setTransferForm({ fromAccountId: '', toAccountId: '', amount: 0, description: '' });
       if (persist.conflict) {
@@ -151,6 +159,10 @@ export function Treasury() {
   };
 
   const handleAddAccount = async () => {
+    if (readOnly) {
+      toast.warning(isRTL ? 'التطبيق في وضع القراءة فقط.' : 'Application is in read-only mode.');
+      return;
+    }
     if (!accountForm.name.trim() && !accountForm.nameAr.trim()) return;
     const newAccount: TreasuryAccount = {
       id: generateId('acc'),
@@ -167,10 +179,12 @@ export function Treasury() {
     try {
       const nextState = createTreasuryAccountWithOpeningBalance(state.data, newAccount, user?.name || 'System');
       dispatch({ type: 'COMMIT_STATE', payload: nextState });
-      const persist = await saveStateNow(nextState);
+      const persist = await awaitLatestCloudSync();
       setShowAccountModal(false);
       setAccountForm(emptyAccountForm);
-      if (persist.cloudOk) {
+      if (persist.conflict) {
+        toast.error(isRTL ? 'تعارض في المزامنة — تم إنشاء الحساب محليًا فقط.' : 'Sync conflict — account saved locally only.');
+      } else if (persist.cloudOk) {
         toast.success(isRTL ? 'تم إنشاء حساب الخزينة وحفظه.' : 'Treasury account created and saved.');
       } else {
         toast.warning(isRTL ? 'تم إنشاء الحساب محليًا وفي انتظار المزامنة.' : 'Account created locally; pending cloud sync.');
@@ -179,21 +193,41 @@ export function Treasury() {
   };
 
   const handleCloseShift = async () => {
+    if (readOnly) {
+      toast.warning(isRTL ? 'التطبيق في وضع القراءة فقط.' : 'Application is in read-only mode.');
+      return;
+    }
     try {
       const nextState = closeTreasuryShift(state.data, { ...shiftForm, referenceNumber: shiftForm.referenceNumber || `SC-${Date.now()}`, createdBy: user?.name || 'System' });
       dispatch({ type: 'COMMIT_STATE', payload: nextState });
-      await saveStateNow(nextState);
+      const persist = await awaitLatestCloudSync();
       setShowShiftModal(false);
-      toast.success(isRTL ? 'تم إغلاق الوردية بنجاح.' : 'Treasury shift closed.');
+      if (persist.conflict) {
+        toast.error(isRTL ? 'تعارض في المزامنة — تم إغلاق الوردية محليًا فقط.' : 'Sync conflict — shift closed locally only.');
+      } else if (!persist.cloudOk) {
+        toast.warning(isRTL ? 'تم إغلاق الوردية محليًا وفي انتظار المزامنة.' : 'Treasury shift closed locally; pending cloud sync.');
+      } else {
+        toast.success(isRTL ? 'تم إغلاق الوردية بنجاح.' : 'Treasury shift closed.');
+      }
     } catch (error) { toast.error(error instanceof Error ? error.message : 'Shift could not be closed.'); }
   };
   const handleReopenShift = async () => {
+    if (readOnly) {
+      toast.warning(isRTL ? 'التطبيق في وضع القراءة فقط.' : 'Application is in read-only mode.');
+      return;
+    }
     try {
       const nextState = reopenTreasuryShift(state.data, { ...reopenForm, referenceNumber: reopenForm.referenceNumber || `SR-${Date.now()}`, createdBy: user?.name || 'System', authorized: isOwner });
       dispatch({ type: 'COMMIT_STATE', payload: nextState });
-      await saveStateNow(nextState);
+      const persist = await awaitLatestCloudSync();
       setShowReopenModal(false);
-      toast.success(isRTL ? 'تم إعادة فتح الوردية.' : 'Treasury shift reopened.');
+      if (persist.conflict) {
+        toast.error(isRTL ? 'تعارض في المزامنة — تم إعادة فتح الوردية محليًا فقط.' : 'Sync conflict — shift reopened locally only.');
+      } else if (!persist.cloudOk) {
+        toast.warning(isRTL ? 'تم إعادة فتح الوردية محليًا وفي انتظار المزامنة.' : 'Treasury shift reopened locally; pending cloud sync.');
+      } else {
+        toast.success(isRTL ? 'تم إعادة فتح الوردية.' : 'Treasury shift reopened.');
+      }
     } catch (error) { toast.error(error instanceof Error ? error.message : 'Shift could not be reopened.'); }
   };
 
@@ -242,11 +276,18 @@ export function Treasury() {
     toast.success(isRTL ? 'تمت إضافة الأصل الثابت بنجاح' : 'Fixed asset added successfully');
   };
 
-  // L15: Exclude internal transfer_in and transfer_out from Income/Expense KPI totals.
-  const isCashInflowKpi = (type: string) => type === 'income' || type === 'opening_balance' || type === 'loan';
-  const isCashOutflowKpi = (type: string) => type === 'expense' || type === 'tax' || type === 'drawing';
-  const totalIncome = round2(filteredTransactions.filter(t => isCashInflowKpi(t.type)).reduce((sum, t) => sum + (t.amount ?? 0), 0));
-  const totalExpense = round2(filteredTransactions.filter(t => isCashOutflowKpi(t.type)).reduce((sum, t) => sum + (t.amount ?? 0), 0));
+  // M2: Exclude internal transfers, owner capital injections, opening balances, and owner drawings from Income/Expense KPIs.
+  const isEquityOrOpening = (tr: { type: string; category?: string }) =>
+    tr.type === 'opening_balance'
+    || tr.type === 'drawing'
+    || tr.category === 'Owner Capital'
+    || tr.category === 'Owner Drawing'
+    || tr.category === 'Opening Balance';
+  const isCashInflowKpi = (tr: { type: string; category?: string }) => !isEquityOrOpening(tr) && (tr.type === 'income' || tr.type === 'loan');
+  const isCashOutflowKpi = (tr: { type: string; category?: string }) => !isEquityOrOpening(tr) && (tr.type === 'expense' || tr.type === 'tax');
+  const isLedgerInflow = (type: string) => type === 'income' || type === 'transfer_in' || type === 'opening_balance' || type === 'loan';
+  const totalIncome = round2(filteredTransactions.filter(isCashInflowKpi).reduce((sum, t) => sum + (t.amount ?? 0), 0));
+  const totalExpense = round2(filteredTransactions.filter(isCashOutflowKpi).reduce((sum, t) => sum + (t.amount ?? 0), 0));
   const totalTxPages = Math.max(1, Math.ceil(filteredTransactions.length / itemsPerPage));
   const safeTxPage = Math.min(currentPage, totalTxPages);
   const paginatedTransactions = filteredTransactions.slice((safeTxPage - 1) * itemsPerPage, safeTxPage * itemsPerPage);
@@ -398,9 +439,9 @@ export function Treasury() {
                     <td className="px-4 py-3 font-mono text-xs text-primary">{tr.referenceNumber}</td>
                     <td className="px-4 py-3">{tr.description}</td>
                     <td className="px-4 py-3 text-muted-foreground">{tr.accountName}</td>
-                    <td className="px-4 py-3"><span className={`text-xs px-2 py-0.5 rounded-full ${isCashInflowKpi(tr.type) || tr.type === 'transfer_in' ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400' : isCashOutflowKpi(tr.type) || tr.type === 'transfer_out' ? 'bg-red-50 dark:bg-red-950/50 text-red-600 dark:text-red-400' : 'bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400'}`}>{tr.type === 'opening_balance' ? (isRTL ? 'رأس مال / افتتاحي' : (tr.category || 'Capital')) : tr.type === 'drawing' ? (isRTL ? 'مسحوبات المالك' : 'Owner Drawing') : t(`treasury.${tr.type}`)}</span></td>
-                    <td className={`px-4 py-3 font-mono font-medium ${isCashInflowKpi(tr.type) || tr.type === 'transfer_in' ? 'text-emerald-600 dark:text-emerald-400' : isCashOutflowKpi(tr.type) || tr.type === 'transfer_out' ? 'text-red-600 dark:text-red-400' : 'text-amber-600 dark:text-amber-400'}`}>
-                      {isCashInflowKpi(tr.type) || tr.type === 'transfer_in' ? '+' : isTreasuryOutflow(tr.type) ? '-' : ''}{formatCurrency(tr.amount)}
+                    <td className="px-4 py-3"><span className={`text-xs px-2 py-0.5 rounded-full ${isEquityOrOpening(tr) ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400' : isCashInflowKpi(tr) || tr.type === 'transfer_in' ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400' : isCashOutflowKpi(tr) || tr.type === 'transfer_out' ? 'bg-red-50 dark:bg-red-950/50 text-red-600 dark:text-red-400' : 'bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400'}`}>{tr.type === 'opening_balance' ? (isRTL ? 'رأس مال / افتتاحي' : (tr.category || 'Capital')) : tr.type === 'drawing' ? (isRTL ? 'مسحوبات المالك' : 'Owner Drawing') : t(`treasury.${tr.type}`)}</span></td>
+                    <td className={`px-4 py-3 font-mono font-medium ${isEquityOrOpening(tr) ? 'text-indigo-600 dark:text-indigo-400' : isLedgerInflow(tr.type) ? 'text-emerald-600 dark:text-emerald-400' : isTreasuryOutflow(tr.type) ? 'text-red-600 dark:text-red-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                      {isLedgerInflow(tr.type) ? '+' : isTreasuryOutflow(tr.type) ? '-' : ''}{formatCurrency(tr.amount)}
                     </td>
                   </tr>
                 ))}

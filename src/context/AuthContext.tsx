@@ -4,7 +4,7 @@ import type { RoleDefinition, PermissionModule, PermissionAction } from '@/types
 import * as authService from '@/services/auth';
 import type { AuthResult } from '@/services/auth';
 import { getRoles } from '@/services/roles';
-import { resetFileStoreSession } from '@/db/fileStore';
+import { clearTenantLocalCache, forceSync, getActiveTeamId, resetFileStoreSession } from '@/db/fileStore';
 import { aiManager } from '@/services/ai';
 import { supabase } from '@/services/supabase';
 
@@ -214,13 +214,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [reloadRoles]);
 
   const logout = useCallback(async () => {
+    const previousTeamId = user?.teamId ?? getActiveTeamId();
+    if (previousTeamId && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      await forceSync().catch(() => false);
+    }
     await authService.logout();
+    await clearTenantLocalCache(previousTeamId);
     resetFileStoreSession();
     aiManager.clearHistory();
     clearRecoveryUrlParams();
     setIsPasswordRecovery(false);
     setUser(null);
-  }, []);
+  }, [user?.teamId]);
 
   const beginPasswordRecovery = useCallback(() => {
     setIsPasswordRecovery(true);
@@ -238,13 +243,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [refresh, reloadRoles]);
 
   const cancelPasswordRecovery = useCallback(async () => {
+    const previousTeamId = user?.teamId ?? getActiveTeamId();
     clearRecoveryUrlParams();
     setIsPasswordRecovery(false);
     await authService.logout();
+    await clearTenantLocalCache(previousTeamId);
     resetFileStoreSession();
     aiManager.clearHistory();
     setUser(null);
-  }, []);
+  }, [user?.teamId]);
 
   const currentRole = user ? roles.find(r => r.id === user.role) : undefined;
   const isOwner = user?.role === 'owner';

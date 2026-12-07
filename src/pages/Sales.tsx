@@ -8,7 +8,7 @@ import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { generateId, generateInvoiceNumber, awaitLatestCloudSync, getKnownRemoteVersion, getRemoteTenantVersion, pullLatestFromCloud } from '@/db';
 import { round2, computeInvoiceTax } from '@/services/tax';
-import { getInvoiceEffectiveRemaining, isTreasuryAccountLocked } from '@/services/treasuryControls';
+import { getInvoiceEffectiveRemaining, getInvoiceVoucherAllocated, isTreasuryAccountLocked } from '@/services/treasuryControls';
 import { verifyManagerOverride } from '@/services/auth';
 import { isValidEmail, isValidPhone } from '@/lib/validation';
 import { toLocalDateKey } from '@/services/reporting';
@@ -140,7 +140,19 @@ export function Sales() {
 
   const cartSubtotal = round2(cart.reduce((sum, ci) => sum + (ci.unitPrice * ci.quantity), 0));
   const cartDiscount = round2(cart.reduce((sum, ci) => sum + (ci.discount ?? 0), 0));
-  const extraChargesSum = round2(extraCharges.reduce((sum, ec) => sum + (ec.amount ?? 0), 0));
+  const pendingExtraChargeAmount = Number(extraChargeAmount) > 0 ? round2(Number(extraChargeAmount)) : 0;
+  const effectiveExtraCharges = useMemo<ExtraCharge[]>(() => {
+    if (pendingExtraChargeAmount <= 0) return extraCharges;
+    return [
+      ...extraCharges,
+      {
+        id: 'pending-extra-charge',
+        description: extraChargeDesc.trim() || (isRTL ? 'رسوم إضافية' : 'Extra Charge'),
+        amount: pendingExtraChargeAmount,
+      },
+    ];
+  }, [extraCharges, extraChargeDesc, pendingExtraChargeAmount, isRTL]);
+  const extraChargesSum = round2(effectiveExtraCharges.reduce((sum, ec) => sum + (ec.amount ?? 0), 0));
   const cartTaxableAmount = taxResult.taxableAmount;
   const cartTaxAmount = taxResult.taxAmount;
   const cartTotal = round2(taxResult.totalInclTax + extraChargesSum);
@@ -166,19 +178,22 @@ export function Sales() {
   const grandTotalDue = cartTotal;
 
   useEffect(() => {
-    if (editingInvoiceId || amountPaidManuallyEdited) return;
+    if (editingInvoiceId) return;
+    if (!selectedCustomer && paymentMethod === 'credit') {
+      setPaymentMethod('cash');
+      setAmountPaidManuallyEdited(false);
+      toast.info(isRTL ? 'العميل النقدي لا يقبل البيع الآجل — تم التحويل إلى الدفع النقدي.' : 'Walk-in customers cannot use credit — switched payment to cash.');
+      return;
+    }
+    if (amountPaidManuallyEdited) return;
     if (paymentMethod === 'credit' && selectedCustomer) {
       setAmountPaid('0');
       setSplitTenders(prev => prev.map(t => ({ ...t, amount: t.method === 'credit' ? grandTotalDue : 0 })));
       return;
     }
-    if (!selectedCustomer && paymentMethod === 'credit') {
-      setPaymentMethod('cash');
-    }
-    const activeMethod = !selectedCustomer && paymentMethod === 'credit' ? 'cash' : paymentMethod;
     setAmountPaid(grandTotalDue > 0 ? String(grandTotalDue) : '');
-    setSplitTenders(prev => prev.map(t => ({ ...t, amount: t.method === activeMethod ? grandTotalDue : 0 })));
-  }, [grandTotalDue, selectedCustomer, paymentMethod, editingInvoiceId, amountPaidManuallyEdited]);
+    setSplitTenders(prev => prev.map(t => ({ ...t, amount: t.method === paymentMethod ? grandTotalDue : 0 })));
+  }, [grandTotalDue, selectedCustomer, paymentMethod, editingInvoiceId, amountPaidManuallyEdited, isRTL]);
 
   const paidAmount = Number(amountPaid) || 0;
   const checkoutPayment = paidAmount;
@@ -284,6 +299,8 @@ export function Sales() {
     setAmountPaid('');
     setAmountPaidManuallyEdited(false);
     setExtraCharges([]);
+    setExtraChargeDesc('');
+    setExtraChargeAmount('');
     setManagerApproval(null);
     setInvoiceDate(toLocalDateKey());
     setSplitTenders([{ method: 'cash', amount: 0 }, { method: 'card', amount: 0 }, { method: 'wallet', amount: 0 }, { method: 'credit', amount: 0 }]);
@@ -294,6 +311,8 @@ export function Sales() {
     clearCart();
     setSelectedCustomer('');
     setExtraCharges([]);
+    setExtraChargeDesc('');
+    setExtraChargeAmount('');
     setPaymentMethod('cash');
   };
 
@@ -452,6 +471,22 @@ export function Sales() {
       tenders.push({ id: generateId('tnd'), accountId: account.id, accountName: account.name, method: fallbackMethod, amount: paid, createdAt: now, createdBy: user?.name || 'System', createdById: user?.id });
     }
 
+    if (Number(extraChargeAmount) < 0) {
+      toast.error(isRTL ? 'الرسوم الإضافية لا يمكن أن تكون سالبة.' : 'Extra charge amount cannot be negative.');
+      endCheckout(checkoutGuard.current);
+      return;
+    }
+    const checkoutExtraCharges: ExtraCharge[] = pendingExtraChargeAmount > 0
+      ? [
+          ...extraCharges,
+          {
+            id: generateId('ec'),
+            description: extraChargeDesc.trim() || (isRTL ? 'رسوم إضافية' : 'Extra Charge'),
+            amount: pendingExtraChargeAmount,
+          },
+        ]
+      : extraCharges;
+
     if (editingInvoiceId && oldInv) {
       const updated: SaleInvoice = {
         ...oldInv,
@@ -465,7 +500,7 @@ export function Sales() {
         taxAmount: cartTaxAmount,
         pricesIncludeVat: defaultPricesIncludeVat,
         total: cartTotal,
-        extraCharges,
+        extraCharges: checkoutExtraCharges,
         paid,
         remaining,
         previousBalance,
@@ -528,7 +563,7 @@ export function Sales() {
       taxAmount: cartTaxAmount,
       pricesIncludeVat: defaultPricesIncludeVat,
       total: cartTotal,
-      extraCharges,
+      extraCharges: checkoutExtraCharges,
       paid,
       remaining,
       previousBalance,
@@ -577,6 +612,7 @@ export function Sales() {
     const firstMethod = collected[0]?.method;
     if (firstMethod) setPaymentMethod(firstMethod);
     const paid = collected.reduce((sum, tender) => sum + tender.amount, 0);
+    setAmountPaidManuallyEdited(true);
     setAmountPaid(paid ? String(paid) : '');
   };
 
@@ -970,6 +1006,11 @@ export function Sales() {
       lastSaleInvoice.previousBalance,
       { ownerName1: state.data.company.ownerName1, ownerName2: state.data.company.ownerName2 },
       state.data.items,
+      {
+        returns: state.data.returns,
+        exchanges: state.data.exchanges,
+        paymentAllocations: state.data.paymentAllocations,
+      },
     );
     const html = buildInvoicePrintHtml(norm, state.data.company, state.data.invoiceDesign, 'sale', isRTL);
     printDocument(html);
@@ -1301,32 +1342,44 @@ export function Sales() {
             <div className="px-4 py-2 border-t border-border">
               <p className="text-xs text-muted-foreground mb-2">{t('sales.paymentMethod')}</p>
               <div className="grid grid-cols-4 gap-2">
-                {(['cash', 'card', 'wallet', 'credit'] as PaymentMethod[]).map(pm => (
-                  <button
-                    key={pm}
-                    onClick={() => {
-                      if (pm === 'credit' && !selectedCustomer) {
-                        toast.error(isRTL ? 'اختر عميلاً مسجلاً للبيع الآجل' : 'Select a registered customer for credit sales');
-                        return;
-                      }
-                      setPaymentMethod(pm);
-                      setAmountPaidManuallyEdited(false);
-                      const next = splitTenders.map(tender => ({ ...tender, amount: tender.method === pm && pm !== 'credit' ? cartTotal : 0 }));
-                      setSplitTenderAmounts(next);
-                    }}
-                    className={`flex flex-col items-center gap-1 p-2 rounded-lg border text-xs font-medium transition-colors ${paymentMethod === pm
-                        ? 'border-primary bg-primary/10 text-primary'
-                        : 'border-border text-muted-foreground hover:bg-muted/50'
-                      }`}
-                  >
-                    {pm === 'cash' && <Banknote size={18} />}
-                    {pm === 'card' && <CreditCard size={18} />}
-                    {pm === 'wallet' && <Wallet size={18} />}
-                    {pm === 'credit' && <ArrowLeftRight size={18} />}
-                    {t(`common.${pm}`, pm.charAt(0).toUpperCase() + pm.slice(1))}
-                  </button>
-                ))}
+                {(['cash', 'card', 'wallet', 'credit'] as PaymentMethod[]).map(pm => {
+                  const creditDisabled = pm === 'credit' && !selectedCustomer;
+                  return (
+                    <button
+                      key={pm}
+                      type="button"
+                      disabled={creditDisabled}
+                      title={creditDisabled ? (isRTL ? 'اختر عميلاً مسجلاً أولاً للبيع الآجل' : 'Select a registered customer first for credit sales') : undefined}
+                      onClick={() => {
+                        if (creditDisabled) {
+                          toast.error(isRTL ? 'اختر عميلاً مسجلاً للبيع الآجل' : 'Select a registered customer for credit sales');
+                          return;
+                        }
+                        setPaymentMethod(pm);
+                        setAmountPaidManuallyEdited(false);
+                        const next = splitTenders.map(tender => ({ ...tender, amount: tender.method === pm && pm !== 'credit' ? cartTotal : 0 }));
+                        setSplitTenders(next);
+                        setAmountPaid(pm === 'credit' ? '0' : (cartTotal > 0 ? String(cartTotal) : ''));
+                      }}
+                      className={`flex flex-col items-center gap-1 p-2 rounded-lg border text-xs font-medium transition-colors ${paymentMethod === pm
+                          ? 'border-primary bg-primary/10 text-primary'
+                          : 'border-border text-muted-foreground hover:bg-muted/50'
+                        } disabled:opacity-40 disabled:cursor-not-allowed`}
+                    >
+                      {pm === 'cash' && <Banknote size={18} />}
+                      {pm === 'card' && <CreditCard size={18} />}
+                      {pm === 'wallet' && <Wallet size={18} />}
+                      {pm === 'credit' && <ArrowLeftRight size={18} />}
+                      {t(`common.${pm}`, pm.charAt(0).toUpperCase() + pm.slice(1))}
+                    </button>
+                  );
+                })}
               </div>
+              {!selectedCustomer && (
+                <p className="text-[11px] text-muted-foreground mt-1.5">
+                  {isRTL ? 'البيع الآجل متاح فقط عند اختيار عميل مسجل (العميل النقدي يسدد بالكامل).' : 'Credit sales require selecting a registered customer (walk-in pays in full).'}
+                </p>
+              )}
             </div>
 
             <div className="px-4 py-2 border-t border-border">
@@ -1339,11 +1392,15 @@ export function Sales() {
                 {paymentMethod !== 'credit' && <input
                   id="pos-amount-paid-input"
                   type="number"
+                  min={0}
+                  step="0.01"
                   value={amountPaid}
                   onChange={e => {
                     const nextValue = e.target.value;
+                    const numeric = Math.max(0, Number(nextValue) || 0);
                     setAmountPaidManuallyEdited(true);
-                    setSplitTenderAmounts(splitTenders.map(tender => ({ ...tender, amount: tender.method === paymentMethod ? Math.max(0, Number(nextValue) || 0) : 0 })));
+                    setAmountPaid(nextValue);
+                    setSplitTenders(splitTenders.map(tender => ({ ...tender, amount: tender.method === paymentMethod ? numeric : 0 })));
                   }}
                   placeholder={formatCurrency(grandTotalDue)}
                   className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary bg-card text-foreground"
@@ -1434,34 +1491,59 @@ export function Sales() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
-                {paginatedInvoices.map(inv => (
+                {paginatedInvoices.map(inv => {
+                  const linkedReturns = (state.data.returns || []).filter(r => r.originalInvoiceId === inv.id);
+                  const linkedExchanges = (state.data.exchanges || []).filter(ex => ex.originalInvoiceId === inv.id);
+                  const hasAdjustments = linkedReturns.length > 0 || linkedExchanges.length > 0;
+                  const effectiveRem = getInvoiceEffectiveRemaining(state.data, inv);
+                  const returnOrExchangeCredit = round2(
+                    linkedReturns.reduce((s, r) => s + Math.max(0, round2((r.total || 0) - (r.refund || 0))), 0)
+                    + linkedExchanges.reduce((s, ex) => s + Math.max(0, round2(-((ex.priceDifference || 0) - (ex.paid || 0)))), 0),
+                  );
+                  const netInvoiceTotal = round2(Math.max(0, inv.total - returnOrExchangeCredit));
+                  const displayPaymentStatus = !hasAdjustments && effectiveRem <= 0.01 && (inv.lifecycleStatus || 'posted') === 'posted'
+                    ? 'paid'
+                    : inv.paymentStatus;
+                  return (
                   <tr key={inv.id} className="hover:bg-muted/50 transition-colors">
                     <td className="px-4 py-3 font-mono text-primary font-medium">{inv.invoiceNumber}</td>
                     <td className="px-4 py-3">{inv.customerName}</td>
                     <td className="px-4 py-3 text-muted-foreground">{inv.items.length}</td>
-                    <td className="px-4 py-3 font-mono font-medium">{formatCurrency(inv.total)}</td>
+                    <td className="px-4 py-3">
+                      <p className="font-mono font-medium">{formatCurrency(hasAdjustments ? netInvoiceTotal : inv.total)}</p>
+                      {hasAdjustments && (
+                        <div className="flex flex-col gap-0.5 mt-0.5">
+                          <span className="text-[11px] font-mono text-muted-foreground">
+                            {isRTL ? 'الأصل:' : 'Orig:'} {formatCurrency(inv.total)}
+                          </span>
+                          <span className="inline-block w-fit text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300">
+                            {linkedExchanges.length > 0 ? (isRTL ? 'مُستبدَلة' : 'Exchanged') : (isRTL ? 'مرتجع' : 'Returned')}
+                          </span>
+                        </div>
+                      )}
+                    </td>
                     <td className="px-4 py-3">
                       <span className="text-xs px-2 py-0.5 rounded-full bg-primary/10 text-primary">{t(`common.${inv.paymentMethod}`)}</span>
                     </td>
                     <td className="px-4 py-3">
                       <div className="flex flex-col gap-1">
-                        <span className={`text-xs px-2 py-0.5 rounded-full inline-block w-fit ${inv.paymentStatus === 'paid'
+                        <span className={`text-xs px-2 py-0.5 rounded-full inline-block w-fit ${displayPaymentStatus === 'paid'
                             ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400'
                             : 'bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400'
                           }`}>
-                          {t(`common.${inv.paymentStatus}`)}
+                          {t(`common.${displayPaymentStatus}`)}
                         </span>
                         <span className="text-[11px] text-muted-foreground">{inv.lifecycleStatus || 'posted'}</span>
-                        {getInvoiceEffectiveRemaining(state.data, inv) > 0 && (
+                        {effectiveRem > 0 && (
                           <span className="text-xs font-mono text-destructive">
-                            {t('common.remaining', 'Remaining')}: {formatCurrency(getInvoiceEffectiveRemaining(state.data, inv))}
+                            {t('common.remaining', 'Remaining')}: {formatCurrency(effectiveRem)}
                           </span>
                         )}
                       </div>
                     </td>
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-2">
-                        {(inv.lifecycleStatus || 'posted') === 'posted' && getInvoiceEffectiveRemaining(state.data, inv) > 0 && can('sales', 'edit') && (
+                        {(inv.lifecycleStatus || 'posted') === 'posted' && effectiveRem > 0 && can('sales', 'edit') && (
                           <button
                             onClick={() => { setCollectTargetInvoice(inv); setCollectAmount(''); }}
                             title={t('sales.collectPayment')}
@@ -1486,7 +1568,8 @@ export function Sales() {
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1659,10 +1742,27 @@ export function Sales() {
               <span className="text-muted-foreground">{t('invoice.totalDue')}</span>
               <span className="font-mono font-medium text-foreground">{formatCurrency(collectTargetInvoice.total)}</span>
             </div>
-            <div className="flex justify-between text-sm mb-1">
-              <span className="text-muted-foreground">{t('common.paid')}</span>
-              <span className="font-mono font-medium text-emerald-600 dark:text-emerald-400">{formatCurrency(collectTargetInvoice.paid)}</span>
-            </div>
+            {(() => {
+              const adjCredit = round2(
+                (state.data.returns || []).filter(r => r.originalInvoiceId === collectTargetInvoice.id).reduce((s, r) => s + Math.max(0, round2((r.total || 0) - (r.refund || 0))), 0)
+                + (state.data.exchanges || []).filter(ex => ex.originalInvoiceId === collectTargetInvoice.id).reduce((s, ex) => s + Math.max(0, round2(-((ex.priceDifference || 0) - (ex.paid || 0)))), 0),
+              );
+              const voucherPaid = getInvoiceVoucherAllocated(state.data, collectTargetInvoice.id);
+              return (
+                <>
+                  {adjCredit > 0 && (
+                    <div className="flex justify-between text-sm mb-1">
+                      <span className="text-muted-foreground">{isRTL ? 'تسوية استبدال / مرتجع' : 'Exchanges / Returns Credit'}</span>
+                      <span className="font-mono font-medium text-indigo-600 dark:text-indigo-400">-{formatCurrency(adjCredit)}</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between text-sm mb-1">
+                    <span className="text-muted-foreground">{t('common.paid')}</span>
+                    <span className="font-mono font-medium text-emerald-600 dark:text-emerald-400">{formatCurrency(round2(collectTargetInvoice.paid + voucherPaid))}</span>
+                  </div>
+                </>
+              );
+            })()}
             <div className="flex justify-between text-sm mb-4">
               <span className="text-muted-foreground">{t('common.remaining', 'Remaining')}</span>
               <span className="font-mono font-medium text-destructive">{formatCurrency(getInvoiceEffectiveRemaining(state.data, collectTargetInvoice))}</span>

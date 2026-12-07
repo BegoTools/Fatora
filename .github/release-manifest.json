@@ -1,15 +1,15 @@
 {
-  "version": "1.0.8",
+  "version": "1.0.9",
   "channel": "stable",
   "update_type": "normal",
   "min_compatible_version": "",
   "deadline_utc": "",
-  "title_ar": "دقة الحسابات والضرائب بالقروش + دليل الاستخدام العربي المصوّر",
-  "title_en": "Exact Piaster Accounting & VAT Precision + Illustrated Arabic User Guide",
-  "features_ar": "إضافة دليل استخدام عربي مصوّر ومختصر جاهز للطباعة والتوزيع على المحلات (PDF وHTML) | توحيد معادلات التقريب المالي round2/round6 في كل الشاشات والتقارير | اختبارات آلية شاملة لدقة القروش والضرائب والمرتجعات الجزئية",
-  "features_en": "Added printable illustrated Arabic user guide (PDF & HTML) for store onboarding | Unified round2/round6 monetary precision across all screens and financial reports | Comprehensive automated regression suite for piaster rounding, VAT, and partial returns",
-  "fixes_ar": "إصلاح فروق نصف القرش العائمة IEEE-754 ومطابقة ضريبة القيمة المضافة الشاملة للفواتير متعددة الأصناف | احتساب سندات سداد الموردين والفواتير المعكوسة في كشف حساب المورد وتضمين إشعارات الدائن والمدين في ملخص الضريبة | تثبيت أسماء حسابات الذمم في ميزان المراجعة وضبط بواقي المرتجعات الجزئية وعزل أرصدة مرتجع العميل النقدي ومنع تعديل الرواتب المعتمدة",
-  "fixes_en": "Eliminated IEEE-754 half-cent rounding drift and added symmetrical VAT reconciliation for VAT-inclusive multi-line invoices | Included treasury supplier payments and reversed purchases in supplier statements plus credit/debit notes in VAT summaries | Standardized AR/AP control account names in Trial Balance, allocated final partial-return residuals, isolated walk-in unrefunded credits, and locked approved payroll edits",
+  "title_ar": "مزامنة سحابية آمنة + قطاع الصيدليات وإدارة المخازن والفروع",
+  "title_en": "Serialized Cloud Sync + Pharmacy Expiry Tracking & Warehouse/Branch Management",
+  "features_ar": "إضافة قطاع الصيدليات والمستلزمات الطبية مع تتبع أرقام التشغيلات وتواريخ الانتهاء وتنبيهات الصلاحية | واجهات متكاملة لإدارة المخازن والتحويلات والجرد والفئات والوحدات وإدارة الفروع | ترقية مصمم الفواتير بصفوف الضريبة والرقم الضريبي وتنسيق الهاتف والعنوان",
+  "features_en": "Added Pharmacy sector profile with batch number, expiry date tracking, and expiring stock alerts/reports | Added full UI for Warehouses, Stock Transfers, Stock Counts, Categories/Units, and Branches | Upgraded invoice designer template with Tax ID, VAT row, and non-wrapping contact footer",
+  "fixes_ar": "إلغاء تعارض المزامنة الوهمي في الخزنة وسندات العملاء وجرد الخزنة عبر طابور مزامنة تسلسلي موحد | منع الاستبدال بأصناف رصيدها صفر ومزامنة صافي الفواتير وحالتها وطباعتها بعد الاستبدال والمرتجع | فصل حركات حقوق الملكية عن مؤشرات السيولة وإصلاح الدفع المقسم وتأمين تصدير التكلفة ومسح الكاش المحلي عند تسجيل الخروج",
+  "fixes_en": "Eliminated false sync conflicts in Treasury, Customers, and Cash Audit via a serialized sync queue | Blocked zero-stock exchange replacements and synced post-exchange invoice balances, statuses, and printouts | Excluded owner equity movements from cash-flow KPIs, fixed split-tender cash change, gated cost exports by role, and cleared tenant cache on logout",
   "support_url": "https://t.me/ahmed_mabrouk10",
   "support_contact": "ahmed.mabrouk.dev@gmail.com | Telegram: @ahmed_mabrouk10"
 }

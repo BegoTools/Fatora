@@ -10,6 +10,7 @@ const isSafeCellImage = (value?: string) => !!value && value.length <= 1_500_000
 
 const EN_WORKBOOK_LABELS: Record<string, string> = {
   'رقم هاتف الشركة': 'Company Phone',
+  'الرقم الضريبي': 'Tax ID',
   'التاريخ والوقت': 'Date & Time',
   'رقم الفاتورة': 'Invoice #',
   'رقم الفاتورة:': 'Invoice #:',
@@ -23,6 +24,7 @@ const EN_WORKBOOK_LABELS: Record<string, string> = {
   'السعر': 'Price',
   'الإجمالي': 'Total',
   'الإجمالي Total': 'Total',
+  'ضريبة القيمة المضافة VAT': 'VAT',
   'حساب سابق': 'Previous Balance',
   'تحت الحساب': 'Paid / Deposit',
   'الصافي Net': 'Net Balance',
@@ -57,6 +59,7 @@ export function buildInvoicePrintHtml(invoice: NormalizedInvoice, company: Compa
       '{{invoice.discount}}': money(invoice.discount || 0),
       '{{invoice.tax}}': money(invoice.taxAmount || 0),
       '{{invoice.total}}': money(invoice.total),
+      '{{invoice.adjustments}}': money(invoice.adjustmentsCredit || 0),
       '{{customer.balance}}': money(invoice.previousBalance || 0),
       '{{invoice.paid}}': money(invoice.downPayment || 0),
       '{{invoice.net}}': money(invoice.netAmount ?? invoice.total + (invoice.previousBalance || 0) - (invoice.downPayment || 0)),
@@ -121,12 +124,25 @@ export function buildInvoicePrintHtml(invoice: NormalizedInvoice, company: Compa
           : cell.value === '{{company.logo}}'
           ? (design.showLogo && design.logo ? `<img class="company-logo" src="${escapeHtml(design.logo)}" alt="Logo">` : '')
           : escapeHtml(resolvedRaw);
-        return `<div class="cell" style="grid-row:${cell.row + 1}/span ${cell.rowSpan || 1};grid-column:${cell.column + 1}/span ${cell.columnSpan || 1};display:flex;align-items:${style.verticalAlign === 'middle' ? 'center' : style.verticalAlign === 'bottom' ? 'flex-end' : 'flex-start'};justify-content:${style.align === 'center' ? 'center' : style.align === 'right' ? 'flex-end' : 'flex-start'};font-weight:${style.bold ? 700 : 400};font-style:${style.italic ? 'italic' : 'normal'};font-family:${safeFontFamily(style.fontFamily)};font-size:${style.fontSize || 13}px;color:${style.color || '#000000'};background-color:${style.backgroundColor || '#ffffff'};text-align:${style.align || 'right'};border:${style.border ? `${style.borderWidth || 1}px ${style.borderStyle || 'solid'} #000000` : '0'}">${value}</div>`;
+        const phoneNoWrap = cell.value === '{{company.phone}}' ? ';white-space:nowrap' : '';
+        return `<div class="cell" style="grid-row:${cell.row + 1}/span ${cell.rowSpan || 1};grid-column:${cell.column + 1}/span ${cell.columnSpan || 1};display:flex;align-items:${style.verticalAlign === 'middle' ? 'center' : style.verticalAlign === 'bottom' ? 'flex-end' : 'flex-start'};justify-content:${style.align === 'center' ? 'center' : style.align === 'right' ? 'flex-end' : 'flex-start'};font-weight:${style.bold ? 700 : 400};font-style:${style.italic ? 'italic' : 'normal'};font-family:${safeFontFamily(style.fontFamily)};font-size:${style.fontSize || 13}px;color:${style.color || '#000000'};background-color:${style.backgroundColor || '#ffffff'};text-align:${style.align || 'right'};border:${style.border ? `${style.borderWidth || 1}px ${style.borderStyle || 'solid'} #000000` : '0'}${phoneNoWrap}">${value}</div>`;
       }).join('');
-    return `<section class="page"><div class="sheet" style="grid-template-rows:${rowTemplateCss}">${cells}</div></section>`;
+    const adjustmentsHtml =
+      pageIndex === pageCount - 1 && invoice.adjustmentLines && invoice.adjustmentLines.length > 0
+        ? `<div class="adj-box">
+            <div class="adj-title">${isRTL ? 'ملخص الاستبدالات والمرتجعات المرتبطة بالفاتورة' : 'Linked Exchanges & Returns'}</div>
+            ${invoice.adjustmentLines.map(adj => {
+              const label = adj.kind === 'exchange' ? (isRTL ? 'استبدال' : 'Exchange') : (isRTL ? 'مرتجع' : 'Return');
+              const repl = adj.replacementSummary ? ` ← ${isRTL ? 'بديل:' : 'New:'} ${escapeHtml(adj.replacementSummary)}` : '';
+              return `<div class="adj-row"><span><strong>${label} #${escapeHtml(adj.ref)}</strong>: ${isRTL ? 'مرتجع:' : 'Returned:'} ${escapeHtml(adj.returnedSummary)}${repl}</span><span dir="ltr">${money(adj.netDelta)}</span></div>`;
+            }).join('')}
+            <div class="adj-total"><span>${isRTL ? 'صافي الرصيد المستحق بعد التسوية' : 'Adjusted Balance Due'}</span><span>${money(invoice.effectiveRemaining ?? invoice.netAmount ?? invoice.total)}</span></div>
+          </div>`
+        : '';
+    return `<section class="page"><div class="sheet" style="grid-template-rows:${rowTemplateCss}">${cells}</div>${adjustmentsHtml}</section>`;
   }).join('');
   return `<!doctype html><html dir="${isRTL ? 'rtl' : 'ltr'}"><head><meta charset="utf-8"><title>${escapeHtml(invoice.invoiceNumber)}</title><style>
-    *{box-sizing:border-box;-webkit-print-color-adjust:exact!important;print-color-adjust:exact!important}html,body{margin:0;background:#fff;font-family:Arial,Tahoma,sans-serif}.page{break-after:page}.page:last-child{break-after:auto}.sheet{display:grid;grid-template-columns:${sheet.columnWidths.map(width => `${width}px`).join(' ')};padding:18px;align-content:start}.cell{overflow-wrap:anywhere;word-break:break-word;white-space:normal;padding:4px}.company-logo,.invoice-cell-image{display:block;width:100%;height:100%;object-fit:contain}@page{size:A4;margin:8mm}@media print{.sheet{padding:0}.cell{break-inside:avoid}}
+    *{box-sizing:border-box;-webkit-print-color-adjust:exact!important;print-color-adjust:exact!important}html,body{margin:0;background:#fff;font-family:Arial,Tahoma,sans-serif}.page{break-after:page}.page:last-child{break-after:auto}.sheet{display:grid;grid-template-columns:${sheet.columnWidths.map(width => `${width}px`).join(' ')};padding:18px;align-content:start}.cell{overflow-wrap:anywhere;word-break:break-word;white-space:normal;padding:4px}.company-logo,.invoice-cell-image{display:block;width:100%;height:100%;object-fit:contain}.adj-box{margin:0 18px 18px;padding:10px 12px;border:1px solid #000;font-size:12px;background:#f8fafc}.adj-title{font-weight:700;margin-bottom:6px;border-bottom:1px solid #cbd5e1;padding-bottom:4px}.adj-row{display:flex;justify-content:space-between;gap:12px;padding:2px 0}.adj-total{display:flex;justify-content:space-between;font-weight:700;margin-top:6px;padding-top:6px;border-top:1px solid #94a3b8}@page{size:A4;margin:8mm}@media print{.sheet{padding:0}.adj-box{margin:8px 0 0}.cell{break-inside:avoid}}
   </style></head><body>${pages}</body></html>`;
 }
 

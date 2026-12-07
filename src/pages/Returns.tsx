@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { toast } from 'sonner';
 import { Plus, X, RotateCcw } from 'lucide-react';
 
 import { cashAvailableForSale, useApp } from '@/context/AppContext';
@@ -148,6 +149,7 @@ export function Returns() {
       createdAt: new Date().toISOString(), createdBy: user?.name || 'System',
     };
     dispatch({ type: 'ADD_AUDIT_LOG', payload: audit });
+    toast.success(isRTL ? `تم تسجيل المرتجع #${ret.returnNumber} بنجاح.` : `Return #${ret.returnNumber} posted successfully.`);
     setShowModal(false);
   };
 
