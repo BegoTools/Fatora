@@ -14,6 +14,7 @@ import { PageAIInput } from '@/components/ai/PageAIInput';
 import { exportInventoryToExcel } from '@/services/exportInventory';
 import { MAX_IMPORT_ROWS, sanitizeWorkbookRows } from '@/services/excel';
 import { parseStrictNumber } from '@/lib/validation';
+import { round2 } from '@/lib/money';
 
 interface ValidatedImportRow {
   rowIndex: number;
@@ -511,7 +512,7 @@ export function Inventory() {
   const validImportRows = useMemo(() => importRows.filter(r => r.valid), [importRows]);
   const invalidImportCount = importRows.length - validImportRows.length;
   const totalImportOpeningValue = useMemo(
-    () => Math.round(validImportRows.reduce((s, r) => s + (r.data.purchasePrice || 0) * (r.data.stockQuantity || 0), 0) * 100) / 100,
+    () => round2(validImportRows.reduce((s, r) => s + (r.data.purchasePrice || 0) * (r.data.stockQuantity || 0), 0)),
     [validImportRows],
   );
 

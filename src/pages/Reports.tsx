@@ -27,7 +27,7 @@ export function Reports() {
   const [dateFrom, setDateFrom] = useState(`${currentYear}-01-01`);
   const [dateTo, setDateTo] = useState(`${currentYear}-12-31`);
 
-  const formatCurrency = (val: number) => `${val.toLocaleString()} ${state.data.company.currencySymbol}`;
+  const formatCurrency = (val: number) => `${round2(val || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
 
   const branchScopedState = useMemo(() => {
     if (!activeBranchId) return state.data;
@@ -38,6 +38,7 @@ export function Reports() {
       purchaseInvoices: purchaseInvoices.filter(inB),
       returns: returns.filter(inB),
       exchanges: exchanges.filter(inB),
+      creditDebitNotes: (state.data.creditDebitNotes || []).filter(inB),
       transactions: transactions.filter(inB),
     };
   }, [state.data, activeBranchId, salesInvoices, purchaseInvoices, returns, exchanges, transactions]);
@@ -92,7 +93,7 @@ export function Reports() {
       result.push({
         name: new Date(`${monthStart}T00:00:00Z`).toLocaleDateString(i18n.language, { month: 'short', ...(dateFrom.slice(0, 4) !== dateTo.slice(0, 4) ? { year: 'numeric' } : {}), timeZone: 'UTC' }),
         sales: report.totalSalesRevenue,
-        purchases: branchPurchases.filter(p => isPosted(p) && inDateRange(p.postedAt || p.createdAt, from, to)).reduce((sum, p) => sum + p.total, 0),
+        purchases: round2(branchPurchases.filter(p => isPosted(p) && inDateRange(p.postedAt || p.createdAt, from, to)).reduce((sum, p) => sum + p.total, 0)),
       });
     }
     return result;
@@ -121,8 +122,8 @@ export function Reports() {
   const topItems = Object.values(itemSalesMap).filter(i => i.quantity > 0 || i.revenue > 0).sort((a, b) => b.revenue - a.revenue).slice(0, 5);
 
   // Inventory summary
-  const inventoryValue = items.reduce((sum, i) => sum + (i.averageCost ?? i.purchasePrice) * i.stockQuantity, 0);
-  const inventoryRetailValue = items.reduce((sum, i) => sum + i.salePrice * i.stockQuantity, 0);
+  const inventoryValue = round2(items.reduce((sum, i) => sum + (i.averageCost ?? i.purchasePrice) * i.stockQuantity, 0));
+  const inventoryRetailValue = round2(items.reduce((sum, i) => sum + i.salePrice * i.stockQuantity, 0));
   const lowStockItems = items.filter(i => i.stockQuantity <= i.minStockLevel && i.stockQuantity > 0);
   const outOfStockItems = items.filter(i => i.stockQuantity === 0);
 
@@ -145,9 +146,11 @@ export function Reports() {
     return inDateRange(p.createdAt, dateFrom, dateTo);
   };
 
-  const totalPayroll = payrollRecords
-    .filter(payrollPeriodMatches)
-    .reduce((sum, record) => sum + record.netSalary, 0);
+  const totalPayroll = round2(
+    payrollRecords
+      .filter(payrollPeriodMatches)
+      .reduce((sum, record) => sum + record.netSalary, 0),
+  );
 
   const selectedReport = (): PrintableReport => {
     const common = { subtitle: `${dateFrom} — ${dateTo}`, direction: isRTL ? 'rtl' as const : 'ltr' as const };
@@ -184,7 +187,7 @@ export function Reports() {
     }
     if (reportType === 'inventory') return { ...common, title: t('reports.stockReport'),
       columns: [t('common.name'), t('common.quantity'), t('inventory.fields.purchasePrice'), t('inventory.fields.salePrice'), t('common.inventoryValue')],
-      rows: items.map(item => [isRTL ? item.nameAr || item.name : item.name, item.stockQuantity, item.averageCost ?? item.purchasePrice, item.salePrice, Math.round((item.averageCost ?? item.purchasePrice) * item.stockQuantity * 100) / 100]) };
+      rows: items.map(item => [isRTL ? item.nameAr || item.name : item.name, item.stockQuantity, item.averageCost ?? item.purchasePrice, item.salePrice, round2((item.averageCost ?? item.purchasePrice) * item.stockQuantity)]) };
     if (reportType === 'financial') {
       if (financialSubTab === 'trial_balance') {
         return {
@@ -315,7 +318,7 @@ export function Reports() {
             </div>
             <div className="bg-card rounded-xl border border-border p-5">
               <p className="text-xs text-muted-foreground uppercase">{t('purchases.orders')}</p>
-              <p className="text-2xl font-bold text-primary font-mono mt-1">{formatCurrency(filteredPurchases.reduce((s, i) => s + i.total, 0))}</p>
+              <p className="text-2xl font-bold text-primary font-mono mt-1">{formatCurrency(round2(filteredPurchases.reduce((s, i) => s + i.total, 0)))}</p>
               <p className="text-xs text-muted-foreground mt-1">{filteredPurchases.length} {t('purchases.orders')}</p>
             </div>
             <div className="bg-card rounded-xl border border-border p-5">
@@ -391,7 +394,7 @@ export function Reports() {
             </div>
             <div className="bg-card rounded-xl border border-border p-5">
               <p className="text-xs text-muted-foreground uppercase">{t('common.potentialProfit')}</p>
-              <p className="text-2xl font-bold text-amber-600 dark:text-amber-400 font-mono mt-1">{formatCurrency(inventoryRetailValue - inventoryValue)}</p>
+              <p className="text-2xl font-bold text-amber-600 dark:text-amber-400 font-mono mt-1">{formatCurrency(round2(inventoryRetailValue - inventoryValue))}</p>
             </div>
           </div>
 
@@ -522,8 +525,8 @@ export function Reports() {
             <div className="bg-card rounded-xl border border-border p-5 space-y-4">
               <div className="flex items-center justify-between flex-wrap gap-2">
                 <h3 className="text-base font-semibold text-foreground">{isRTL ? 'الميزانية العمومية / المركز المالي' : 'Balance Sheet'}</h3>
-                <span className={`text-xs px-2.5 py-1 rounded-full font-bold ${Math.abs(balanceSheet.totalAssets - balanceSheet.totalLiabilitiesAndEquity) < 0.05 ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>
-                  {Math.abs(balanceSheet.totalAssets - balanceSheet.totalLiabilitiesAndEquity) < 0.05 ? (isRTL ? 'متوازنة ✓' : 'Balanced ✓') : (isRTL ? 'فارق غير متوازن' : 'Imbalance')}
+                <span className={`text-xs px-2.5 py-1 rounded-full font-bold ${Math.abs(round2(balanceSheet.totalAssets - balanceSheet.totalLiabilitiesAndEquity)) === 0 ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>
+                  {Math.abs(round2(balanceSheet.totalAssets - balanceSheet.totalLiabilitiesAndEquity)) === 0 ? (isRTL ? 'متوازنة ✓' : 'Balanced ✓') : (isRTL ? 'فارق غير متوازن' : 'Imbalance')}
                 </span>
               </div>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-sm">

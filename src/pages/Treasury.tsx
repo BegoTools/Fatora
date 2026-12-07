@@ -61,7 +61,7 @@ export function Treasury() {
     usefulLife: 5,
   });
 
-  const formatCurrency = (val: number) => `${val.toLocaleString(undefined, { minimumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
+  const formatCurrency = (val: number) => `${round2(val || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
 
   const getAccountIcon = (type: string) => {
     switch (type) {
@@ -90,7 +90,7 @@ export function Treasury() {
     try {
       const account = branchAccounts.find(candidate => candidate.id === transactionForm.accountId);
       if (!account) throw new Error(isRTL ? 'اختر حساب خزينة في الفرع النشط.' : 'Choose a treasury account in the active branch.');
-      if ((transactionForm.type === 'expense' || transactionForm.type === 'owner_drawing') && account.balance < transactionForm.amount) {
+      if ((transactionForm.type === 'expense' || transactionForm.type === 'owner_drawing') && account.balance < round2(transactionForm.amount)) {
         throw new Error(isRTL ? 'رصيد الخزينة أو الحساب غير كافٍ لتنفيذ الصرف.' : 'Insufficient balance in the selected treasury account.');
       }
       const isEquity = transactionForm.type === 'owner_capital' || transactionForm.type === 'owner_drawing';
@@ -134,7 +134,7 @@ export function Treasury() {
     try {
       const fromAccount = branchAccounts.find(account => account.id === transferForm.fromAccountId);
       if (!fromAccount || !branchAccounts.some(account => account.id === transferForm.toAccountId)) throw new Error('Transfers must use accounts in the active branch.');
-      if (fromAccount.balance < transferForm.amount) throw new Error(isRTL ? 'رصيد الحساب المحوَّل منه غير كافٍ.' : 'Insufficient balance in the source account.');
+      if (fromAccount.balance < round2(transferForm.amount)) throw new Error(isRTL ? 'رصيد الحساب المحوَّل منه غير كافٍ.' : 'Insufficient balance in the source account.');
       const result = transferTreasuryFunds(state.data, { ...transferForm, referenceNumber: generateId('TV'), createdBy: user?.name || 'System' });
       dispatch({ type: 'COMMIT_STATE', payload: result.updatedState });
       const persist = await saveStateNow(result.updatedState);

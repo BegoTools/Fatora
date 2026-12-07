@@ -668,6 +668,24 @@ export function generateVatSummary(state: AppState, startDate?: string, endDate?
       if (inPeriod(pur.reversedAt)) inputVatReversals = round2(inputVatReversals + tax);
     }
   }
+  for (const note of state.creditDebitNotes || []) {
+    if (!inPeriod(note.createdAt)) continue;
+    const tax = round2(Math.max(0, Number(note.taxAmount) || 0));
+    if (tax <= 0) continue;
+    if (note.partyType === 'customer') {
+      if (note.direction === 'credit') {
+        outputVatReturnsAndReversals = round2(outputVatReturnsAndReversals + tax);
+      } else {
+        outputVatSales = round2(outputVatSales + tax);
+      }
+    } else {
+      if (note.direction === 'credit') {
+        inputVatReversals = round2(inputVatReversals + tax);
+      } else {
+        inputVatPurchases = round2(inputVatPurchases + tax);
+      }
+    }
+  }
 
   const netOutputVat = round2(outputVatSales - outputVatReturnsAndReversals);
   const netInputVat = round2(inputVatPurchases - inputVatReversals);

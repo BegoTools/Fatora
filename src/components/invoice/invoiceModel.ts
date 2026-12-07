@@ -13,6 +13,7 @@ import type {
   Customer,
   Supplier,
 } from '@/types';
+import { round2 } from '@/lib/money';
 
 export interface NormalizedInvoiceItem {
   itemName: string;
@@ -57,7 +58,7 @@ export function normalizeInvoice(
   const downPayment = ('downPayment' in invoice && typeof invoice.downPayment === 'number')
     ? invoice.downPayment
     : (invoice.paid ?? 0);
-  const netAmount = invoice.total + prevBal - downPayment;
+  const netAmount = round2(invoice.total + prevBal - downPayment);
   const barcodeMap = catalogItems ? new Map(catalogItems.map(i => [i.id, i.barcode || ''])) : null;
   return {
     invoiceNumber: invoice.invoiceNumber,
@@ -71,7 +72,7 @@ export function normalizeInvoice(
       quantity: it.quantity,
       unitPrice: it.unitPrice,
       discount: it.discount || 0,
-      total: it.total ?? it.unitPrice * it.quantity,
+      total: round2(it.total ?? it.unitPrice * it.quantity),
     })),
     subtotal: invoice.subtotal,
     discount: invoice.discount,

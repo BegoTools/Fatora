@@ -153,7 +153,7 @@ export function Sales() {
       const old = salesInvoices.find(s => s.id === editingInvoiceId);
       if (old && old.customerId === (selectedCustomer || null)) bal -= (old.total - old.paid);
     }
-    return Math.round(bal * 100) / 100;
+    return round2(bal);
   }, [customers, selectedCustomer, editingInvoiceId, salesInvoices]);
 
   const isFractionalItem = (item: Item) =>

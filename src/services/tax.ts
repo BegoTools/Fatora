@@ -194,13 +194,26 @@ export function computeInvoiceTax<T extends { itemId: string; quantity: number; 
   });
 
   // M12: Compute invoice-level VAT consistently per tax-rate bucket so multi-line
-  // exclusive tax sums match `round2(bucketNet * rate)` without 0.01 drift.
+  // exclusive and inclusive tax sums match bucket totals without 0.01 drift.
   const exclBucketNets = new Map<number, number>();
   const exclBucketLineTaxSums = new Map<number, number>();
   const exclBucketLargestIdx = new Map<number, { idx: number; net: number }>();
 
+  const inclBucketGrosses = new Map<number, number>();
+  const inclBucketLineTaxSums = new Map<number, number>();
+  const inclBucketLargestIdx = new Map<number, { idx: number; gross: number }>();
+
   adjustedLines.forEach((line, idx) => {
-    if (!line.taxable || line._rate <= 0 || line._inclVat) return;
+    if (!line.taxable || line._rate <= 0) return;
+    if (line._inclVat) {
+      inclBucketGrosses.set(line._rate, round2((inclBucketGrosses.get(line._rate) || 0) + line.totalInclTax));
+      inclBucketLineTaxSums.set(line._rate, round2((inclBucketLineTaxSums.get(line._rate) || 0) + line.taxAmount));
+      const currentBest = inclBucketLargestIdx.get(line._rate);
+      if (!currentBest || line.totalInclTax > currentBest.gross) {
+        inclBucketLargestIdx.set(line._rate, { idx, gross: line.totalInclTax });
+      }
+      return;
+    }
     exclBucketNets.set(line._rate, round2((exclBucketNets.get(line._rate) || 0) + line.taxableAmount));
     exclBucketLineTaxSums.set(line._rate, round2((exclBucketLineTaxSums.get(line._rate) || 0) + line.taxAmount));
     const currentBest = exclBucketLargestIdx.get(line._rate);
@@ -221,19 +234,35 @@ export function computeInvoiceTax<T extends { itemId: string; quantity: number; 
     }
   }
 
+  for (const [rate, bucketGross] of inclBucketGrosses.entries()) {
+    const bucketNet = round2(bucketGross / (1 + rate));
+    const bucketTax = round2(bucketGross - bucketNet);
+    const lineTaxSum = inclBucketLineTaxSums.get(rate) || 0;
+    const diff = round2(bucketTax - lineTaxSum);
+    const target = inclBucketLargestIdx.get(rate);
+    if (diff !== 0 && target !== undefined) {
+      const targetLine = adjustedLines[target.idx];
+      const nextTax = round2(Math.max(0, Math.min(targetLine.totalInclTax, targetLine.taxAmount + diff)));
+      targetLine.taxAmount = nextTax;
+      targetLine.taxableAmount = round2(targetLine.totalInclTax - nextTax);
+      targetLine.lineNet = targetLine.taxableAmount;
+    }
+  }
+
+  const finalTotalExclTax = round2(adjustedLines.reduce((s, l) => s + l.taxableAmount, 0));
   const taxAmount = round2(adjustedLines.reduce((s, l) => s + l.taxAmount, 0));
   const finalLines: Array<LineTaxResult & { itemId: string }> = adjustedLines.map(({ _rate: _r, _inclVat: _i, ...rest }) => rest);
 
-  const totalExclTax = round2(taxableAmount);
-  const totalInclTax = round2(totalExclTax + taxAmount);
+  const finalSubtotal = effectiveDiscount === 0 ? finalTotalExclTax : subtotal;
+  const totalInclTax = round2(finalTotalExclTax + taxAmount);
 
   return {
     lines: finalLines,
-    subtotal,
-    taxableAmount: totalExclTax,
+    subtotal: finalSubtotal,
+    taxableAmount: finalTotalExclTax,
     taxAmount,
     totalInclTax,
-    totalExclTax,
+    totalExclTax: finalTotalExclTax,
   };
 }
 

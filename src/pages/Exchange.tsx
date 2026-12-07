@@ -51,7 +51,7 @@ export function Exchange() {
           const available = Math.max(0, li.quantity - (selectedReturnedByItem.get(li.itemId) || 0));
           const q = Math.max(0, Math.min(available, returnedQtys[lineKey] ?? returnedQtys[li.itemId] ?? 0));
           selectedReturnedByItem.set(li.itemId, (selectedReturnedByItem.get(li.itemId) || 0) + q);
-          const total = li.quantity > 0 ? Math.round((li.total / li.quantity) * q * 100) / 100 : 0;
+          const total = li.quantity > 0 ? round2((li.total / li.quantity) * q) : 0;
           return { ...li, quantity: q, total };
         })
         .filter(li => li.quantity > 0)
@@ -210,7 +210,7 @@ export function Exchange() {
                       const lineKey = `${index}:${li.itemId}`;
                       const prevBefore = selectedInvoice.items.slice(0, index).reduce((s, p, pi) => p.itemId === li.itemId ? s + Math.max(0, returnedQtys[`${pi}:${p.itemId}`] ?? 0) : s, 0);
                       const available = Math.max(0, li.quantity - (returnedQuantityByItem.get(li.itemId) || 0) - prevBefore);
-                      const unitNet = li.quantity > 0 ? Math.round((li.total / li.quantity) * 100) / 100 : li.unitPrice;
+                      const unitNet = li.quantity > 0 ? round2(li.total / li.quantity) : li.unitPrice;
                       return (
                       <div key={lineKey} className={`flex items-center gap-3 p-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
                         <div className="flex-1 min-w-0">

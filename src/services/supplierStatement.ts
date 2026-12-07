@@ -8,7 +8,7 @@
 
 import type { AppState } from '@/types';
 import { round2 } from '@/lib/money';
-import { getDocumentDate, isPosted } from '@/services/reporting';
+import { getDocumentDate } from '@/services/reporting';
 
 export interface SupplierStatementEntry {
   id: string;
@@ -42,37 +42,162 @@ export function buildSupplierStatement(
   const supplier = state.suppliers.find(s => s.id === supplierId);
   const rawEntries: Array<Omit<SupplierStatementEntry, 'runningBalance'> & { sortStamp: string }> = [];
 
-  // 1. Purchase invoices (credit = unpaid amount? No: show full purchase credit + initial paid debit, OR show unpaid;
-  //    showing full invoice credit and full payment debit matches ERP AP ledger practice cleanly!)
+  // 1. Purchase invoices (posted & reversed) and their direct payments
   for (const inv of state.purchaseInvoices) {
-    if (inv.supplierId !== supplierId || !isPosted(inv)) continue;
+    if (inv.supplierId !== supplierId) continue;
+    const status = inv.lifecycleStatus || 'posted';
     const stamp = inv.postedAt || inv.createdAt || '';
     const date = getDocumentDate(inv);
-    rawEntries.push({
-      id: `pur-${inv.id}`,
-      date,
-      sortStamp: stamp || date,
-      reference: inv.invoiceNumber,
-      type: 'purchase',
-      description: `فاتورة مشتريات ${inv.invoiceNumber}`,
-      credit: round2(inv.total),
-      debit: 0,
-    });
-    if (inv.paid > 0) {
+    if (status === 'posted') {
       rawEntries.push({
-        id: `pur-paid-${inv.id}`,
+        id: `pur-${inv.id}`,
         date,
-        sortStamp: stamp ? `${stamp}z` : `${date}z`,
+        sortStamp: stamp || date,
         reference: inv.invoiceNumber,
-        type: 'payment',
-        description: `سداد فاتورة ${inv.invoiceNumber}`,
-        credit: 0,
-        debit: round2(inv.paid),
+        type: 'purchase',
+        description: `فاتورة مشتريات ${inv.invoiceNumber}`,
+        credit: round2(inv.total),
+        debit: 0,
+      });
+      if (inv.paid > 0) {
+        if (inv.tenders?.length) {
+          const postDay = (stamp || date).slice(0, 10);
+          const initialPaid = inv.tenders
+            .filter(t => !t.reversesTenderId && t.createdAt.slice(0, 10) <= postDay)
+            .reduce((sum, t) => sum + t.amount, 0);
+          const laterPayments = inv.tenders.filter(t => !t.reversesTenderId && t.createdAt.slice(0, 10) > postDay);
+          const laterSum = laterPayments.reduce((sum, t) => sum + t.amount, 0);
+          const paidAtPosting = round2(Math.max(0, Math.min(inv.paid || 0, Math.max(initialPaid, (inv.paid || 0) - laterSum))));
+          if (paidAtPosting > 0) {
+            rawEntries.push({
+              id: `pur-paid-${inv.id}`,
+              date,
+              sortStamp: stamp ? `${stamp}z` : `${date}z`,
+              reference: inv.invoiceNumber,
+              type: 'payment',
+              description: `سداد فاتورة ${inv.invoiceNumber}`,
+              credit: 0,
+              debit: paidAtPosting,
+            });
+          }
+          laterPayments.forEach((t, idx) => {
+            rawEntries.push({
+              id: `pur-tnd-${inv.id}-${t.id || idx}`,
+              date: t.createdAt.slice(0, 10),
+              sortStamp: t.createdAt,
+              reference: inv.invoiceNumber,
+              type: 'payment',
+              description: `سداد فاتورة ${inv.invoiceNumber}`,
+              credit: 0,
+              debit: round2(t.amount),
+            });
+          });
+        } else {
+          rawEntries.push({
+            id: `pur-paid-${inv.id}`,
+            date,
+            sortStamp: stamp ? `${stamp}z` : `${date}z`,
+            reference: inv.invoiceNumber,
+            type: 'payment',
+            description: `سداد فاتورة ${inv.invoiceNumber}`,
+            credit: 0,
+            debit: round2(inv.paid),
+          });
+        }
+      }
+    } else if (status === 'reversed' && inv.reversedAt) {
+      rawEntries.push({
+        id: `pur-${inv.id}`,
+        date,
+        sortStamp: stamp || date,
+        reference: inv.invoiceNumber,
+        type: 'purchase',
+        description: `فاتورة مشتريات ${inv.invoiceNumber}`,
+        credit: round2(inv.total),
+        debit: 0,
+      });
+      if (inv.paid > 0) {
+        rawEntries.push({
+          id: `pur-paid-${inv.id}`,
+          date,
+          sortStamp: stamp ? `${stamp}z` : `${date}z`,
+          reference: inv.invoiceNumber,
+          type: 'payment',
+          description: `سداد فاتورة ${inv.invoiceNumber}`,
+          credit: 0,
+          debit: round2(inv.paid),
+        });
+      }
+      const revDate = inv.reversedAt.slice(0, 10);
+      rawEntries.push({
+        id: `pur-rev-${inv.id}`,
+        date: revDate,
+        sortStamp: inv.reversedAt,
+        reference: `REV-${inv.invoiceNumber}`,
+        type: 'credit_note',
+        description: `عكس فاتورة مشتريات ${inv.invoiceNumber}${inv.reversalReason ? ` — ${inv.reversalReason}` : ''}`,
+        credit: inv.paid > 0 ? round2(inv.paid) : 0,
+        debit: round2(inv.total),
       });
     }
   }
 
-  // 2. Supplier Credit / Debit Notes (account mode only)
+  // 2. Treasury supplier payment vouchers (via AuditLogs or PaymentAllocations, deduplicated by voucher ref)
+  const seenVoucherRefs = new Set<string>();
+  const allocByVoucher = new Map<string, number>();
+  for (const alloc of state.paymentAllocations || []) {
+    if (alloc.partyType !== 'supplier' || alloc.partyId !== supplierId || !alloc.voucherRef) continue;
+    allocByVoucher.set(alloc.voucherRef, round2((allocByVoucher.get(alloc.voucherRef) || 0) + (alloc.amount || 0)));
+  }
+
+  for (const log of state.auditLogs || []) {
+    if (log.entityType !== 'TreasuryVoucher' || !log.after) continue;
+    let parsed: { supplierId?: string; transactionId?: string } | null = null;
+    try {
+      parsed = JSON.parse(log.after) as { supplierId?: string; transactionId?: string };
+    } catch {
+      parsed = null;
+    }
+    if (!parsed || parsed.supplierId !== supplierId) continue;
+    const refMatch = log.description.match(/\[([^\]]+)\]/);
+    const ref = refMatch?.[1] || parsed.transactionId || log.entityId;
+    if (seenVoucherRefs.has(ref)) continue;
+    const tx = state.transactions.find(tr => tr.id === parsed?.transactionId || (tr.referenceNumber === ref && tr.type === 'expense'));
+    const amount = round2(tx?.amount ?? allocByVoucher.get(ref) ?? 0);
+    if (amount <= 0) continue;
+    seenVoucherRefs.add(ref);
+    rawEntries.push({
+      id: `vch-${tx?.id || ref}`,
+      date: (tx?.date || log.createdAt).slice(0, 10),
+      sortStamp: tx?.createdAt || log.createdAt,
+      reference: ref,
+      type: 'payment',
+      description: tx?.description || `سند صرف للمورد ${ref}`,
+      credit: 0,
+      debit: amount,
+    });
+  }
+
+  for (const [voucherRef, allocatedTotal] of allocByVoucher.entries()) {
+    if (seenVoucherRefs.has(voucherRef)) continue;
+    const tx = state.transactions.find(tr => tr.referenceNumber === voucherRef && tr.type === 'expense');
+    const amount = round2(tx?.amount ?? allocatedTotal);
+    if (amount <= 0) continue;
+    seenVoucherRefs.add(voucherRef);
+    const allocStamp = (state.paymentAllocations || []).find(a => a.voucherRef === voucherRef)?.createdAt || '';
+    rawEntries.push({
+      id: `vch-alloc-${voucherRef}`,
+      date: (tx?.date || allocStamp).slice(0, 10),
+      sortStamp: tx?.createdAt || allocStamp,
+      reference: voucherRef,
+      type: 'payment',
+      description: tx?.description || `سند صرف للمورد ${voucherRef}`,
+      credit: 0,
+      debit: amount,
+    });
+  }
+
+  // 3. Supplier Credit / Debit Notes (account mode only)
   for (const note of state.creditDebitNotes || []) {
     if (note.partyType !== 'supplier' || note.partyId !== supplierId) continue;
     if (note.settlementMode === 'cash') continue;

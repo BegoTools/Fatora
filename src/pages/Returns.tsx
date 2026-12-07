@@ -29,26 +29,64 @@ export function Returns() {
 
   const selectedInvoice = salesInvoices.find(i => i.id === invoiceId);
   const returnedQuantityByItem = new Map<string, number>();
+  const returnedTotalByItem = new Map<string, number>();
+  let priorReturnedTax = 0;
   if (selectedInvoice) {
     // Both a return and an exchange consume the quantity available on the original sale.
     [...returns, ...state.data.exchanges]
       .filter(document => document.originalInvoiceId === selectedInvoice.id)
       .forEach(document => {
         const rows = 'items' in document ? document.items : document.returnedItems;
-        rows.forEach(item => returnedQuantityByItem.set(item.itemId, (returnedQuantityByItem.get(item.itemId) || 0) + item.quantity));
+        rows.forEach(item => {
+          returnedQuantityByItem.set(item.itemId, round2((returnedQuantityByItem.get(item.itemId) || 0) + item.quantity));
+          returnedTotalByItem.set(item.itemId, round2((returnedTotalByItem.get(item.itemId) || 0) + (item.total || 0)));
+        });
+        const docTax = 'taxAmount' in document ? document.taxAmount : 'returnedTaxAmount' in document ? document.returnedTaxAmount : 0;
+        priorReturnedTax = round2(priorReturnedTax + Math.max(0, Number(docTax) || 0));
       });
   }
+  const origQtyByItem = new Map<string, number>();
+  const origTotalByItem = new Map<string, number>();
+  if (selectedInvoice) {
+    selectedInvoice.items.forEach(li => {
+      origQtyByItem.set(li.itemId, round2((origQtyByItem.get(li.itemId) || 0) + li.quantity));
+      origTotalByItem.set(li.itemId, round2((origTotalByItem.get(li.itemId) || 0) + li.total));
+    });
+    const merch = selectedInvoice.items.reduce((s, li) => s + li.total, 0);
+    const promo = (selectedInvoice.loyaltyDiscount || 0) + (selectedInvoice.couponDiscount || 0);
+    if (merch > 0 && promo > 0) {
+      const targetNet = round2(Math.max(0, merch - promo));
+      let remaining = targetNet;
+      const keys = Array.from(origTotalByItem.keys());
+      keys.forEach((k, idx) => {
+        if (idx === keys.length - 1) {
+          origTotalByItem.set(k, Math.max(0, remaining));
+        } else {
+          const scaled = round2((origTotalByItem.get(k) || 0) * (targetNet / merch));
+          origTotalByItem.set(k, scaled);
+          remaining = round2(remaining - scaled);
+        }
+      });
+    }
+  }
   const selectedQuantityByItem = new Map<string, number>(returnedQuantityByItem);
+  const selectedTotalByItem = new Map<string, number>(returnedTotalByItem);
   const returnItems: SaleItem[] = selectedInvoice
     ? selectedInvoice.items
         .map((li, index) => {
           const lineKey = `${index}:${li.itemId}`;
-          const available = Math.max(0, li.quantity - (selectedQuantityByItem.get(li.itemId) || 0));
+          const prevQty = selectedQuantityByItem.get(li.itemId) || 0;
+          const totalOrigQtyForItem = origQtyByItem.get(li.itemId) || 0;
+          const available = Math.max(0, round2(totalOrigQtyForItem - prevQty));
           const q = Math.max(0, Math.min(available, qtys[lineKey] || 0));
-          selectedQuantityByItem.set(li.itemId, (selectedQuantityByItem.get(li.itemId) || 0) + q);
-          // A sale line discount is stored once for the whole line. Return its
-          // proportional net amount so a partial return cannot over-credit it.
-          const total = li.quantity > 0 ? Math.round((li.total / li.quantity) * q * 100) / 100 : 0;
+          const isFinalForItem = q > 0 && round2(prevQty + q) >= totalOrigQtyForItem;
+          const total = q <= 0
+            ? 0
+            : isFinalForItem
+              ? round2(Math.max(0, (origTotalByItem.get(li.itemId) || 0) - (selectedTotalByItem.get(li.itemId) || 0)))
+              : round2(((origTotalByItem.get(li.itemId) || li.total) / (totalOrigQtyForItem || li.quantity || 1)) * q);
+          selectedQuantityByItem.set(li.itemId, round2(prevQty + q));
+          selectedTotalByItem.set(li.itemId, round2((selectedTotalByItem.get(li.itemId) || 0) + total));
           return { ...li, quantity: q, total };
         })
         .filter(li => li.quantity > 0)
@@ -58,8 +96,13 @@ export function Returns() {
     ? round2(Math.max(0, selectedInvoice.items.reduce((s, li) => s + li.total, 0) - ((selectedInvoice.loyaltyDiscount || 0) + (selectedInvoice.couponDiscount || 0))))
     : 0;
   const origTaxAmt = round2(Math.max(0, Number(selectedInvoice?.taxAmount) || 0));
+  const totalOrigQty = round2(Array.from(origQtyByItem.values()).reduce((s, q) => s + q, 0));
+  const totalSelectedQtyAfter = round2(Array.from(selectedQuantityByItem.values()).reduce((s, q) => s + q, 0));
+  const remainingOrigTax = round2(Math.max(0, origTaxAmt - priorReturnedTax));
   const returnTaxAmt = selectedInvoice && origTaxAmt > 0 && origMerchTotal > 0
-    ? round2(Math.min(origTaxAmt, origTaxAmt * (merchandiseReturnTotal / origMerchTotal)))
+    ? (totalOrigQty > 0 && totalSelectedQtyAfter >= totalOrigQty
+        ? remainingOrigTax
+        : round2(Math.min(remainingOrigTax, origTaxAmt * (merchandiseReturnTotal / origMerchTotal))))
     : 0;
   const returnTotal = origTaxAmt > 0 && selectedInvoice && !selectedInvoice.pricesIncludeVat
     ? round2(merchandiseReturnTotal + returnTaxAmt)

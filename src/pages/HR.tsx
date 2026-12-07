@@ -50,7 +50,7 @@ export function HR() {
   const [selectedMonth, setSelectedMonth] = useState(new Date().getMonth());
   const [selectedYear, setSelectedYear] = useState(new Date().getFullYear());
 
-  const formatCurrency = (val: number) => `${val.toLocaleString()} ${state.data.company.currencySymbol}`;
+  const formatCurrency = (val: number) => `${round2(val || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
 
   const filteredEmployees = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -158,9 +158,11 @@ export function HR() {
     employeeId: '', date: new Date().toISOString().split('T')[0], amount: 0, reason: '', repaidAmount: 0, notes: '',
   });
 
-  const outstandingAdvances = employeeAdvances
-    .filter(a => a.status !== 'repaid')
-    .reduce((s, a) => s + (a.amount - (a.repaidAmount || 0)), 0);
+  const outstandingAdvances = round2(
+    employeeAdvances
+      .filter(a => a.status !== 'repaid')
+      .reduce((s, a) => s + (a.amount - (a.repaidAmount || 0)), 0),
+  );
 
   const advanceStatusOf = (a: EmployeeAdvance): EmployeeAdvance['status'] => {
     if ((a.repaidAmount || 0) >= a.amount) return 'repaid';
@@ -360,7 +362,7 @@ export function HR() {
   };
 
   const handleUpdatePayrollField = (pay: PayrollRecord, patch: Partial<Pick<PayrollRecord, 'bonus' | 'advanceDeduction'>>) => {
-    if (pay.status === 'paid') return;
+    if (pay.status !== 'draft') return;
     const bonus = round2(Math.max(0, patch.bonus ?? pay.bonus ?? 0));
     const advanceDeduction = round2(Math.max(0, patch.advanceDeduction ?? pay.advanceDeduction ?? 0));
     const netSalary = round2(Math.max(0, pay.baseSalary + pay.commission + bonus - pay.deductions - pay.socialInsurance - advanceDeduction));
@@ -417,7 +419,7 @@ export function HR() {
         </div>
         <div className="bg-card rounded-xl border border-border p-5">
           <div className={`flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
-            <div><p className="text-xs text-muted-foreground uppercase">{t('hr.payroll')} {t('common.total')}</p><p className="text-2xl font-bold text-primary font-mono mt-1">{formatCurrency(monthPayroll.reduce((s, p) => s + p.netSalary, 0))}</p></div>
+            <div><p className="text-xs text-muted-foreground uppercase">{t('hr.payroll')} {t('common.total')}</p><p className="text-2xl font-bold text-primary font-mono mt-1">{formatCurrency(round2(monthPayroll.reduce((s, p) => s + p.netSalary, 0)))}</p></div>
             <div className="w-11 h-11 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 flex items-center justify-center"><DollarSign size={22} className="text-indigo-500 dark:text-indigo-400" /></div>
           </div>
         </div>
@@ -629,13 +631,13 @@ export function HR() {
                     <td className="px-4 py-3 font-mono">{formatCurrency(pay.baseSalary)}</td>
                     <td className="px-4 py-3 font-mono text-emerald-600 dark:text-emerald-400">+{formatCurrency(pay.commission)}</td>
                     <td className="px-4 py-3">
-                      {pay.status === 'paid' ? (
+                      {pay.status !== 'draft' ? (
                         <span className="font-mono text-emerald-600">+{formatCurrency(pay.bonus || 0)}</span>
                       ) : (
                         <input
                           type="number"
                           min={0}
-                          step="1"
+                          step="0.01"
                           value={pay.bonus || 0}
                           onChange={e => handleUpdatePayrollField(pay, { bonus: Number(e.target.value) })}
                           className="w-20 px-2 py-1 border border-border rounded text-xs font-mono bg-background"
@@ -644,13 +646,13 @@ export function HR() {
                     </td>
                     <td className="px-4 py-3 font-mono text-red-600 dark:text-red-400">-{formatCurrency(pay.deductions)}</td>
                     <td className="px-4 py-3">
-                      {pay.status === 'paid' ? (
+                      {pay.status !== 'draft' ? (
                         <span className="font-mono text-amber-600">-{formatCurrency(pay.advanceDeduction || 0)}</span>
                       ) : (
                         <input
                           type="number"
                           min={0}
-                          step="1"
+                          step="0.01"
                           value={pay.advanceDeduction || 0}
                           onChange={e => handleUpdatePayrollField(pay, { advanceDeduction: Number(e.target.value) })}
                           className="w-20 px-2 py-1 border border-border rounded text-xs font-mono bg-background"

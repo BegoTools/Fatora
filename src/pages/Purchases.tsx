@@ -10,6 +10,7 @@ import { InvoiceView } from '@/components/invoice/InvoiceView';
 import { exportTableReport } from '@/services/exportReports';
 import { getInvoiceEffectiveRemaining, isTreasuryAccountLocked } from '@/services/treasuryControls';
 import { computeInvoiceTax, round2 } from '@/services/tax';
+import { round6 } from '@/lib/money';
 import { buildSupplierStatement } from '@/services/supplierStatement';
 import { isValidEmail, isValidPhone } from '@/lib/validation';
 
@@ -51,7 +52,7 @@ export function Purchases() {
     name: '', nameAr: '', phone: '', email: '', address: '', balance: 0, isActive: true,
   });
 
-  const formatCurrency = (val: number) => `${val.toLocaleString(undefined, { minimumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
+  const formatCurrency = (val: number) => `${round2(val || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
 
   const filteredInvoices = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -92,14 +93,15 @@ export function Purchases() {
       const item = items.find(i => i.id === oi.itemId);
       const factor = Math.max(1, oi.unitFactor || 1);
       const baseQty = round2(oi.quantity * factor);
-      const basePrice = factor > 1 ? round2(oi.unitPrice / factor) : round2(oi.unitPrice);
+      const lineGross = round2(oi.quantity * oi.unitPrice);
+      const basePrice = factor > 1 && baseQty > 0 ? round6(lineGross / baseQty) : round2(oi.unitPrice);
       return {
         itemId: oi.itemId,
         itemName: item?.name || '',
         quantity: baseQty,
         unitPrice: basePrice,
         discount: 0,
-        total: round2(baseQty * basePrice),
+        total: factor > 1 ? lineGross : round2(baseQty * basePrice),
       };
     });
     const subtotal = round2(mappedItems.reduce((sum, l) => sum + l.total, 0));
@@ -219,13 +221,13 @@ export function Purchases() {
     try {
       const effectiveRemaining = getInvoiceEffectiveRemaining(state.data, payingInvoice);
       if (effectiveRemaining <= 0) throw new Error(isRTL ? 'تم سداد هذه الفاتورة بالكامل.' : 'This purchase invoice is already fully settled.');
-      const amount = Math.min(paymentAmount, effectiveRemaining);
+      const amount = round2(Math.min(paymentAmount, effectiveRemaining));
       const account = branchTreasuryAccounts.find(candidate => candidate.id === paymentAccountId && candidate.isActive && (!payingInvoice.branchId || !candidate.branchId || candidate.branchId === payingInvoice.branchId));
       if (!account) throw new Error('Choose an active treasury account in the purchase branch.');
       if (isTreasuryAccountLocked(state.data, account.id)) throw new Error('The selected treasury account is locked for this closed shift.');
       if (account.balance < amount) throw new Error(isRTL ? 'رصيد الحساب المختار غير كافٍ لتغطية الدفعة.' : 'Insufficient balance in the selected treasury account.');
-      const newPaid = payingInvoice.paid + amount;
-      const newRemaining = payingInvoice.total - newPaid;
+      const newPaid = round2(payingInvoice.paid + amount);
+      const newRemaining = round2(payingInvoice.total - newPaid);
       const method = account.type === 'safe' ? 'cash' : account.type === 'bank' ? 'card' : 'wallet';
       dispatch({ type: 'UPDATE_PURCHASE', payload: { ...payingInvoice, paid: newPaid, remaining: newRemaining, paymentStatus: (newRemaining <= 0 ? 'paid' : 'partial') as PurchaseInvoice['paymentStatus'], createdById: payingInvoice.createdById || user?.id, tenders: [...(payingInvoice.tenders || []), { id: generateId('tnd'), accountId: account.id, accountName: account.name, method, amount, createdAt: new Date().toISOString(), createdBy: user?.name || 'System', createdById: user?.id }] } });
       setPayingInvoice(null); setPaymentAmount(0); setPaymentAccountId(''); toast.success('Payment voucher posted.');
@@ -331,7 +333,8 @@ export function Purchases() {
       lines: orderItems.map(oi => {
         const factor = Math.max(1, oi.unitFactor || 1);
         const baseQty = round2(oi.quantity * factor);
-        const basePrice = factor > 1 ? round2(oi.unitPrice / factor) : round2(oi.unitPrice);
+        const lineGross = round2(oi.quantity * oi.unitPrice);
+        const basePrice = factor > 1 && baseQty > 0 ? round6(lineGross / baseQty) : round2(oi.unitPrice);
         return { itemId: oi.itemId, quantity: baseQty, unitPrice: basePrice, discount: 0 };
       }),
       items,

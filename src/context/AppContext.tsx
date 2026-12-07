@@ -7,6 +7,7 @@ import { applyRemoteStateToCache, getKnownRemoteVersion, hasSyncConflict, pullLa
 import { registerConflictReplayHandler } from '@/services/saleReplay';
 import { runDailyBackupIfNeeded } from '@/db/backup';
 import { round2, computeInvoiceTax } from '@/services/tax';
+import { round6 } from '@/lib/money';
 import { customerLedger } from '@/services/customerStatement';
 import { isTreasuryAccountLocked, getInvoiceEffectiveRemaining, getTreasurySignedDelta, isTreasuryOutflow } from '@/services/treasuryControls';
 import { postJournalEntry, type JournalPostingInput } from '@/services/journal';
@@ -115,7 +116,7 @@ export function recalcCustomerBalances(data: AppState): AppState {
     ...data,
     customers: data.customers.map(c => ({
       ...c,
-      balance: Math.round((balances.get(c.id) ?? 0) * 100) / 100,
+      balance: round2(balances.get(c.id) ?? 0),
     })),
   };
 }
@@ -369,36 +370,63 @@ export function normalizeReturnInvoice(data: AppState, input: ReturnInvoice): Re
   });
   allocatePromotionToReturnSources(original, sold);
   const used = new Map<string, number>();
+  const usedTotals = new Map<string, number>();
+  const usedDiscounts = new Map<string, number>();
+  let prevReturnedTax = 0;
   [...(data.returns || []), ...(data.exchanges || [])]
     .filter(document => document.originalInvoiceId === original.id)
     .forEach(document => {
       const rows = 'items' in document ? document.items : document.returnedItems;
-      rows.forEach(item => used.set(item.itemId, (used.get(item.itemId) || 0) + item.quantity));
+      rows.forEach(item => {
+        used.set(item.itemId, round2((used.get(item.itemId) || 0) + item.quantity));
+        usedTotals.set(item.itemId, round2((usedTotals.get(item.itemId) || 0) + (item.total || 0)));
+        usedDiscounts.set(item.itemId, round2((usedDiscounts.get(item.itemId) || 0) + (item.discount || 0)));
+      });
+      const docTax = 'taxAmount' in document ? document.taxAmount : 'returnedTaxAmount' in document ? document.returnedTaxAmount : 0;
+      prevReturnedTax = round2(prevReturnedTax + Math.max(0, Number(docTax) || 0));
     });
 
   const items: SaleItem[] = [];
   requested.forEach(requestedItem => {
     const source = sold.get(requestedItem.itemId);
     if (!source || source.quantity <= 0) return;
-    const available = Math.max(0, source.quantity - (used.get(requestedItem.itemId) || 0));
+    const prevQty = used.get(requestedItem.itemId) || 0;
+    const available = Math.max(0, round2(source.quantity - prevQty));
     const quantity = Math.min(available, requestedItem.quantity);
     if (quantity <= 0) return;
-    used.set(requestedItem.itemId, (used.get(requestedItem.itemId) || 0) + quantity);
+    const prevTotal = usedTotals.get(requestedItem.itemId) || 0;
+    const prevDiscount = usedDiscounts.get(requestedItem.itemId) || 0;
+    const isFinalForItem = round2(prevQty + quantity) >= round2(source.quantity);
+    const lineDiscount = isFinalForItem
+      ? round2(Math.max(0, source.discount - prevDiscount))
+      : round2((source.discount / source.quantity) * quantity);
+    const lineTotal = isFinalForItem
+      ? round2(Math.max(0, source.total - prevTotal))
+      : round2((source.total / source.quantity) * quantity);
+    used.set(requestedItem.itemId, round2(prevQty + quantity));
+    usedTotals.set(requestedItem.itemId, round2(prevTotal + lineTotal));
+    usedDiscounts.set(requestedItem.itemId, round2(prevDiscount + lineDiscount));
     items.push({
       ...requestedItem,
       itemName: source.itemName,
       unitPrice: source.unitPrice,
       quantity,
-      discount: round2((source.discount / source.quantity) * quantity),
-      total: round2((source.total / source.quantity) * quantity),
+      discount: lineDiscount,
+      total: lineTotal,
       unitCost: source.unitCost,
     });
   });
   const merchandiseTotal = round2(items.reduce((sum, item) => sum + item.total, 0));
   const origMerchTotal = round2(Math.max(0, original.items.reduce((sum, item) => sum + item.total, 0) - ((original.loyaltyDiscount || 0) + (original.couponDiscount || 0))));
   const origTax = round2(Math.max(0, Number(original.taxAmount) || 0));
+  const totalOrigQty = round2(Array.from(sold.values()).reduce((sum, entry) => sum + entry.quantity, 0));
+  const totalUsedQtyAfter = round2(Array.from(used.values()).reduce((sum, q) => sum + q, 0));
+  const remainingOrigTax = round2(Math.max(0, origTax - prevReturnedTax));
+  const isFinalInvoiceReturn = totalOrigQty > 0 && totalUsedQtyAfter >= totalOrigQty;
   const taxAmount = origTax > 0 && origMerchTotal > 0
-    ? round2(Math.min(origTax, origTax * (merchandiseTotal / origMerchTotal)))
+    ? (isFinalInvoiceReturn
+        ? remainingOrigTax
+        : round2(Math.min(remainingOrigTax, origTax * (merchandiseTotal / origMerchTotal))))
     : 0;
   const total = origTax > 0 && !original.pricesIncludeVat
     ? round2(merchandiseTotal + taxAmount)
@@ -419,25 +447,47 @@ export function normalizeExchangeInvoice(data: AppState, input: ExchangeInvoice)
   });
   if (original) allocatePromotionToReturnSources(original, sold);
   const used = new Map<string, number>();
+  const usedTotals = new Map<string, number>();
+  const usedDiscounts = new Map<string, number>();
+  let prevReturnedTax = 0;
   if (original) {
     [...(data.returns || []), ...(data.exchanges || [])]
       .filter(document => document.originalInvoiceId === original.id)
       .forEach(document => {
         const rows = 'items' in document ? document.items : document.returnedItems;
-        rows.forEach(item => used.set(item.itemId, (used.get(item.itemId) || 0) + item.quantity));
+        rows.forEach(item => {
+          used.set(item.itemId, round2((used.get(item.itemId) || 0) + item.quantity));
+          usedTotals.set(item.itemId, round2((usedTotals.get(item.itemId) || 0) + (item.total || 0)));
+          usedDiscounts.set(item.itemId, round2((usedDiscounts.get(item.itemId) || 0) + (item.discount || 0)));
+        });
+        const docTax = 'taxAmount' in document ? document.taxAmount : 'returnedTaxAmount' in document ? document.returnedTaxAmount : 0;
+        prevReturnedTax = round2(prevReturnedTax + Math.max(0, Number(docTax) || 0));
       });
   }
   const returnedItems: SaleItem[] = [];
   input.returnedItems.filter(item => Number.isFinite(item.quantity) && item.quantity > 0).forEach(requested => {
     const source = sold.get(requested.itemId);
     if (!source || source.quantity <= 0) return;
-    const quantity = Math.min(Math.max(0, source.quantity - (used.get(requested.itemId) || 0)), requested.quantity);
+    const prevQty = used.get(requested.itemId) || 0;
+    const available = Math.max(0, round2(source.quantity - prevQty));
+    const quantity = Math.min(available, requested.quantity);
     if (quantity <= 0) return;
-    used.set(requested.itemId, (used.get(requested.itemId) || 0) + quantity);
+    const prevTotal = usedTotals.get(requested.itemId) || 0;
+    const prevDiscount = usedDiscounts.get(requested.itemId) || 0;
+    const isFinalForItem = round2(prevQty + quantity) >= round2(source.quantity);
+    const lineDiscount = isFinalForItem
+      ? round2(Math.max(0, source.discount - prevDiscount))
+      : round2((source.discount / source.quantity) * quantity);
+    const lineTotal = isFinalForItem
+      ? round2(Math.max(0, source.total - prevTotal))
+      : round2((source.total / source.quantity) * quantity);
+    used.set(requested.itemId, round2(prevQty + quantity));
+    usedTotals.set(requested.itemId, round2(prevTotal + lineTotal));
+    usedDiscounts.set(requested.itemId, round2(prevDiscount + lineDiscount));
     returnedItems.push({
       ...requested, itemName: source.itemName, unitPrice: source.unitPrice, quantity,
-      discount: round2((source.discount / source.quantity) * quantity),
-      total: round2((source.total / source.quantity) * quantity),
+      discount: lineDiscount,
+      total: lineTotal,
       unitCost: source.unitCost,
     });
   });
@@ -465,8 +515,14 @@ export function normalizeExchangeInvoice(data: AppState, input: ExchangeInvoice)
     ? round2(Math.max(0, original.items.reduce((sum, item) => sum + item.total, 0) - ((original.loyaltyDiscount || 0) + (original.couponDiscount || 0))))
     : 0;
   const origTax = round2(Math.max(0, Number(original?.taxAmount) || 0));
+  const totalOrigQty = round2(Array.from(sold.values()).reduce((sum, entry) => sum + entry.quantity, 0));
+  const totalUsedQtyAfter = round2(Array.from(used.values()).reduce((sum, q) => sum + q, 0));
+  const remainingOrigTax = round2(Math.max(0, origTax - prevReturnedTax));
+  const isFinalInvoiceReturn = totalOrigQty > 0 && totalUsedQtyAfter >= totalOrigQty;
   const returnedTaxAmount = origTax > 0 && origMerchTotal > 0
-    ? round2(Math.min(origTax, origTax * (returnedMerchTotal / origMerchTotal)))
+    ? (isFinalInvoiceReturn
+        ? remainingOrigTax
+        : round2(Math.min(remainingOrigTax, origTax * (returnedMerchTotal / origMerchTotal))))
     : 0;
   const returnedTotal = origTax > 0 && !original?.pricesIncludeVat
     ? round2(returnedMerchTotal + returnedTaxAmount)
@@ -509,11 +565,16 @@ function allocatePromotionToReturnSources(sale: SaleInvoice, sources: Map<string
   const merchandise = sale.items.reduce((sum, item) => sum + item.total, 0);
   const promotion = (sale.loyaltyDiscount || 0) + (sale.couponDiscount || 0);
   if (merchandise <= 0 || promotion <= 0) return;
-  const ratio = Math.min(1, promotion / merchandise);
-  sources.forEach(source => {
-    const discount = source.total * ratio;
-    source.total -= discount;
-    source.discount += discount;
+  const effectivePromo = round2(Math.min(merchandise, promotion));
+  let remainingPromo = effectivePromo;
+  const entries = Array.from(sources.values());
+  entries.forEach((source, idx) => {
+    const disc = idx === entries.length - 1
+      ? round2(Math.min(source.total, Math.max(0, remainingPromo)))
+      : round2(Math.min(source.total, effectivePromo * (source.total / merchandise)));
+    source.total = round2(source.total - disc);
+    source.discount = round2(source.discount + disc);
+    remainingPromo = round2(remainingPromo - disc);
   });
 }
 
@@ -802,9 +863,10 @@ function normalizePurchaseInvoice(data: AppState, input: PurchaseInvoice): Purch
     const source = data.items.find(item => item.id === requested.itemId);
     const quantity = Number(requested.quantity);
     if (!source || !Number.isFinite(quantity) || quantity <= 0) continue;
-    const unitPrice = round2(Math.max(0, Number(requested.unitPrice) || 0));
-    const discount = round2(Math.min(unitPrice * quantity, Math.max(0, Number(requested.discount) || 0)));
-    items.push({ ...requested, itemName: source.name, quantity, unitPrice, discount, total: round2(unitPrice * quantity - discount) });
+    const unitPrice = round6(Math.max(0, Number(requested.unitPrice) || 0));
+    const lineGross = round2(unitPrice * quantity);
+    const discount = round2(Math.min(lineGross, Math.max(0, Number(requested.discount) || 0)));
+    items.push({ ...requested, itemName: source.name, quantity, unitPrice, discount, total: round2(lineGross - discount) });
   }
   const shippingCost = round2(Math.max(0, Number(input.shippingCost) || 0));
   const extraCharges = (input.extraCharges || []).flatMap(charge => {
@@ -813,7 +875,7 @@ function normalizePurchaseInvoice(data: AppState, input: PurchaseInvoice): Purch
       ? [{ ...charge, description: String(charge.description || '').slice(0, 300), amount }]
       : [];
   });
-  const subtotal = round2(items.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0));
+  const subtotal = round2(items.reduce((sum, item) => sum + round2(item.unitPrice * item.quantity), 0));
   const discount = round2(items.reduce((sum, item) => sum + item.discount, 0));
   const extraChargesSum = round2(extraCharges.reduce((sum, charge) => sum + charge.amount, 0));
   const hasTaxInput = input.taxRate !== undefined || input.pricesIncludeVat !== undefined || (input.taxAmount !== undefined && Number(input.taxAmount) > 0);
@@ -1590,7 +1652,11 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
           ...(netReturnAmount > 0 ? [{ accountId: 'acc-sales-returns', accountName: 'Sales Returns', accountNameAr: 'مردودات المبيعات', debit: netReturnAmount, credit: 0, memo: `Return ${r.returnNumber}` }] : []),
           ...(returnTaxAmt > 0 ? [{ accountId: 'acc-vat-output', accountName: 'VAT Output Liability', accountNameAr: 'ضريبة القيمة المضافة المستحقة', debit: returnTaxAmt, credit: 0, memo: `VAT Return — ${r.returnNumber}` }] : []),
           ...tenderJournalLines(r.refundTenders, 'credit', `Refund — Return ${r.returnNumber}`),
-          ...(returnArCredit > 0 ? [{ accountId: 'acc-receivable', accountName: 'Accounts Receivable', accountNameAr: 'الذمم المدينة (العملاء)', debit: 0, credit: returnArCredit, memo: `Credit — Return ${r.returnNumber}` }] : []),
+          ...(returnArCredit > 0
+            ? (r.customerId
+                ? [{ accountId: 'acc-receivable', accountName: 'Accounts Receivable', accountNameAr: 'الذمم المدينة (العملاء)', debit: 0, credit: returnArCredit, memo: `Credit — Return ${r.returnNumber}` }]
+                : [{ accountId: 'acc-refund-credits-payable', accountName: 'Unrefunded Return Credits Payable', accountNameAr: 'مستحقات مرتجعات غير مصروفة', debit: 0, credit: returnArCredit, memo: `Walk-in Unrefunded Return ${r.returnNumber}` }])
+            : []),
           ...(returnCogs > 0 ? [
             { accountId: 'acc-inventory', accountName: 'Inventory Asset', accountNameAr: 'المخزون السلعي', debit: returnCogs, credit: 0, memo: `Inventory Return — ${r.returnNumber}` },
             { accountId: 'acc-cogs', accountName: 'Cost of Goods Sold', accountNameAr: 'تكلفة البضاعة المباعة', debit: 0, credit: returnCogs, memo: `COGS Return — ${r.returnNumber}` },
@@ -2290,11 +2356,22 @@ export function appReducer(state: AppContextState, action: Action, trustedActor?
     case 'UPDATE_PAYROLL': {
       const oldPayroll = state.data.payrollRecords.find(payroll => payroll.id === action.payload.id);
       const payroll = action.payload;
+      const alreadyAccrued = (state.data.journalEntries || []).some(j => j.sourceId === `${payroll.id}:accrual`);
+      if (oldPayroll && alreadyAccrued && oldPayroll.status === 'approved') {
+        const approvedTotalsChanged =
+          round2(payroll.baseSalary || 0) !== round2(oldPayroll.baseSalary || 0)
+          || round2(payroll.commission || 0) !== round2(oldPayroll.commission || 0)
+          || round2(payroll.bonus || 0) !== round2(oldPayroll.bonus || 0)
+          || round2(payroll.deductions || 0) !== round2(oldPayroll.deductions || 0)
+          || round2(payroll.advanceDeduction || 0) !== round2(oldPayroll.advanceDeduction || 0)
+          || round2(payroll.socialInsurance || 0) !== round2(oldPayroll.socialInsurance || 0)
+          || round2(payroll.netSalary || 0) !== round2(oldPayroll.netSalary || 0);
+        if (approvedTotalsChanged) return state;
+      }
       newData = { ...state.data, payrollRecords: state.data.payrollRecords.map(existing => existing.id === payroll.id ? payroll : existing) };
       if (oldPayroll) {
         const payDate = new Date().toISOString().split('T')[0];
         const accrualSourceId = `${payroll.id}:accrual`;
-        const alreadyAccrued = (newData.journalEntries || []).some(j => j.sourceId === accrualSourceId);
 
         // H4: Accrue gross salaries, social insurance payable, and advance deductions on approval
         if (oldPayroll.status === 'draft' && payroll.status === 'approved' && !alreadyAccrued) {

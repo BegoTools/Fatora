@@ -1,4 +1,5 @@
 import { idbDelete, idbGet, idbSet } from '@/db/idb';
+import { round2 } from '@/lib/money';
 
 export type PosPaymentMethod = 'cash' | 'card' | 'wallet' | 'credit';
 
@@ -61,7 +62,7 @@ export function getPreUpdateDraftKey(scope?: PosSessionScope): string {
 }
 
 export function roundMoney(value: number): number {
-  return Math.round((Number.isFinite(value) ? value : 0) * 100) / 100;
+  return round2(value);
 }
 
 /**

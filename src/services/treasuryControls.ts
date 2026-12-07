@@ -235,12 +235,14 @@ export function postPartyVoucher(
   };
 
   const counterparty = customer
-    ? { id: 'acc-receivable', name: `Customer: ${customer.name}`, nameAr: `العميل: ${customer.nameAr || customer.name}` }
+    ? { id: 'acc-receivable', name: 'Accounts Receivable', nameAr: 'الذمم المدينة (العملاء)' }
     : supplier
-      ? { id: 'acc-payable', name: `Supplier: ${supplier.name}`, nameAr: `المورد: ${supplier.nameAr || supplier.name}` }
+      ? { id: 'acc-payable', name: 'Accounts Payable', nameAr: 'الذمم الدائنة (الموردون)' }
       : params.kind === 'receipt'
         ? { id: 'acc-other-income', name: 'Other Income', nameAr: 'إيرادات أخرى' }
         : { id: 'acc-operating-expense', name: 'Operating Expense', nameAr: 'مصروف تشغيلي' };
+
+  const lineMemo = partyName ? `${referenceNumber} — ${partyName}` : referenceNumber;
 
   const journal = postJournalEntry(state, {
     sourceType: 'payment', sourceId: referenceNumber,
@@ -248,12 +250,12 @@ export function postPartyVoucher(
     date, createdBy: params.createdBy,
     lines: params.kind === 'receipt'
       ? [
-        { accountId: account.id, accountName: account.name, accountNameAr: account.nameAr, debit: amount, credit: 0, memo: referenceNumber },
-        { accountId: counterparty.id, accountName: counterparty.name, accountNameAr: counterparty.nameAr, debit: 0, credit: amount, memo: referenceNumber },
+        { accountId: account.id, accountName: account.name, accountNameAr: account.nameAr, debit: amount, credit: 0, memo: lineMemo },
+        { accountId: counterparty.id, accountName: counterparty.name, accountNameAr: counterparty.nameAr, debit: 0, credit: amount, memo: lineMemo },
       ]
       : [
-        { accountId: counterparty.id, accountName: counterparty.name, accountNameAr: counterparty.nameAr, debit: amount, credit: 0, memo: referenceNumber },
-        { accountId: account.id, accountName: account.name, accountNameAr: account.nameAr, debit: 0, credit: amount, memo: referenceNumber },
+        { accountId: counterparty.id, accountName: counterparty.name, accountNameAr: counterparty.nameAr, debit: amount, credit: 0, memo: lineMemo },
+        { accountId: account.id, accountName: account.name, accountNameAr: account.nameAr, debit: 0, credit: amount, memo: lineMemo },
       ],
   });
 

@@ -1,15 +1,15 @@
 {
-  "version": "1.0.7",
+  "version": "1.0.8",
   "channel": "stable",
   "update_type": "normal",
   "min_compatible_version": "",
   "deadline_utc": "",
-  "title_ar": "تحديث الأمان الشامل، تزامن الكاشير المتعدد، ومطابقة الحسابات والضرائب",
-  "title_en": "Server-Side RBAC, Multi-Register Sync Merge & Full Accounting Parity",
-  "features_ar": "فحص الصلاحيات وتصفية البيانات الحساسة على الخادم عبر Supabase RPC مع حد أقصى لخصم الكاشير واعتماد المدير | كشف التعارض الفوري عند البيع المتزامن وإعادة ترحيل المبيعات بأرقام تسلسلية جديدة | فصل سندات رأس المال والمسحوبات الشخصية عن المصروفات ومعاينة كاملة للاستيراد والتسعير الجماعي",
-  "features_en": "Server-side RBAC and sensitive-field redaction via Supabase RPC plus configurable cashier discount limits and manager override | Optimistic concurrency detection across registers with one-click sales replay merge | Dedicated Owner Capital/Drawing equity vouchers and full CSV/Excel import & bulk price validation previews",
-  "fixes_ar": "حفظ فوري للخزينة وتحصيلات العملاء وجرد النقدية على السحابة | توحيد ضريبة الاستبدال وتحديث حالة الفاتورة الأصلية بعد المرتجع والاستبدال | تطابق صافي ربح قائمة الدخل مع الميزانية العمومية ودقة التقريب الضريبي وعرض وطباعة الفواتير وعمل التطبيق دون اتصال",
-  "fixes_en": "Immediate durable + cloud persistence for treasury vouchers, customer receipts, and cash audits | Symmetric exchange VAT calculation and automatic original-invoice return status updates | Exact P&L vs Balance Sheet parity, bucket-level VAT rounding, cleaner wrapped invoice printing, and offline font/update hygiene",
+  "title_ar": "دقة الحسابات والضرائب بالقروش + دليل الاستخدام العربي المصوّر",
+  "title_en": "Exact Piaster Accounting & VAT Precision + Illustrated Arabic User Guide",
+  "features_ar": "إضافة دليل استخدام عربي مصوّر ومختصر جاهز للطباعة والتوزيع على المحلات (PDF وHTML) | توحيد معادلات التقريب المالي round2/round6 في كل الشاشات والتقارير | اختبارات آلية شاملة لدقة القروش والضرائب والمرتجعات الجزئية",
+  "features_en": "Added printable illustrated Arabic user guide (PDF & HTML) for store onboarding | Unified round2/round6 monetary precision across all screens and financial reports | Comprehensive automated regression suite for piaster rounding, VAT, and partial returns",
+  "fixes_ar": "إصلاح فروق نصف القرش العائمة IEEE-754 ومطابقة ضريبة القيمة المضافة الشاملة للفواتير متعددة الأصناف | احتساب سندات سداد الموردين والفواتير المعكوسة في كشف حساب المورد وتضمين إشعارات الدائن والمدين في ملخص الضريبة | تثبيت أسماء حسابات الذمم في ميزان المراجعة وضبط بواقي المرتجعات الجزئية وعزل أرصدة مرتجع العميل النقدي ومنع تعديل الرواتب المعتمدة",
+  "fixes_en": "Eliminated IEEE-754 half-cent rounding drift and added symmetrical VAT reconciliation for VAT-inclusive multi-line invoices | Included treasury supplier payments and reversed purchases in supplier statements plus credit/debit notes in VAT summaries | Standardized AR/AP control account names in Trial Balance, allocated final partial-return residuals, isolated walk-in unrefunded credits, and locked approved payroll edits",
   "support_url": "https://t.me/ahmed_mabrouk10",
   "support_contact": "ahmed.mabrouk.dev@gmail.com | Telegram: @ahmed_mabrouk10"
 }

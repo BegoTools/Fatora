@@ -8,6 +8,7 @@ import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { exportState, forceOverwriteTenantState, generateId, parseAndMigrateBackupState } from '@/db';
 import { parseStrictNumber } from '@/lib/validation';
+import { round2 } from '@/lib/money';
 import { resetCompanyDatabaseAsync } from '@/services/databaseMaintenance';
 import { restoreSignedBackup } from '@/db/backup';
 import { getPlatformAdminStatus } from '@/services/ai/providers';
@@ -133,9 +134,9 @@ export function Settings() {
 
     const nextCompany = {
       ...companyForm,
-      socialInsuranceRate: Math.round(socialRes.value * 100) / 100,
+      socialInsuranceRate: round2(socialRes.value),
       vatRate: Math.round((vatRes.value / 100) * 10000) / 10000,
-      cashierMaxDiscountPercent: Math.round(maxDiscRes.value * 100) / 100,
+      cashierMaxDiscountPercent: round2(maxDiscRes.value),
     };
 
     const currentComparable = {

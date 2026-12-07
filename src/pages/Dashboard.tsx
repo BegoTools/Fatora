@@ -9,6 +9,7 @@ import { useAuth } from '@/context/AuthContext';
 import { PageAIInput } from '@/components/ai/PageAIInput';
 import { toLocalDateKey } from '@/services/reporting';
 import { generateIncomeStatement } from '@/services/financials';
+import { round2 } from '@/lib/money';
 import * as authService from '@/services/auth';
 import type { User } from '@/types';
 import {
@@ -166,10 +167,12 @@ export function Dashboard() {
         const subCats = state.data.categories.filter(sc => sc.parentId === cat.id);
         return subCats.some(sc => sc.id === i.categoryId);
       });
-      const catRevenue = postedSales.reduce((sum, inv) => {
-        const catSaleItems = inv.items.filter(si => catItems.some(ci => ci.id === si.itemId));
-        return sum + catSaleItems.reduce((s, ci) => s + ci.total, 0);
-      }, 0);
+      const catRevenue = round2(
+        postedSales.reduce((sum, inv) => {
+          const catSaleItems = inv.items.filter(si => catItems.some(ci => ci.id === si.itemId));
+          return sum + catSaleItems.reduce((s, ci) => s + ci.total, 0);
+        }, 0),
+      );
       return { name: isRTL ? cat.nameAr : cat.name, value: catRevenue };
     })
     .filter(c => c.value > 0);
@@ -186,8 +189,8 @@ export function Dashboard() {
           revenue: 0,
         };
       }
-      itemSalesMap[item.itemId].quantity += item.quantity;
-      itemSalesMap[item.itemId].revenue += item.total;
+      itemSalesMap[item.itemId].quantity = round2(itemSalesMap[item.itemId].quantity + item.quantity);
+      itemSalesMap[item.itemId].revenue = round2(itemSalesMap[item.itemId].revenue + item.total);
     });
   });
 
@@ -198,7 +201,7 @@ export function Dashboard() {
   const kpiCards = [
     ...(canViewFinancialRevenue ? [{
       title: `${t('dashboard.kpi.todaySales')} ${isRTL ? '(صافي بدون ضريبة)' : '(Net, excl. VAT)'}`,
-      value: todayRevenue.toLocaleString(),
+      value: round2(todayRevenue).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
       suffix: ` ${state.data.company.currencySymbol}`,
       change: revenueChangePct,
       icon: <ShoppingCart size={22} className="text-primary" />,
@@ -235,7 +238,7 @@ export function Dashboard() {
   ];
 
   const formatCurrency = (val: number) => {
-    return `${val.toLocaleString()} ${state.data.company.currencySymbol}`;
+    return `${round2(val || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
   };
 
   return (

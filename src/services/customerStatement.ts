@@ -1,4 +1,5 @@
 import type { AppState, SaleInvoice } from '@/types';
+import { round2 } from '@/lib/money';
 
 export interface StatementEntry {
   customerId: string;
@@ -28,7 +29,7 @@ export function customerLedger(data: AppState): StatementEntry[] {
           .reduce((sum, t) => sum + t.amount, 0);
         const laterCollections = inv.tenders.filter(t => !t.reversesTenderId && t.createdAt.slice(0, 10) > postDay);
         const laterSum = laterCollections.reduce((sum, t) => sum + t.amount, 0);
-        const paidAtPosting = Math.max(0, Math.round(Math.min(inv.paid || 0, Math.max(initialPaid, (inv.paid || 0) - laterSum)) * 100) / 100);
+        const paidAtPosting = round2(Math.max(0, Math.min(inv.paid || 0, Math.max(initialPaid, (inv.paid || 0) - laterSum))));
         rows.push({
           customerId: inv.customerId,
           date: postDate,
@@ -102,7 +103,7 @@ export function customerLedger(data: AppState): StatementEntry[] {
 export function buildCustomerStatement(data: AppState, customerId: string) {
   let balance = 0;
   return customerLedger(data).filter(row => row.customerId === customerId).map(row => {
-    balance = Math.round((balance + row.debit - row.credit) * 100) / 100;
+    balance = round2(balance + row.debit - row.credit);
     return { ...row, balance };
   });
 }

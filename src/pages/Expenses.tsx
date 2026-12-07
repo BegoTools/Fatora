@@ -10,6 +10,7 @@ import type { Transaction } from '@/types';
 import { isOperatingExpenseTransaction } from '@/services/financials';
 import { isTreasuryAccountLocked } from '@/services/treasuryControls';
 import { toLocalDateKey } from '@/services/reporting';
+import { round2 } from '@/lib/money';
 
 const EXPENSE_CATEGORIES = [
   'office', 'utilities', 'salaries', 'rent', 'supplies', 'marketing', 'maintenance', 'other',
@@ -70,8 +71,8 @@ export function Expenses() {
     return res === key ? cat : res;
   };
 
-  const totalFiltered = filtered.reduce((s, tr) => s + tr.amount, 0);
-  const totalMonth = expenses.filter(tr => tr.date.startsWith(monthKey)).reduce((s, tr) => s + tr.amount, 0);
+  const totalFiltered = round2(filtered.reduce((s, tr) => s + tr.amount, 0));
+  const totalMonth = round2(expenses.filter(tr => tr.date.startsWith(monthKey)).reduce((s, tr) => s + tr.amount, 0));
   const topCategory = useMemo(() => {
     const map: Record<string, number> = {};
     expenses.filter(tr => tr.date.startsWith(monthKey)).forEach(tr => { map[tr.category] = (map[tr.category] || 0) + tr.amount; });
@@ -89,8 +90,8 @@ export function Expenses() {
   };
 
   const handleSave = () => {
-    const amount = Number(form.amount);
-    if (!amount || amount <= 0) { toast.warning(t('expenses.invalidAmount')); return; }
+    const amount = round2(Number(form.amount));
+    if (!Number.isFinite(amount) || amount <= 0) { toast.warning(t('expenses.invalidAmount')); return; }
     if (!form.accountId) { toast.warning(t('expenses.selectAccount')); return; }
     const account = selectableAccounts.find(a => a.id === form.accountId);
     if (!account) {
@@ -98,7 +99,7 @@ export function Expenses() {
       return;
     }
     const existingTr = editingId ? state.data.transactions.find(tr => tr.id === editingId) : undefined;
-    const availableBalance = existingTr && existingTr.accountId === account.id ? account.balance + existingTr.amount : account.balance;
+    const availableBalance = round2(existingTr && existingTr.accountId === account.id ? account.balance + existingTr.amount : account.balance);
     if (availableBalance < amount) {
       toast.error(isRTL ? 'رصيد الخزينة أو الحساب غير كافٍ لصرف هذا المصروف.' : 'Insufficient account balance for this expense.');
       return;
@@ -258,7 +259,7 @@ export function Expenses() {
               <div>
                 <label className="block text-xs text-muted-foreground mb-1">{t('expenses.amount')}</label>
                 <input
-                  type="number" value={form.amount} onChange={e => setForm({ ...form, amount: e.target.value })}
+                  type="number" min="0" step="0.01" value={form.amount} onChange={e => setForm({ ...form, amount: e.target.value })}
                   className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary bg-background font-numeric"
                   placeholder="0.00"
                 />
