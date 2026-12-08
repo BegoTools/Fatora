@@ -24,6 +24,7 @@ import { Toaster } from './ui/sonner';
 import { toast } from 'sonner';
 import { FocusTrap } from './ui/FocusTrap';
 import { UpdateModals } from './updates/UpdateModals';
+import logoUrl from '@/assets/logo.png';
 
 // The assistant is useful, but it is not needed to draw the shell or the
 // first business page.  Keep its AI/action dependencies out of the initial
@@ -279,20 +280,20 @@ export function Layout({ children }: { children: React.ReactNode }) {
       >
         <div className={`h-16 shrink-0 flex items-center border-b border-tertiary-foreground/10 ${sidebarCollapsed ? 'justify-center px-2' : 'px-5'} ${isRTL ? 'flex-row-reverse' : ''}`}>
           {sidebarCollapsed ? (
-            <div className="w-9 h-9 bg-white rounded-lg flex items-center justify-center overflow-hidden">
+            <div className={`w-9 h-9 rounded-lg flex items-center justify-center overflow-hidden ${company.logo ? 'bg-white' : ''}`}>
               {company.logo ? (
                 <img src={company.logo} alt={company.name || 'Company Logo'} className="w-full h-full object-contain" />
               ) : (
-                <span className="text-tertiary font-bold text-sm">{companyName.charAt(0)}</span>
+                <img src={logoUrl} alt={company.name || 'Fatora ERP'} className="w-full h-full object-contain" />
               )}
             </div>
           ) : (
             <div className={`flex items-center gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
-              <div className="w-10 h-10 bg-white rounded-lg flex items-center justify-center overflow-hidden p-1">
+              <div className={`w-10 h-10 rounded-lg flex items-center justify-center overflow-hidden ${company.logo ? 'bg-white p-1' : ''}`}>
                 {company.logo ? (
                   <img src={company.logo} alt={company.name || 'Company Logo'} className="w-full h-full object-contain" />
                 ) : (
-                  <span className="text-tertiary font-bold text-base">{companyName.charAt(0)}</span>
+                  <img src={logoUrl} alt={company.name || 'Fatora ERP'} className="w-full h-full object-contain" />
                 )}
               </div>
               <div className="min-w-0">

@@ -1,15 +1,15 @@
 {
-  "version": "1.0.9",
+  "version": "1.0.10",
   "channel": "stable",
   "update_type": "normal",
   "min_compatible_version": "",
   "deadline_utc": "",
-  "title_ar": "مزامنة سحابية آمنة + قطاع الصيدليات وإدارة المخازن والفروع",
-  "title_en": "Serialized Cloud Sync + Pharmacy Expiry Tracking & Warehouse/Branch Management",
-  "features_ar": "إضافة قطاع الصيدليات والمستلزمات الطبية مع تتبع أرقام التشغيلات وتواريخ الانتهاء وتنبيهات الصلاحية | واجهات متكاملة لإدارة المخازن والتحويلات والجرد والفئات والوحدات وإدارة الفروع | ترقية مصمم الفواتير بصفوف الضريبة والرقم الضريبي وتنسيق الهاتف والعنوان",
-  "features_en": "Added Pharmacy sector profile with batch number, expiry date tracking, and expiring stock alerts/reports | Added full UI for Warehouses, Stock Transfers, Stock Counts, Categories/Units, and Branches | Upgraded invoice designer template with Tax ID, VAT row, and non-wrapping contact footer",
-  "fixes_ar": "إلغاء تعارض المزامنة الوهمي في الخزنة وسندات العملاء وجرد الخزنة عبر طابور مزامنة تسلسلي موحد | منع الاستبدال بأصناف رصيدها صفر ومزامنة صافي الفواتير وحالتها وطباعتها بعد الاستبدال والمرتجع | فصل حركات حقوق الملكية عن مؤشرات السيولة وإصلاح الدفع المقسم وتأمين تصدير التكلفة ومسح الكاش المحلي عند تسجيل الخروج",
-  "fixes_en": "Eliminated false sync conflicts in Treasury, Customers, and Cash Audit via a serialized sync queue | Blocked zero-stock exchange replacements and synced post-exchange invoice balances, statuses, and printouts | Excluded owner equity movements from cash-flow KPIs, fixed split-tender cash change, gated cost exports by role, and cleared tenant cache on logout",
+  "title_ar": "تحديث شعار وهوية تطبيق Fatora ERP الجديدة",
+  "title_en": "New Fatora ERP Application Logo & Icon Refresh",
+  "features_ar": "تحديث لوجو تطبيق Fatora ERP الجديد بخلفية شفافة عالية الدقة على جميع المنصات وأيقونة سطح المكتب والمثبّت | تحسين عرض الشعار في شاشة تسجيل الدخول والقائمة الجانبية وإضافة أيقونة المتصفح (Favicon)",
+  "features_en": "Updated the Fatora ERP application logo and icons across desktop, Windows installer, and all platform targets with crisp transparent assets | Refined logo display on the login screen, default sidebar branding, and web favicon",
+  "fixes_ar": "",
+  "fixes_en": "",
   "support_url": "https://t.me/ahmed_mabrouk10",
   "support_contact": "ahmed.mabrouk.dev@gmail.com | Telegram: @ahmed_mabrouk10"
 }
