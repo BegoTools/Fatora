@@ -1,6 +1,6 @@
 [package]
 name = "fatora_erp"
-version = "1.0.10"
+version = "1.0.11"
 description = "Fatora ERP Desktop Application"
 authors = ["you"]
 license = ""

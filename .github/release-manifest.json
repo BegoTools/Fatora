@@ -1,15 +1,15 @@
 {
-  "version": "1.0.10",
+  "version": "1.0.11",
   "channel": "stable",
   "update_type": "normal",
   "min_compatible_version": "",
   "deadline_utc": "",
-  "title_ar": "تحديث شعار وهوية تطبيق Fatora ERP الجديدة",
-  "title_en": "New Fatora ERP Application Logo & Icon Refresh",
-  "features_ar": "تحديث لوجو تطبيق Fatora ERP الجديد بخلفية شفافة عالية الدقة على جميع المنصات وأيقونة سطح المكتب والمثبّت | تحسين عرض الشعار في شاشة تسجيل الدخول والقائمة الجانبية وإضافة أيقونة المتصفح (Favicon)",
-  "features_en": "Updated the Fatora ERP application logo and icons across desktop, Windows installer, and all platform targets with crisp transparent assets | Refined logo display on the login screen, default sidebar branding, and web favicon",
-  "fixes_ar": "",
-  "fixes_en": "",
+  "title_ar": "تحديث اسم التطبيق إلى Fatora ERP + أيقونة سطح المكتب وإشعارات التحديث التلقائية",
+  "title_en": "Fatora ERP Rename + Desktop Icon Refresh & Automatic Update Notifications",
+  "features_ar": "اعتماد الاسم الرسمي للتطبيق Fatora ERP على سطح المكتب وقائمة ابدأ والمثبّت مع تحديث أيقونة المثبّت والاختصارات تلقائيًا | تفعيل الفحص التلقائي للتحديثات وعرض إشعار فوري داخل التطبيق وفي جرس الإشعارات والشريط العلوي عند توفر إصدار جديد",
+  "features_en": "Updated desktop application, installer, and shortcut branding to Fatora ERP with automatic Windows icon cache refresh | Enabled automatic update checks by default with in-app toast notifications, notification bell alerts, and persistent header indicator",
+  "fixes_ar": "إعادة شعار المتجر المخصص إلى مكانه في القائمة الجانبية داخل لوحة التحكم بدلًا من شعار التطبيق | تحديث اختصارات سطح المكتب وقائمة ابدأ تلقائيًا عند الترقية وتفريغ كاش أيقونات ويندوز فور التثبيت",
+  "fixes_en": "Restored the store logo placeholder in the dashboard sidebar instead of the app icon | Refreshed Desktop/Start Menu shortcuts and flushed Windows shell icon cache during NSIS install and upgrades",
   "support_url": "https://t.me/ahmed_mabrouk10",
   "support_contact": "ahmed.mabrouk.dev@gmail.com | Telegram: @ahmed_mabrouk10"
 }

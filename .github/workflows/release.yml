@@ -265,10 +265,15 @@ jobs:
           $version = $env:REL_VERSION
           $channel = $env:REL_CHANNEL
           $repo = $env:RELEASES_REPO
-          $installer = "src-tauri/target/release/bundle/nsis/Fatora_${version}_x64-setup.exe"
-          $sig = "${installer}.sig"
-          if (-not (Test-Path $installer)) { throw "Missing installer: $installer" }
-          if (-not (Test-Path $sig)) { throw "Missing updater signature: $sig" }
+          $builtInstaller = Get-ChildItem "src-tauri/target/release/bundle/nsis" -Filter "*_${version}_x64-setup.exe" | Select-Object -First 1
+          if (-not $builtInstaller) { throw "Missing installer matching *_${version}_x64-setup.exe in src-tauri/target/release/bundle/nsis" }
+          $builtSig = "$($builtInstaller.FullName).sig"
+          if (-not (Test-Path $builtSig)) { throw "Missing updater signature: $builtSig" }
+          New-Item -ItemType Directory -Force -Path "staging-release" | Out-Null
+          $installer = "staging-release/Fatora_${version}_x64-setup.exe"
+          $sig = "staging-release/Fatora_${version}_x64-setup.exe.sig"
+          Copy-Item $builtInstaller.FullName $installer -Force
+          Copy-Item $builtSig $sig -Force
 
           $existingCatalog = "releases-repo/channels/$channel/catalog.json"
           $downloadUrl = "https://github.com/$repo/releases/download/v$version/Fatora_${version}_x64-setup.exe"
@@ -324,8 +329,8 @@ jobs:
           $version = $env:REL_VERSION
           $tag = "v$version"
           $repo = $env:RELEASES_REPO
-          $installer = "src-tauri/target/release/bundle/nsis/Fatora_${version}_x64-setup.exe"
-          $sig = "${installer}.sig"
+          $installer = "staging-release/Fatora_${version}_x64-setup.exe"
+          $sig = "staging-release/Fatora_${version}_x64-setup.exe.sig"
           $record = "staging-release/release-record.json"
 
           $prevPref = $PSNativeCommandUseErrorActionPreference

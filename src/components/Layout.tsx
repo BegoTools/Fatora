@@ -24,7 +24,6 @@ import { Toaster } from './ui/sonner';
 import { toast } from 'sonner';
 import { FocusTrap } from './ui/FocusTrap';
 import { UpdateModals } from './updates/UpdateModals';
-import logoUrl from '@/assets/logo.png';
 
 // The assistant is useful, but it is not needed to draw the shell or the
 // first business page.  Keep its AI/action dependencies out of the initial
@@ -63,7 +62,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const { state, setModule, dispatch } = useApp();
   const { user, logout, currentRole, can } = useAuth();
   const { info: licenseInfo, trialDaysLeft } = useLicense();
-  const { availableRelease, snoozedVersion, recoveryState, openWhatsNew } = useUpdates();
+  const { availableRelease, recoveryState, openWhatsNew } = useUpdates();
   const { t, i18n } = useTranslation();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -81,6 +80,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const [manualPulling, setManualPulling] = useState(false);
   const notificationsRef = useRef<HTMLDivElement>(null);
   const profileRef = useRef<HTMLDivElement>(null);
+  const notifiedUpdateVersionRef = useRef<string | null>(null);
 
   const isRTL = i18n.language === 'ar';
 
@@ -161,6 +161,25 @@ export function Layout({ children }: { children: React.ReactNode }) {
   }, [user, state.ui.currentModule, can, setModule]);
 
   const unreadCount = state.data.notifications.filter(n => !n.isRead).length;
+  const totalUnreadCount = unreadCount + (availableRelease ? 1 : 0);
+
+  useEffect(() => {
+    if (!availableRelease) return;
+    if (notifiedUpdateVersionRef.current === availableRelease.version) return;
+    notifiedUpdateVersionRef.current = availableRelease.version;
+    const releaseTitle = isRTL ? availableRelease.notes.ar.title : availableRelease.notes.en.title;
+    toast.info(
+      t('updates.availablePill', { version: `v${availableRelease.version}` }),
+      {
+        description: releaseTitle,
+        duration: 10000,
+        action: {
+          label: t('updates.updateNow'),
+          onClick: () => openWhatsNew(),
+        },
+      },
+    );
+  }, [availableRelease, isRTL, openWhatsNew, t]);
 
   const toggleLanguage = () => {
     const newLang = i18n.language === 'en' ? 'ar' : 'en';
@@ -280,20 +299,20 @@ export function Layout({ children }: { children: React.ReactNode }) {
       >
         <div className={`h-16 shrink-0 flex items-center border-b border-tertiary-foreground/10 ${sidebarCollapsed ? 'justify-center px-2' : 'px-5'} ${isRTL ? 'flex-row-reverse' : ''}`}>
           {sidebarCollapsed ? (
-            <div className={`w-9 h-9 rounded-lg flex items-center justify-center overflow-hidden ${company.logo ? 'bg-white' : ''}`}>
+            <div className="w-9 h-9 bg-white rounded-lg flex items-center justify-center overflow-hidden">
               {company.logo ? (
                 <img src={company.logo} alt={company.name || 'Company Logo'} className="w-full h-full object-contain" />
               ) : (
-                <img src={logoUrl} alt={company.name || 'Fatora ERP'} className="w-full h-full object-contain" />
+                <span className="text-tertiary font-bold text-sm">{companyName.charAt(0)}</span>
               )}
             </div>
           ) : (
             <div className={`flex items-center gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
-              <div className={`w-10 h-10 rounded-lg flex items-center justify-center overflow-hidden ${company.logo ? 'bg-white p-1' : ''}`}>
+              <div className="w-10 h-10 bg-white rounded-lg flex items-center justify-center overflow-hidden p-1">
                 {company.logo ? (
                   <img src={company.logo} alt={company.name || 'Company Logo'} className="w-full h-full object-contain" />
                 ) : (
-                  <img src={logoUrl} alt={company.name || 'Fatora ERP'} className="w-full h-full object-contain" />
+                  <span className="text-tertiary font-bold text-base">{companyName.charAt(0)}</span>
                 )}
               </div>
               <div className="min-w-0">
@@ -460,11 +479,11 @@ export function Layout({ children }: { children: React.ReactNode }) {
                   </span>
                 </button>
               )}
-              {availableRelease && snoozedVersion !== availableRelease.version && (
+              {availableRelease && (
                 <button
                   type="button"
                   onClick={openWhatsNew}
-                  className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-primary/10 text-primary hover:bg-primary/20 transition-colors text-xs font-medium"
+                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-primary/15 text-primary border border-primary/30 hover:bg-primary/25 transition-colors text-xs font-medium"
                 >
                   <Download size={13} />
                   <span>{t('updates.availablePill', { version: `v${availableRelease.version}` })}</span>
@@ -538,9 +557,9 @@ export function Layout({ children }: { children: React.ReactNode }) {
                   className="p-2 rounded-lg hover:bg-accent text-muted-foreground transition-colors relative"
                 >
                   <Bell size={20} />
-                  {unreadCount > 0 && (
+                  {totalUnreadCount > 0 && (
                     <span className="absolute top-1 right-1 w-4 h-4 bg-destructive rounded-full flex items-center justify-center">
-                      <span className="text-[10px] text-destructive-foreground font-bold">{unreadCount > 9 ? '9+' : unreadCount}</span>
+                      <span className="text-[10px] text-destructive-foreground font-bold">{totalUnreadCount > 9 ? '9+' : totalUnreadCount}</span>
                     </span>
                   )}
                 </button>
@@ -549,10 +568,42 @@ export function Layout({ children }: { children: React.ReactNode }) {
                   <div className={`absolute ${isRTL ? 'left-0' : 'right-0'} top-full mt-2 w-80 bg-card rounded-xl shadow-lg border border-border z-50 overflow-hidden`}>
                     <div className="px-4 py-3 border-b border-border flex items-center justify-between">
                       <h3 className="font-semibold text-sm text-foreground">{t('dashboard.alerts.title')}</h3>
-                      <span className="text-xs text-muted-foreground">{unreadCount} {t('common.new')}</span>
+                      <span className="text-xs text-muted-foreground">{totalUnreadCount} {t('common.new')}</span>
                     </div>
                     <div className="max-h-72 overflow-y-auto">
-                      {state.data.notifications.length === 0 ? (
+                      {availableRelease && (
+                        <div
+                          onClick={() => {
+                            setNotificationsOpen(false);
+                            openWhatsNew();
+                          }}
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={e => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              setNotificationsOpen(false);
+                              openWhatsNew();
+                            }
+                          }}
+                          className="px-4 py-3 border-b border-border bg-primary/10 hover:bg-primary/15 cursor-pointer transition-colors"
+                        >
+                          <div className={`flex items-start gap-2.5 ${isRTL ? 'flex-row-reverse text-right' : ''}`}>
+                            <Download size={16} className="text-primary shrink-0 mt-0.5" />
+                            <div className="flex-1 min-w-0">
+                              <p className="text-sm font-semibold text-primary truncate">
+                                {t('updates.availablePill', { version: `v${availableRelease.version}` })}
+                              </p>
+                              <p className="text-xs text-muted-foreground line-clamp-2 mt-0.5">
+                                {isRTL ? availableRelease.notes.ar.title : availableRelease.notes.en.title}
+                              </p>
+                              <span className="inline-block mt-1.5 text-[11px] font-semibold text-primary underline">
+                                {t('updates.updateNow')}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                      {state.data.notifications.length === 0 && !availableRelease ? (
                         <p className="p-4 text-sm text-muted-foreground text-center">{t('notifications.empty')}</p>
                       ) : (
                         state.data.notifications.slice(0, allNotifications ? undefined : 5).map(notif => (

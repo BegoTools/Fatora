@@ -73,7 +73,7 @@ interface UpdateContextValue {
   supportUrl: string;
   supportContact: string;
   pendingSupportIncidentRef: string | null;
-  checkForUpdates: (options?: { manual?: boolean }) => Promise<void>;
+  checkForUpdates: (options?: { manual?: boolean; startup?: boolean }) => Promise<void>;
   openWhatsNew: () => void;
   closeWhatsNew: () => void;
   snoozeUpdate: () => void;
@@ -177,6 +177,7 @@ export function UpdateProvider({
   const inFlightCheckRef = useRef(false);
   const inFlightInstallRef = useRef(false);
   const autoOpenedVersionsRef = useRef<Set<string>>(new Set());
+  const startupCheckedRef = useRef(false);
 
   const reportIncident = useCallback(
     async (stage: UpdateIncidentStage, errorCode: string | null, targetVersion?: string | null, existingRef?: string | null) => {
@@ -272,10 +273,10 @@ export function UpdateProvider({
   }, [arch, channel, platform, user?.teamId]);
 
   const checkForUpdates = useCallback(
-    async (options: { manual?: boolean } = {}) => {
+    async (options: { manual?: boolean; startup?: boolean } = {}) => {
       if (inFlightCheckRef.current || inFlightInstallRef.current) return;
 
-      if (!options.manual && lastCheckedAt) {
+      if (!options.manual && !options.startup && lastCheckedAt) {
         const lastMs = Date.parse(lastCheckedAt);
         if (Number.isFinite(lastMs) && Date.now() - lastMs < DEFAULT_UPDATE_CONFIG.checkCooldownMs) {
           return;
@@ -364,24 +365,26 @@ export function UpdateProvider({
     [arch, channel, currentVersion, lastCheckedAt, platform, reportIncident, snoozedVersion],
   );
 
-  // Opt-in automatic update check + online incident flush (L16: no background network call unless enabled & online)
+  // Automatic update check (enabled by default; opt-out only if fatora_auto_check_updates === 'false')
   useEffect(() => {
     const shouldAutoCheck = () =>
       typeof window !== 'undefined' &&
-      window.localStorage.getItem('fatora_auto_check_updates') === 'true' &&
+      window.localStorage.getItem('fatora_auto_check_updates') !== 'false' &&
       (typeof navigator === 'undefined' || navigator.onLine !== false);
 
-    const timer = shouldAutoCheck()
-      ? window.setTimeout(() => {
-          void checkForUpdates({ manual: false });
-        }, 2500)
-      : undefined;
+    let timer: number | undefined;
+    if (!startupCheckedRef.current && shouldAutoCheck()) {
+      timer = window.setTimeout(() => {
+        if (!startupCheckedRef.current && shouldAutoCheck()) {
+          startupCheckedRef.current = true;
+          void checkForUpdates({ manual: false, startup: true });
+        }
+      }, 2500);
+    }
 
-    const periodicTimer = shouldAutoCheck()
-      ? window.setInterval(() => {
-          if (shouldAutoCheck()) void checkForUpdates({ manual: false });
-        }, 15 * 60 * 1000)
-      : undefined;
+    const periodicTimer = window.setInterval(() => {
+      if (shouldAutoCheck()) void checkForUpdates({ manual: false });
+    }, 15 * 60 * 1000);
 
     const handleOnline = () => {
       void flushPendingUpdateIncidents();
@@ -389,11 +392,19 @@ export function UpdateProvider({
       if (shouldAutoCheck()) void checkForUpdates({ manual: false });
     };
 
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && shouldAutoCheck()) {
+        void checkForUpdates({ manual: false });
+      }
+    };
+
     window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibility);
     return () => {
       if (timer !== undefined) window.clearTimeout(timer);
-      if (periodicTimer !== undefined) window.clearInterval(periodicTimer);
+      window.clearInterval(periodicTimer);
       window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [checkForUpdates]);
 
