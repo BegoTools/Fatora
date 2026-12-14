@@ -4,64 +4,127 @@
 
 @layer base {
   :root {
-    --background: 210 2% 98%;
-    --foreground: 204 1% 11%;
+    --background: 250 100% 99%;
+    --foreground: 225 14% 11%;
     --card: 0 0% 100%;
-    --card-foreground: 204 1% 11%;
+    --card-foreground: 225 14% 11%;
     --popover: 0 0% 100%;
-    --popover-foreground: 204 1% 11%;
-    --primary: 207 100% 18.6%;
+    --popover-foreground: 225 14% 11%;
+    --primary: 214 100% 25%;
+    --primary-hover: 214 89% 35%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 150 100% 21%;
+    --secondary: 159 100% 21%;
     --secondary-foreground: 0 0% 100%;
-    --muted: 220 14% 96%;
-    --muted-foreground: 217 4% 28%;
-    --accent: 220 14% 94%;
-    --accent-foreground: 204 1% 11%;
+    --success: 159 100% 21%;
+    --success-foreground: 0 0% 100%;
+    --muted: 240 44% 97%;
+    --muted-foreground: 224 10% 29%;
+    --accent: 240 27% 95%;
+    --accent-foreground: 225 14% 11%;
     --destructive: 0 75% 42%;
     --destructive-foreground: 0 0% 100%;
-    --border: 214 3% 91%;
-    --input: 214 3% 91%;
-    --ring: 207 100% 25%;
-    --radius: 0.5rem;
-    --sidebar-background: 208 100% 19%;
-    --sidebar-foreground: 0 0% 100%;
-    --sidebar-primary: 207 100% 18.6%;
+    --border: 229 16% 80%;
+    --input: 229 16% 80%;
+    --ring: 214 100% 25%;
+    --radius: 0.625rem;
+
+    /* Tonal layer tokens — Light mode */
+    --surface: #FAF9FF;
+    --surface-container-lowest: #FFFFFF;
+    --surface-container-low: #F3F3FB;
+    --surface-container: #EDEDF5;
+    --surface-container-high: #E7E7F0;
+    --surface-container-highest: #E2E2EA;
+    --on-surface: #191B21;
+    --on-surface-variant: #434752;
+    --outline: #737783;
+    --outline-variant: #C3C6D4;
+    --primary-container: #0A4DA6;
+    --on-primary-container: #A9C3FF;
+    --secondary-container: #78FBBB;
+    --on-secondary-container: #00734B;
+    --error-container: #FFDAD6;
+    --on-error-container: #93000A;
+
+    /* Legacy compatibility alias mapped to royal blue tokens */
+    --tertiary: #00377D;
+    --tertiary-foreground: #FFFFFF;
+    --tertiary-container: #0A4DA6;
+    --tertiary-on-container: #A9C3FF;
+
+    /* Sidebar — Light surface in light mode */
+    --sidebar-background: 0 0% 100%;
+    --sidebar-foreground: 225 14% 11%;
+    --sidebar-primary: 214 100% 25%;
     --sidebar-primary-foreground: 0 0% 100%;
-    --sidebar-accent: 208 79% 28%;
-    --sidebar-accent-foreground: 214 27% 77%;
-    --sidebar-border: 0 0% 100% / 0.1;
-    --sidebar-ring: 207 100% 25%;
+    --sidebar-accent: 240 44% 97%;
+    --sidebar-accent-foreground: 225 14% 11%;
+    --sidebar-border: 229 16% 80%;
+    --sidebar-ring: 214 100% 25%;
+
+    /* Motion tokens */
+    --motion-state: 120ms;
+    --motion-enter: 220ms;
+    --motion-exit: 150ms;
   }
 
   .dark {
-    --background: 208 60% 7%;
-    --foreground: 210 30% 96%;
-    --card: 208 50% 11%;
-    --card-foreground: 210 30% 96%;
-    --popover: 208 50% 11%;
-    --popover-foreground: 210 30% 96%;
-    --primary: 150 70% 45%;
-    --primary-foreground: 0 0% 100%;
-    --secondary: 150 70% 40%;
-    --secondary-foreground: 0 0% 100%;
-    --muted: 208 40% 16%;
-    --muted-foreground: 215 20% 70%;
-    --accent: 208 40% 18%;
-    --accent-foreground: 210 30% 96%;
-    --destructive: 0 70% 50%;
-    --destructive-foreground: 0 0% 100%;
-    --border: 215 30% 25%;
-    --input: 215 30% 25%;
-    --ring: 150 70% 45%;
-    --sidebar-background: 208 70% 6%;
-    --sidebar-foreground: 0 0% 100%;
-    --sidebar-primary: 150 70% 45%;
-    --sidebar-primary-foreground: 0 0% 100%;
-    --sidebar-accent: 208 50% 14%;
-    --sidebar-accent-foreground: 210 30% 96%;
-    --sidebar-border: 0 0% 100% / 0.08;
-    --sidebar-ring: 150 70% 45%;
+    --background: 225 19% 8%;
+    --foreground: 240 16% 90%;
+    --card: 225 14% 11%;
+    --card-foreground: 240 16% 90%;
+    --popover: 225 14% 11%;
+    --popover-foreground: 240 16% 90%;
+    --primary: 222 100% 84%;
+    --primary-hover: 222 100% 78%;
+    --primary-foreground: 214 100% 21%;
+    --secondary: 152 67% 61%;
+    --secondary-foreground: 157 100% 11%;
+    --success: 152 67% 61%;
+    --success-foreground: 157 100% 11%;
+    --muted: 225 12% 13%;
+    --muted-foreground: 229 16% 80%;
+    --accent: 225 9% 17%;
+    --accent-foreground: 240 16% 90%;
+    --destructive: 6 100% 84%;
+    --destructive-foreground: 357 100% 21%;
+    --border: 224 10% 29%;
+    --input: 224 10% 29%;
+    --ring: 222 100% 84%;
+
+    /* Tonal layer tokens — Dark mode */
+    --surface: #111319;
+    --surface-container-lowest: #0C0E14;
+    --surface-container-low: #191B21;
+    --surface-container: #1D1F25;
+    --surface-container-high: #282A30;
+    --surface-container-highest: #33353B;
+    --on-surface: #E2E2EA;
+    --on-surface-variant: #C3C6D4;
+    --outline: #8D909D;
+    --outline-variant: #434752;
+    --primary-container: #0A4DA6;
+    --on-primary-container: #A9C3FF;
+    --secondary-container: #01A870;
+    --on-secondary-container: #00341F;
+    --error-container: #93000A;
+    --on-error-container: #FFDAD6;
+
+    /* Legacy compatibility alias mapped for dark mode */
+    --tertiary: #191B21;
+    --tertiary-foreground: #E2E2EA;
+    --tertiary-container: #282A30;
+    --tertiary-on-container: #AEC6FF;
+
+    /* Sidebar — Dark surface in dark mode */
+    --sidebar-background: 225 14% 11%;
+    --sidebar-foreground: 240 16% 90%;
+    --sidebar-primary: 222 100% 84%;
+    --sidebar-primary-foreground: 214 100% 21%;
+    --sidebar-accent: 225 12% 13%;
+    --sidebar-accent-foreground: 240 16% 90%;
+    --sidebar-border: 224 10% 29%;
+    --sidebar-ring: 222 100% 84%;
   }
 }
 
@@ -71,16 +134,27 @@
   }
   body {
     @apply bg-background text-foreground;
-    font-family: 'IBM Plex Sans Arabic', 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    font-family: 'IBM Plex Sans Arabic', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
+  .font-headline {
+    font-family: 'Cairo', 'IBM Plex Sans Arabic', system-ui, sans-serif;
+  }
   .font-numeric {
-    font-family: 'Inter', system-ui, sans-serif;
+    font-family: 'IBM Plex Sans Arabic', system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
     font-feature-settings: 'tnum' 1;
   }
+  .bidi-isolate {
+    unicode-bidi: isolate;
+    direction: ltr;
+  }
   button, input, select, textarea, a {
-    @apply focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-background transition-shadow;
+    @apply focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background;
+    transition-property: color, background-color, border-color, box-shadow;
+    transition-duration: var(--motion-state);
+    transition-timing-function: ease-out;
   }
 }
 
@@ -103,6 +177,7 @@
 /* ─── RTL Font Fix ─── */
 [dir="rtl"] .font-mono {
   direction: ltr;
+  unicode-bidi: isolate;
   text-align: right;
 }
 
@@ -123,10 +198,19 @@
   to { opacity: 1; transform: translateY(0); }
 }
 .animate-fade-in {
-  animation: fadeIn 0.3s ease-out;
+  animation: fadeIn var(--motion-enter) cubic-bezier(0.2, 0, 0, 1);
 }
 .animate-slide-in {
-  animation: slideIn 0.3s ease-out;
+  animation: slideIn var(--motion-enter) cubic-bezier(0.2, 0, 0, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 /* ─── Utilities ─── */
@@ -142,5 +226,5 @@
 
 /* ─── Dark mode transition ─── */
 html {
-  transition: background-color 0.3s ease, color 0.3s ease;
+  transition: background-color var(--motion-enter) ease, color var(--motion-enter) ease;
 }

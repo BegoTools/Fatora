@@ -1,3 +1,4 @@
+import { businessDay } from './reporting';
 // ============================================================
 // Treasury controls for receipt/payment vouchers and shift closing.
 // ============================================================
@@ -131,7 +132,7 @@ export function postEquityVoucher(
   }
 
   const timestamp = now();
-  const date = params.date || timestamp.slice(0, 10);
+  const date = params.date || businessDay(state, timestamp, account.branchId);
   const isCapital = params.kind === 'owner_capital';
   const category = isCapital ? 'Owner Capital' : 'Owner Drawing';
   const label = isCapital ? 'Owner Capital Contribution' : 'Owner Drawing';
@@ -148,12 +149,12 @@ export function postEquityVoucher(
     date,
     createdAt: timestamp,
     createdBy: params.createdBy,
-    ...(account.branchId ? { branchId: account.branchId } : {}),
+    branchId: account.branchId || state.activeBranchId,
   };
 
   const journal = postJournalEntry(state, {
     sourceType: 'manual',
-    sourceId: referenceNumber,
+    sourceId: referenceNumber, branchId: account.branchId,
     description: `${label} ${referenceNumber}: ${params.description.trim() || account.name}`,
     date,
     createdBy: params.createdBy,
@@ -214,7 +215,7 @@ export function postPartyVoucher(
   if (supplier && supplier.balance + EPSILON < amount) throw new Error('Payment exceeds the supplier outstanding balance.');
 
   const timestamp = now();
-  const date = params.date || timestamp.slice(0, 10);
+  const date = params.date || businessDay(state, timestamp, account.branchId);
   const partyName = customer?.name || supplier?.name;
   const kindLabel = params.kind === 'receipt' ? 'Receipt Voucher' : 'Payment Voucher';
   const category = customer
@@ -231,7 +232,7 @@ export function postPartyVoucher(
     description: `${kindLabel}${partyName ? ` — ${partyName}` : ''}: ${params.description.trim() || 'No description'}`,
     referenceNumber, category,
     date, createdAt: timestamp, createdBy: params.createdBy,
-    ...(account.branchId ? { branchId: account.branchId } : {}),
+    branchId: account.branchId || state.activeBranchId,
   };
 
   const counterparty = customer
@@ -245,7 +246,7 @@ export function postPartyVoucher(
   const lineMemo = partyName ? `${referenceNumber} — ${partyName}` : referenceNumber;
 
   const journal = postJournalEntry(state, {
-    sourceType: 'payment', sourceId: referenceNumber,
+    sourceType: 'payment', sourceId: referenceNumber, branchId: account.branchId,
     description: `${kindLabel} ${referenceNumber}: ${params.description.trim() || partyName || account.name}`,
     date, createdBy: params.createdBy,
     lines: params.kind === 'receipt'
@@ -288,7 +289,7 @@ export function postPartyVoucher(
     }
 
     const customerTransaction: CustomerTransaction = {
-      id: generateId('ctx'), customerId: customer.id, type: 'payment', amount, direction: 'credit',
+      id: generateId('ctx'), businessDate: date, customerId: customer.id, type: 'payment', amount, direction: 'credit',
       reason: `${kindLabel} ${referenceNumber}`, relatedInvoiceNumber: referenceNumber,
       createdAt: timestamp, createdBy: params.createdBy,
     };
@@ -350,9 +351,9 @@ export function transferTreasuryFunds(state: AppState, params: { fromAccountId: 
   const to = requireOpenAccount(state, params.toAccountId);
   if (from.balance + EPSILON < amount) throw new Error('Insufficient treasury balance for this transfer.');
   const timestamp = now();
-  const date = params.date || timestamp.slice(0, 10);
+  const date = params.date || businessDay(state, timestamp, from.branchId);
   const journal = postJournalEntry(state, {
-    sourceType: 'manual', sourceId: referenceNumber, date, createdBy: params.createdBy,
+    sourceType: 'manual', sourceId: referenceNumber, branchId: from.branchId, date, createdBy: params.createdBy,
     description: `Treasury transfer ${referenceNumber}: ${from.name} → ${to.name}`,
     lines: [
       { accountId: to.id, accountName: to.name, accountNameAr: to.nameAr, debit: amount, credit: 0, memo: referenceNumber },
@@ -378,7 +379,7 @@ export function closeTreasuryShift(state: AppState, params: { accountId: string;
     ...state,
     lockedTreasuryAccounts: {
       ...(state.lockedTreasuryAccounts || {}),
-      [account.id]: { closedAt: timestamp, referenceNumber, closedBy: params.createdBy },
+      [account.id]: { businessDate: businessDay(state, timestamp, account.branchId), closedAt: timestamp, referenceNumber, closedBy: params.createdBy },
     },
   };
   return appendAudit(nextState, { id: generateId('audit'), action: 'treasury.shift.close', entityType: 'TreasuryShift', entityId: account.id, description: `[${referenceNumber}] Shift closed for ${account.name}; book/count ${account.balance}. ${params.notes?.trim() || ''}`.trim(), after: JSON.stringify({ referenceNumber, countedBalance: counted }), createdAt: timestamp, createdBy: params.createdBy });
@@ -405,8 +406,8 @@ export function createTreasuryAccountWithOpeningBalance(state: AppState, account
   let updatedState: AppState = { ...state, treasuryAccounts: [...state.treasuryAccounts, account] };
   if (account.balance > 0) {
     const referenceNumber = `OPEN-${account.id}`;
-    const transaction: Transaction = { id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'opening_balance', amount: account.balance, description: `Opening balance for ${account.name}`, referenceNumber, category: 'Opening Balance', date: timestamp.slice(0, 10), createdAt: timestamp, createdBy, ...(account.branchId ? { branchId: account.branchId } : {}) };
-    const journal = postJournalEntry(updatedState, { sourceType: 'manual', sourceId: referenceNumber, description: `Opening balance ${account.name}`, createdBy, lines: [
+    const transaction: Transaction = { id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'opening_balance', amount: account.balance, description: `Opening balance for ${account.name}`, referenceNumber, category: 'Opening Balance', date: businessDay(state, timestamp, account.branchId), createdAt: timestamp, createdBy, ...(account.branchId ? { branchId: account.branchId } : {}) };
+    const journal = postJournalEntry(updatedState, { sourceType: 'manual', sourceId: referenceNumber, branchId: account.branchId, description: `Opening balance ${account.name}`, createdBy, lines: [
       { accountId: account.id, accountName: account.name, accountNameAr: account.nameAr, debit: account.balance, credit: 0, memo: referenceNumber },
       { accountId: 'acc-opening-equity', accountName: 'Opening Balance Equity', accountNameAr: 'حقوق ملكية الرصيد الافتتاحي', debit: 0, credit: account.balance, memo: referenceNumber },
     ] });

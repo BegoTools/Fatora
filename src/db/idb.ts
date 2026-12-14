@@ -34,7 +34,13 @@ function openDB(): Promise<IDBDatabase> {
       };
       req.onsuccess = () => {
         clearTimeout(timeout);
-        resolve(req.result);
+        const db = req.result;
+        db.onversionchange = () => {
+          db.close();
+          dbPromise = null;
+        };
+        db.onclose = () => { dbPromise = null; };
+        resolve(db);
       };
       req.onerror = () => {
         clearTimeout(timeout);
@@ -49,7 +55,11 @@ function openDB(): Promise<IDBDatabase> {
       reject(err);
     }
   });
-  return dbPromise;
+  const opening = dbPromise;
+  void opening.catch(() => {
+    if (dbPromise === opening) dbPromise = null;
+  });
+  return opening;
 }
 
 export async function idbGet<T>(key: string, strict = false): Promise<T | null> {
@@ -114,15 +124,28 @@ export async function idbSet(key: string, value: unknown, strict = false): Promi
   return idbSetMany([[key, value]], strict);
 }
 
-export async function idbSetMany(entries: Array<[string, unknown]>, strict = false): Promise<void> {
+export async function idbSetMany(
+  entries: Array<[string, unknown]>, strict = false, stillCurrent?: () => boolean,
+): Promise<void> {
   if (entries.length === 0) return;
   try {
     const db = await openDB();
-    return new Promise((resolve, reject) => {
+    await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE, 'readwrite');
       const store = tx.objectStore(STORE);
-      for (const [key, value] of entries) {
-        store.put(value, key);
+      try {
+        // Check again inside the transaction, before IndexedDB auto-commits.
+        // A new session/edit can arrive while large recovery copies are cloned.
+        for (const [key, value] of entries) {
+          const request = store.put(value, key);
+          if (stillCurrent) request.onsuccess = () => {
+            if (!stillCurrent()) tx.abort();
+          };
+        }
+      } catch (error) {
+        tx.abort();
+        reject(error);
+        return;
       }
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);

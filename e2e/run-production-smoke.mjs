@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import puppeteer from 'puppeteer';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const dist = path.resolve(root, process.env.E2E_DIST || 'dist');
 const host = '127.0.0.1';
 const configuredPort = Number(process.env.E2E_PORT ?? 4173);
 const viteBin = path.join(root, 'node_modules', 'vite', 'bin', 'vite.js');
@@ -65,7 +66,7 @@ async function findBrowserExecutable() {
 }
 
 async function assertPublishedModuleChunks(baseUrl) {
-  const manifest = JSON.parse(await readFile(path.join(root, 'dist', '.vite', 'manifest.json'), 'utf8'));
+  const manifest = JSON.parse(await readFile(path.join(dist, '.vite', 'manifest.json'), 'utf8'));
   const expectedSources = ['src/pages/Sales.tsx', 'src/pages/Treasury.tsx', 'src/pages/Reports.tsx'];
   for (const source of expectedSources) {
     const entry = manifest[source];
@@ -79,7 +80,7 @@ async function run() {
   if (!Number.isInteger(configuredPort) || configuredPort < 1 || configuredPort > 65_535) fail('E2E_PORT must be a valid TCP port.');
   await ensureAvailablePort(configuredPort);
   const baseUrl = `http://${host}:${configuredPort}`;
-  const preview = spawn(process.execPath, [viteBin, 'preview', '--host', host, '--port', String(configuredPort), '--strictPort'], {
+  const preview = spawn(process.execPath, [viteBin, 'preview', '--outDir', dist, '--host', host, '--port', String(configuredPort), '--strictPort'], {
     cwd: root,
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
@@ -95,11 +96,17 @@ async function run() {
     const browser = await puppeteer.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
     try {
       const page = await browser.newPage();
+      await page.setRequestInterception(true);
+      page.on('request', request => {
+        const url = request.url();
+        if (url.startsWith(baseUrl + '/') || url.startsWith('data:')) void request.continue();
+        else void request.abort();
+      });
       const clientErrors = [];
       page.on('pageerror', (error) => clientErrors.push(error.message));
       const response = await page.goto(baseUrl, { waitUntil: 'networkidle0', timeout: 30_000 });
       if (!response?.ok()) fail(`application shell returned HTTP ${response?.status() ?? 'no response'}.`);
-      await page.waitForSelector('#root', { timeout: 10_000 });
+      await page.waitForSelector('#root input[type=password]', { timeout: 10_000 });
       const renderedText = await page.evaluate(() => document.body.innerText);
       if (!renderedText.trim()) fail('application shell rendered an empty document.');
       if (clientErrors.length) fail(`application shell raised: ${clientErrors.join('; ')}`);

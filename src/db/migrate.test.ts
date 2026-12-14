@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { migrate, getDefaultState } from '@/db';
+import { createSignedBackup, isCompleteStoreBackup, restoreSignedBackup } from './backup';
+import { migrate, getDefaultState, parseAndMigrateBackupState } from '@/db';
 import type { AppState } from '@/types';
 
 describe('migrate', () => {
@@ -53,5 +54,26 @@ describe('migrate', () => {
     const result = migrate(partial);
     expect(Array.isArray(result.employeeAdvances)).toBe(true);
     expect(result.employeeAdvances).toEqual([]);
+  });
+});
+
+describe('full company replacement', () => {
+  it('requires complete master data, unique IDs and intact invoice amounts', () => {
+    const state = getDefaultState();
+    expect(isCompleteStoreBackup({ items: [] })).toBe(false);
+    expect(isCompleteStoreBackup({ ...state, items: [{ id: 'a' }, { id: 'a' }] })).toBe(false);
+    expect(isCompleteStoreBackup({ ...state, salesInvoices: [{ id: 'a' }] })).toBe(false);
+    expect(isCompleteStoreBackup({ ...state, salesInvoices: undefined, sales: [], purchases: [], purchaseInvoices: undefined })).toBe(true);
+  });
+  it('round trips a complete signed store and rejects an altered payload', async () => {
+    const signed = await createSignedBackup(getDefaultState());
+    const restored = await restoreSignedBackup(signed);
+    expect(restored.ok).toBe(true);
+    if (!restored.ok) throw new Error(restored.error);
+    expect(isCompleteStoreBackup(restored.state)).toBe(true);
+    expect(parseAndMigrateBackupState(JSON.stringify(restored.state))?.company.name).toBe(restored.state.company.name);
+    const modified = JSON.parse(signed);
+    modified.state.company.name = 'Different store';
+    expect((await restoreSignedBackup(JSON.stringify(modified))).ok).toBe(false);
   });
 });

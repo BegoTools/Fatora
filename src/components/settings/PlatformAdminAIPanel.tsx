@@ -25,6 +25,9 @@ import {
   type AIGatewayProviderConfigItem,
   type AIProviderId,
 } from '@/services/ai/providers';
+import { Button } from '@/components/ui/button';
+import { StatusBadge } from '@/components/ui/StatusBadge';
+import { CodeToken } from '@/components/ui/CodeToken';
 
 export function PlatformAdminAIPanel() {
   const { t, i18n } = useTranslation();
@@ -192,15 +195,15 @@ export function PlatformAdminAIPanel() {
             <p className="text-sm text-muted-foreground mt-1">{t('settings.aiDesc')}</p>
             <p className="text-xs text-amber-600 dark:text-amber-400 mt-1">{t('settings.aiAdminOnlyHint')}</p>
           </div>
-          <button
+          <Button
             type="button"
             onClick={() => void handleSaveGlobalConfig()}
             disabled={savingConfig}
-            className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50"
+            className="gap-2"
           >
             {savingConfig ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />}
             <span>{t('settings.aiSaveConfig')}</span>
-          </button>
+          </Button>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -234,7 +237,7 @@ export function PlatformAdminAIPanel() {
                 type="text"
                 value="auto"
                 disabled
-                className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-muted/50 text-muted-foreground font-mono"
+                className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-surface-container-low text-muted-foreground font-mono"
               />
             ) : (
               <div className="flex gap-2">
@@ -326,32 +329,25 @@ export function PlatformAdminAIPanel() {
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs font-mono px-2 py-0.5 rounded bg-muted text-muted-foreground">
-                    #{idx + 1}
-                  </span>
+                  <CodeToken>#{idx + 1}</CodeToken>
                   <input
                     type="checkbox"
                     checked={enabled}
                     onChange={(e) => updateProviderField(pid, { enabled: e.target.checked })}
                     aria-label={entry.name}
+                    className="w-4 h-4 accent-primary"
                   />
                   <h4 className="text-sm font-bold text-foreground">{entry.name}</h4>
-                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-primary/10 text-primary">
-                    {isRTL ? entry.tierLabelAr : entry.tierLabel}
-                  </span>
-                  {entry.supportsVision && (
-                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-violet-500/10 text-violet-600 dark:text-violet-400">
-                      Vision
-                    </span>
-                  )}
+                  <StatusBadge tone="pending" label={isRTL ? entry.tierLabelAr : entry.tierLabel} />
+                  {entry.supportsVision && <StatusBadge tone="neutral" label="Vision" />}
                   {hasKey ? (
-                    <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-mono">
-                      <CheckCircle2 size={12} /> {secretInfo?.maskedHint || '••••'}
-                    </span>
+                    <StatusBadge
+                      tone="success"
+                      icon={<CheckCircle2 size={12} />}
+                      label={secretInfo?.maskedHint || '••••'}
+                    />
                   ) : (
-                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-muted text-muted-foreground">
-                      {isRTL ? 'بدون مفتاح' : 'No key'}
-                    </span>
+                    <StatusBadge tone="neutral" label={isRTL ? 'بدون مفتاح' : 'No key'} />
                   )}
                 </div>
 
@@ -361,35 +357,43 @@ export function PlatformAdminAIPanel() {
                       href={entry.keyUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="px-2 py-1 rounded border border-border text-xs hover:bg-accent inline-flex items-center gap-1"
+                      className="px-2.5 py-1 rounded-lg border border-border text-xs hover:bg-surface-container-low inline-flex items-center gap-1 text-foreground"
                     >
                       <ExternalLink size={12} />
                       <span>{isRTL ? 'الحصول على مفتاح' : 'Get Key'}</span>
                     </a>
                   )}
-                  <button
+                  <Button
                     type="button"
+                    variant="outline"
+                    size="icon"
+                    className="h-7 w-7"
                     onClick={() => movePriority(pid, -1)}
                     disabled={idx === 0}
-                    className="p-1.5 rounded border border-border hover:bg-accent disabled:opacity-40"
                     title={isRTL ? 'رفع الأولوية' : 'Move up'}
+                    aria-label={isRTL ? 'رفع الأولوية' : 'Move up'}
                   >
                     <ArrowUp size={13} />
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="button"
+                    variant="outline"
+                    size="icon"
+                    className="h-7 w-7"
                     onClick={() => movePriority(pid, 1)}
                     disabled={idx === fallbackOrder.length - 1}
-                    className="p-1.5 rounded border border-border hover:bg-accent disabled:opacity-40"
                     title={isRTL ? 'خفض الأولوية' : 'Move down'}
+                    aria-label={isRTL ? 'خفض الأولوية' : 'Move down'}
                   >
                     <ArrowDown size={13} />
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="button"
+                    variant="secondary"
+                    size="sm"
+                    className="h-7 px-2.5 text-xs gap-1"
                     onClick={() => void handleTestProvider(pid)}
                     disabled={!hasKey || busyProvider === `test:${pid}`}
-                    className="px-2.5 py-1 rounded bg-secondary text-secondary-foreground text-xs font-medium hover:bg-secondary/80 disabled:opacity-40 inline-flex items-center gap-1"
                   >
                     {busyProvider === `test:${pid}` ? (
                       <Loader2 size={12} className="animate-spin" />
@@ -397,7 +401,7 @@ export function PlatformAdminAIPanel() {
                       <Zap size={12} />
                     )}
                     <span>{isRTL ? 'اختبار' : 'Test'}</span>
-                  </button>
+                  </Button>
                 </div>
               </div>
 
@@ -435,32 +439,39 @@ export function PlatformAdminAIPanel() {
                         className="w-full px-3 py-1.5 border border-border rounded-lg text-xs font-mono bg-card text-foreground"
                       />
                     </div>
-                    <button
+                    <Button
                       type="button"
+                      variant="outline"
+                      size="icon"
+                      className="h-8 w-8 text-muted-foreground"
+                      aria-label={visible ? (isRTL ? 'إخفاء المفتاح' : 'Hide key') : (isRTL ? 'إظهار المفتاح' : 'Show key')}
                       onClick={() => setShowKeys((prev) => ({ ...prev, [pid]: !visible }))}
-                      className="p-1.5 border border-border rounded-lg hover:bg-accent text-muted-foreground"
                     >
                       {visible ? <EyeOff size={14} /> : <Eye size={14} />}
-                    </button>
-                    <button
+                    </Button>
+                    <Button
                       type="button"
+                      size="sm"
+                      className="h-8 px-2.5 text-xs gap-1"
                       onClick={() => void handleSaveKey(pid)}
                       disabled={!draft.trim() || busyProvider === `key:${pid}`}
-                      className="px-2.5 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-medium hover:bg-primary/90 disabled:opacity-40 inline-flex items-center gap-1"
                     >
                       <KeyRound size={12} />
                       <span>{isRTL ? 'حفظ' : 'Save'}</span>
-                    </button>
+                    </Button>
                     {hasKey && (
-                      <button
+                      <Button
                         type="button"
+                        variant="outline"
+                        size="icon"
+                        className="h-8 w-8 text-destructive hover:bg-destructive/10"
                         onClick={() => void handleClearKey(pid)}
                         disabled={busyProvider === `key:${pid}`}
-                        className="p-1.5 rounded-lg border border-border text-destructive hover:bg-destructive/10 disabled:opacity-40"
                         title={isRTL ? 'حذف المفتاح' : 'Remove key'}
+                        aria-label={isRTL ? 'حذف المفتاح' : 'Remove key'}
                       >
                         <Trash2 size={14} />
-                      </button>
+                      </Button>
                     )}
                   </div>
                 </div>

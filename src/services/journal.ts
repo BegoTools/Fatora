@@ -1,3 +1,4 @@
+import { businessDay, validDay } from './reporting';
 // ============================================================
 // Fatora ERP - المحرك المركزي للقيود اليومية الآلية M2M
 // (Central Automatic Double-Entry Journal Engine - postJournalEntry)
@@ -12,6 +13,9 @@ import { generateId } from '@/db';
 import { round2 } from './tax';
 
 export interface JournalPostingInput {
+  branchId?: string;
+  tenderIds?: string[];
+  costPending?: boolean;
   sourceType: JournalEntry['sourceType'];
   sourceId: string;
   description: string;
@@ -28,7 +32,15 @@ export function postJournalEntry(
   state: AppState,
   input: JournalPostingInput
 ): { updatedState: AppState; entry: JournalEntry } {
-  const date = input.date || new Date().toISOString().split('T')[0];
+  const branchId = input.branchId || state.activeBranchId;
+  const date = input.date || businessDay(state, undefined, branchId);
+  if (!input.sourceId?.trim() || !validDay(date)) throw new Error('Invalid journal source or date');
+  const tenderIds = input.tenderIds?.slice().sort();
+  const postingKey = JSON.stringify([input.sourceType, input.sourceId, tenderIds || []]);
+  if (state.journalEntries?.some(j => j.postingKey === postingKey ||
+    (!j.postingKey && !tenderIds && j.sourceType === input.sourceType && j.sourceId === input.sourceId))) {
+    throw new Error('Duplicate journal posting');
+  }
 
   if (!Array.isArray(input.lines) || input.lines.length < 2) {
     throw new Error('Journal Engine Error: A journal entry requires at least two lines.');
@@ -46,7 +58,7 @@ export function postJournalEntry(
     if (debit > 0 && credit > 0) {
       throw new Error(`Journal Engine Error: A single line cannot have both debit and credit (${line.accountId}).`);
     }
-    if (!line.accountId || !line.accountName) {
+    if (!line.accountId?.trim() || !line.accountName?.trim()) {
       throw new Error('Journal Engine Error: Every journal line must reference a valid account.');
     }
     return { ...line, debit, credit };
@@ -67,7 +79,10 @@ export function postJournalEntry(
 
   const entry: JournalEntry = {
     id: generateId('jv'),
-    entryNumber,
+    entryNumber, postingKey,
+    ...(branchId && { branchId }),
+    ...(tenderIds && { tenderIds }),
+    ...(input.costPending && { costPending: true }),
     sourceType: input.sourceType,
     sourceId: input.sourceId,
     date,

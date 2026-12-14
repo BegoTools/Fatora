@@ -1,10 +1,13 @@
-.font-mono {
-  font-family: ui-monospace, 'Cascadia Mono', 'Consolas', 'Courier New', monospace;
-}
-
 button:active:not(:disabled),
 [role="button"]:active {
   transform: scale(0.98);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button:active:not(:disabled),
+  [role="button"]:active {
+    transform: none;
+  }
 }
 
 @media print {

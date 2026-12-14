@@ -32,9 +32,10 @@ export function printReport(report: PrintableReport): void {
     th { background: #00355f; color: white; text-align: inherit; }
     th, td { padding: 9px; border: 1px solid #dbe3ee; }
     tr:nth-child(even) { background: #f8fafc; }
-    @page { size: A4; margin: 14mm; }
+    th, td { overflow-wrap: anywhere; }
+    ${report.columns.length > 9 ? 'table { font-size: 10px; } th, td { padding: 5px; }' : ''}
     @media print { body { padding: 0; } }
     </style></head><body><h1>${escapeHtml(report.title)}</h1>
     ${report.subtitle ? `<p>${escapeHtml(report.subtitle)}</p>` : ''}
-    <table><thead><tr>${header}</tr></thead><tbody>${body}</tbody></table></body></html>`);
+    <table><thead><tr>${header}</tr></thead><tbody>${body}</tbody></table></body></html>`, report.columns.length > 9 ? 'A4 landscape' : 'A4');
 }

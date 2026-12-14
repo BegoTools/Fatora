@@ -20,10 +20,21 @@ import type {
   Supplier,
   Transaction,
 } from '@/types';
-import { inDateRange, isPosted } from '@/services/reporting';
+import { getDocumentDate, businessDay, inDateRange, isPosted } from '@/services/reporting';
 import { generateIncomeStatement } from '@/services/financials';
 import { computeInvoiceTax, round2 } from '@/services/tax';
 import { isTreasuryAccountLocked } from '@/services/treasuryControls';
+import {
+  MAIN_WAREHOUSE_ID,
+  getActiveWarehouses,
+  getItemInTransitQuantity,
+  getItemWarehouseQuantity,
+  resolveDocumentWarehouse,
+  roundStock,
+  type StockTransfer,
+  type Warehouse,
+  type WarehouseMembership,
+} from '@/services/warehouse';
 
 const AI_ACTION_PERMISSION_MAP: Record<AIActionType, { module: PermissionModule; action: PermissionAction } | null> = {
   ADD_ITEM: { module: 'inventory', action: 'create' },
@@ -169,7 +180,44 @@ const actionHandlers: Record<
   },
 
   CREATE_PURCHASE: (data, dispatch, context) => {
-    const ctx = context as { items?: Item[]; suppliers?: Supplier[]; company?: Partial<CompanySettings> };
+    const ctx = context as {
+      items?: Item[];
+      suppliers?: Supplier[];
+      company?: Partial<CompanySettings>;
+      warehouses?: Warehouse[];
+      warehouseMemberships?: WarehouseMembership[];
+      branches?: AppState['branches'];
+      branchMemberships?: AppState['branchMemberships'];
+      activeBranchId?: string;
+      users?: AppState['users'];
+    };
+    const requestedWarehouseId = safeString(data.warehouseId, 80) || undefined;
+    const actor = (ctx as { currentUser?: AppState['users'][number]; user?: AppState['users'][number] }).currentUser
+      ?? (ctx as { user?: AppState['users'][number] }).user;
+    const activeWarehouses = getActiveWarehouses(
+      { warehouses: ctx.warehouses, activeBranchId: ctx.activeBranchId },
+      ctx.activeBranchId,
+    );
+    const resolvedWarehouseId = actor
+      ? resolveDocumentWarehouse(
+          {
+            warehouses: ctx.warehouses,
+            warehouseMemberships: ctx.warehouseMemberships,
+            branches: ctx.branches,
+            branchMemberships: ctx.branchMemberships,
+            activeBranchId: ctx.activeBranchId,
+            users: ctx.users || [],
+          },
+          requestedWarehouseId,
+          actor,
+          ctx.activeBranchId,
+        )
+      : (requestedWarehouseId
+          ? (activeWarehouses.some(w => w.id === requestedWarehouseId) ? requestedWarehouseId : null)
+          : (activeWarehouses.find(w => w.id === MAIN_WAREHOUSE_ID)?.id || activeWarehouses[0]?.id || MAIN_WAREHOUSE_ID));
+    if (!resolvedWarehouseId) {
+      return { success: false, message: 'المخزن المحدد غير صالح أو غير مصرح به لفاتورة الشراء' };
+    }
     const workingItems = [...(ctx.items || [])];
     const workingSuppliers = [...(ctx.suppliers || [])];
     const createdItems: Item[] = [];
@@ -288,6 +336,8 @@ const actionHandlers: Record<
       paymentStatus: remaining <= 0 ? 'paid' : paid > 0 ? 'partial' : 'unpaid',
       notes: safeString(data.notes, 300) || 'أُنشئت بواسطة المساعد الذكي',
       extraCharges: [],
+      warehouseId: resolvedWarehouseId,
+      ...(ctx.activeBranchId ? { branchId: ctx.activeBranchId } : {}),
       createdAt: new Date().toISOString(),
       createdBy: 'AI Assistant',
     };
@@ -297,9 +347,47 @@ const actionHandlers: Record<
   },
 
   CREATE_SALE: (data, dispatch, context) => {
-    const ctx = context as { items?: Item[]; company?: Partial<CompanySettings>; sectorProfile?: Partial<SectorProfile> };
+    const ctx = context as {
+      items?: Item[];
+      company?: Partial<CompanySettings>;
+      sectorProfile?: Partial<SectorProfile>;
+      warehouses?: Warehouse[];
+      warehouseMemberships?: WarehouseMembership[];
+      stockTransfers?: StockTransfer[];
+      branches?: AppState['branches'];
+      branchMemberships?: AppState['branchMemberships'];
+      activeBranchId?: string;
+      users?: AppState['users'];
+    };
     const workingItems = [...(ctx.items || [])];
     const allowNegativeStock = ctx.sectorProfile?.allowNegativeStock === true;
+    const requestedWarehouseId = safeString(data.warehouseId, 80) || undefined;
+    const actor = (ctx as { currentUser?: AppState['users'][number]; user?: AppState['users'][number] }).currentUser
+      ?? (ctx as { user?: AppState['users'][number] }).user;
+    const activeWarehouses = getActiveWarehouses(
+      { warehouses: ctx.warehouses, activeBranchId: ctx.activeBranchId },
+      ctx.activeBranchId,
+    );
+    const resolvedWarehouseId = actor
+      ? resolveDocumentWarehouse(
+          {
+            warehouses: ctx.warehouses,
+            warehouseMemberships: ctx.warehouseMemberships,
+            branches: ctx.branches,
+            branchMemberships: ctx.branchMemberships,
+            activeBranchId: ctx.activeBranchId,
+            users: ctx.users || [],
+          },
+          requestedWarehouseId,
+          actor,
+          ctx.activeBranchId,
+        )
+      : (requestedWarehouseId
+          ? (activeWarehouses.some(w => w.id === requestedWarehouseId) ? requestedWarehouseId : null)
+          : (activeWarehouses.find(w => w.id === MAIN_WAREHOUSE_ID)?.id || activeWarehouses[0]?.id || MAIN_WAREHOUSE_ID));
+    if (!resolvedWarehouseId) {
+      return { success: false, message: 'المخزن المحدد غير صالح أو غير مصرح به لفاتورة البيع' };
+    }
 
     const rawLines = (data.items as Record<string, unknown>[]) || [];
     if (!Array.isArray(rawLines) || rawLines.length === 0) {
@@ -321,8 +409,10 @@ const actionHandlers: Record<
       if (qty <= 0) {
         return { success: false, message: `Invalid quantity for ${item.name}` };
       }
-      const nextRequestedQty = (requestedQtyByItem.get(item.id) || 0) + qty;
-      if (!allowNegativeStock && nextRequestedQty > (Number(item.stockQuantity) || 0)) {
+      const nextRequestedQty = roundStock((requestedQtyByItem.get(item.id) || 0) + qty);
+      const inTransit = getItemInTransitQuantity({ stockTransfers: ctx.stockTransfers }, item.id);
+      const availableInWh = getItemWarehouseQuantity(item, resolvedWarehouseId, inTransit);
+      if (!allowNegativeStock && nextRequestedQty > availableInWh + 1e-6) {
         return { success: false, message: `الكمية المطلوبة غير متوفرة في المخزون للصنف: ${item.nameAr || item.name}` };
       }
       requestedQtyByItem.set(item.id, nextRequestedQty);
@@ -399,6 +489,8 @@ const actionHandlers: Record<
       paymentStatus: remaining <= 0 ? 'paid' : paid > 0 ? 'partial' : 'credit',
       notes: safeString(data.notes, 300) || 'أُنشئت بواسطة المساعد الذكي',
       extraCharges: [],
+      warehouseId: resolvedWarehouseId || MAIN_WAREHOUSE_ID,
+      ...(ctx.activeBranchId ? { branchId: ctx.activeBranchId } : {}),
       createdAt: new Date().toISOString(),
       createdBy: 'AI Assistant',
     };
@@ -409,7 +501,7 @@ const actionHandlers: Record<
 
   ADD_TRANSACTION: (data, dispatch, context) => {
     const { treasuryAccounts = [], lockedTreasuryAccounts } = context as {
-      treasuryAccounts?: { id: string; name: string; type: string; balance: number }[];
+      treasuryAccounts?: AppState['treasuryAccounts'];
       lockedTreasuryAccounts?: AppState['lockedTreasuryAccounts'];
     };
     const accountId = safeString(data.accountId, 80);
@@ -437,7 +529,7 @@ const actionHandlers: Record<
       description: safeString(data.description, 240),
       referenceNumber: `AI-${Date.now()}`,
       category: safeString(data.category, 80) || 'Other',
-      date: new Date().toISOString().split('T')[0],
+      date: businessDay(context as AppState, undefined, account.branchId),
       createdAt: new Date().toISOString(),
       createdBy: 'AI Assistant',
     };
@@ -487,9 +579,9 @@ const actionHandlers: Record<
     };
     const branchId = ctx.activeBranchId;
     const inBranch = <T extends { branchId?: string }>(row: T) =>
-      !branchId || !row.branchId || row.branchId === branchId;
+      !branchId || row.branchId === branchId;
 
-    const today = new Date().toISOString().slice(0, 10);
+    const today = businessDay(ctx as AppState);
     const monthStart = `${today.slice(0, 8)}01`;
     const from = safeString(data.from, 20) || monthStart;
     const to = safeString(data.to, 20) || today;
@@ -501,10 +593,10 @@ const actionHandlers: Record<
       : 'sales';
 
     const sales = (ctx.salesInvoices || []).filter(
-      (inv) => isPosted(inv) && inBranch(inv) && inDateRange(inv.createdAt, from, to),
+      (inv) => isPosted(inv) && inBranch(inv) && inDateRange(getDocumentDate(inv), from, to),
     );
     const purchases = (ctx.purchaseInvoices || []).filter(
-      (inv) => isPosted(inv) && inBranch(inv) && inDateRange(inv.createdAt, from, to),
+      (inv) => isPosted(inv) && inBranch(inv) && inDateRange(getDocumentDate(inv), from, to),
     );
     const items = ctx.items || [];
     const customers = (ctx.customers || []).filter(inBranch);
@@ -537,13 +629,14 @@ const actionHandlers: Record<
         returns: (ctx.returns || []).filter(inBranch),
         exchanges: (ctx.exchanges || []).filter(inBranch),
         transactions: (ctx.transactions || []).filter(inBranch),
-        fixedAssets: ctx.fixedAssets || [],
-        journalEntries: ctx.journalEntries || [],
+        fixedAssets: branchId ? [] : ctx.fixedAssets || [],
+        journalEntries: (ctx.journalEntries || []).filter(inBranch),
+        creditDebitNotes: ((context as AppState).creditDebitNotes || []).filter(inBranch),
         paymentAllocations: ctx.paymentAllocations || [],
         auditLogs: ctx.auditLogs || [],
       } as unknown as AppState;
       const stmt = generateIncomeStatement(scopedState, from, to);
-      summary = `ملخص الأرباح (${from} إلى ${to}): صافي المبيعات ${stmt.totalSalesRevenue.toLocaleString()} ${currency} | تكلفة المبيعات ${stmt.costOfGoodsSold.toLocaleString()} ${currency} | المصروفات التشغيلية ${stmt.totalOperatingExpenses.toLocaleString()} ${currency} | صافي الربح ${stmt.netProfit.toLocaleString()} ${currency}`;
+      summary = stmt.costPending ? 'الربح بانتظار التحقق من التكلفة' : `ملخص الأرباح (${from} إلى ${to}): صافي المبيعات ${stmt.totalSalesRevenue.toLocaleString()} ${currency} | تكلفة المبيعات ${stmt.costOfGoodsSold.toLocaleString()} ${currency} | المصروفات التشغيلية ${stmt.totalOperatingExpenses.toLocaleString()} ${currency} | صافي الربح ${stmt.netProfit.toLocaleString()} ${currency}`;
     }
 
     return {
@@ -582,6 +675,15 @@ export function executeAction(
   const required = AI_ACTION_PERMISSION_MAP[action.type];
   if (required && can && !can(required.module, required.action)) {
     return { success: false, message: `Forbidden: missing ${required.module}.${required.action} permission` };
+  }
+  if (action.type === 'NAVIGATE') {
+    const target = safeString(action.data?.module, 40);
+    if (!target || !ALLOWED_MODULES.has(target)) {
+      return { success: false, message: 'No valid target module specified' };
+    }
+    if (target !== 'support' && can && !can(target as PermissionModule, 'view')) {
+      return { success: false, message: `Forbidden: missing ${target}.view permission` };
+    }
   }
   const handler = actionHandlers[action.type];
   if (!handler) {

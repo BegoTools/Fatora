@@ -198,3 +198,25 @@ export async function restoreDailyBackup(name: string): Promise<{ ok: true; stat
     return { ok: false, error: 'فشلت قراءة النسخة الاحتياطية' };
   }
 }
+
+// Full company replacement must not accept a partial import as an empty store.
+// Legacy backups may use "sales" and "purchases" for the invoice arrays.
+export function isCompleteStoreBackup(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const data = value as Record<string, unknown>;
+  const sales = data.salesInvoices ?? data.sales;
+  const purchases = data.purchaseInvoices ?? data.purchases;
+  if (!data.company || !Array.isArray(data.treasuryAccounts) || !Array.isArray(sales) || !Array.isArray(purchases)) return false;
+  for (const rows of [data.items, data.customers, data.suppliers, data.transactions, data.treasuryAccounts, sales, purchases]) {
+    if (!Array.isArray(rows)) return false;
+    const ids = new Set<string>();
+    for (const row of rows) {
+      if (!row || typeof row.id !== 'string' || !row.id || ids.has(row.id)) return false;
+      ids.add(row.id);
+    }
+  }
+  for (const invoice of [...sales, ...purchases]) {
+    if (!Array.isArray(invoice.items) || !Number.isFinite(invoice.total) || !Number.isFinite(invoice.paid)) return false;
+  }
+  return true;
+}

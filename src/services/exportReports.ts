@@ -1,3 +1,4 @@
+import { getDocumentDate } from './reporting';
 // ============================================================
 // Fatora ERP — تصدير التقارير إلى Excel
 // Read-only: لا يعدّل أي بيانات في قاعدة البيانات
@@ -15,7 +16,7 @@ interface DateRange {
 
 function filterByDate<T extends { createdAt: string }>(records: T[], range: DateRange): T[] {
   return records.filter(
-    (r) => inDateRange(r.createdAt, range.from, range.to),
+    (r) => inDateRange(getDocumentDate(r), range.from, range.to),
   );
 }
 
@@ -44,7 +45,7 @@ export function exportSalesReport(
     '#': i + 1,
     'رقم الفاتورة': inv.invoiceNumber,
     'العميل': inv.customerName,
-    'التاريخ': new Date(inv.postedAt || inv.createdAt).toLocaleDateString('ar-EG'),
+    'التاريخ': getDocumentDate(inv),
     [`الإجمالي (${currencySymbol})`]: inv.total,
     [`المدفوع (${currencySymbol})`]: inv.paid,
     [`المتبقي (${currencySymbol})`]: inv.remaining,
@@ -138,7 +139,7 @@ export function exportPurchasesReport(
     '#': i + 1,
     'رقم فاتورة الشراء': inv.invoiceNumber,
     'المورد': inv.supplierName,
-    'التاريخ': new Date(inv.postedAt || inv.createdAt).toLocaleDateString('ar-EG'),
+    'التاريخ': getDocumentDate(inv),
     [`الإجمالي (${currencySymbol})`]: inv.total,
     [`المدفوع (${currencySymbol})`]: inv.paid,
     [`المتبقي (${currencySymbol})`]: inv.remaining,

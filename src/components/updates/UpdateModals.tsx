@@ -87,9 +87,9 @@ export function UpdateModals({ currentModule }: { currentModule: ModuleId }) {
   return (
     <>
       {showRecoveryBanner && (
-        <div className="mb-4 rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-950/40 dark:border-amber-800 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div className="mb-4 rounded-xl border border-amber-600/35 bg-amber-500/10 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div className="flex items-start gap-3">
-            <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+            <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
             <div>
               <p className="text-sm font-semibold text-amber-900 dark:text-amber-200">
                 {t('updates.recoveryIncompleteTitle')}
@@ -106,19 +106,19 @@ export function UpdateModals({ currentModule }: { currentModule: ModuleId }) {
           <div className="flex flex-wrap items-center gap-2">
             <button
               onClick={() => void retryUpdate()}
-              className="px-3 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-medium hover:bg-amber-700"
+              className="px-3 py-1.5 rounded-[8px] bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700"
             >
               {t('updates.retry')}
             </button>
             <button
               onClick={() => openSupportWithIncident(recoveryState.attempt.incidentRef)}
-              className="px-3 py-1.5 rounded-lg border border-amber-400 text-amber-900 dark:text-amber-200 text-xs font-medium hover:bg-amber-100 dark:hover:bg-amber-900/40"
+              className="px-3 py-1.5 rounded-[8px] border border-amber-600/40 text-amber-900 dark:text-amber-200 text-xs font-medium hover:bg-amber-500/15"
             >
               {t('updates.contactSupport')}
             </button>
             <button
               onClick={() => void dismissRecoveryBanner()}
-              className="px-2.5 py-1.5 rounded-lg text-xs text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/40"
+              className="px-2.5 py-1.5 rounded-[8px] text-xs text-amber-800 dark:text-amber-300 hover:bg-amber-500/15"
             >
               {t('updates.dismiss')}
             </button>
@@ -127,7 +127,7 @@ export function UpdateModals({ currentModule }: { currentModule: ModuleId }) {
       )}
 
       {showGraceBanner && (
-        <div className="mb-4 rounded-xl border border-primary/30 bg-primary/5 p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+        <div className="mb-4 rounded-xl border border-primary/30 bg-primary/8 p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
           <div className="flex items-center gap-2 text-xs text-foreground">
             <ShieldAlert className="w-4 h-4 text-primary shrink-0" />
             <span>
@@ -140,13 +140,13 @@ export function UpdateModals({ currentModule }: { currentModule: ModuleId }) {
           <div className="flex items-center gap-2">
             <button
               onClick={openWhatsNew}
-              className="px-2.5 py-1 rounded-md border border-border text-xs hover:bg-accent"
+              className="px-2.5 py-1 rounded-[8px] border border-border bg-card text-xs hover:bg-surface-container-low"
             >
               {t('updates.whatsNew')}
             </button>
             <button
               onClick={() => void requestUpdateInstall()}
-              className="px-3 py-1 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary/90"
+              className="px-3 py-1 rounded-[8px] bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary-hover"
             >
               {t('updates.updateNow')}
             </button>
@@ -155,24 +155,24 @@ export function UpdateModals({ currentModule }: { currentModule: ModuleId }) {
       )}
 
       {showWhatsNewOrMandatory && availableRelease && localizedNotes && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-black/50">
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
           <div className="bg-card rounded-xl shadow-xl border border-border w-full max-w-lg overflow-hidden">
-            <div className={`p-5 border-b border-border flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
-              <div className="flex items-center gap-2">
+            <div className="p-5 border-b border-border flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
                 {mandatoryBlocked ? (
                   <ShieldAlert className="w-5 h-5 text-destructive" />
                 ) : (
                   <Download className="w-5 h-5 text-primary" />
                 )}
                 <div>
-                  <h3 className="text-base font-bold text-foreground">
+                  <h3 className="font-headline text-base font-bold text-foreground">
                     {mandatoryBlocked ? t('updates.mandatoryTitle') : localizedNotes.title}
                   </h3>
-                  <p className="text-xs text-muted-foreground font-mono">v{availableRelease.version}</p>
+                  <p className="text-xs text-muted-foreground font-mono" dir="ltr">v{availableRelease.version}</p>
                 </div>
               </div>
               {!mandatoryBlocked && (
-                <button onClick={closeWhatsNew} className="p-1.5 rounded hover:bg-accent text-muted-foreground">
+                <button aria-label={isRTL ? 'إغلاق' : 'Close'} onClick={closeWhatsNew} className="p-1.5 rounded-[8px] hover:bg-surface-container-low text-muted-foreground">
                   <X size={18} />
                 </button>
               )}
@@ -215,24 +215,24 @@ export function UpdateModals({ currentModule }: { currentModule: ModuleId }) {
               )}
             </div>
 
-            <div className={`p-4 border-t border-border flex flex-wrap items-center justify-end gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+            <div className="p-4 border-t border-border flex flex-wrap items-center justify-end gap-2">
               <button
                 onClick={() => openSupportWithIncident(activeIncidentRef)}
-                className="px-3 py-2 rounded-lg border border-border text-xs font-medium text-muted-foreground hover:bg-accent flex items-center gap-1.5"
+                className="h-9 px-3 rounded-[10px] border border-border text-xs font-medium text-muted-foreground hover:bg-surface-container-low flex items-center gap-1.5"
               >
                 <LifeBuoy size={14} /> {t('updates.contactSupport')}
               </button>
               {!mandatoryBlocked && (
                 <button
                   onClick={snoozeUpdate}
-                  className="px-4 py-2 rounded-lg border border-border text-sm text-muted-foreground hover:bg-accent"
+                  className="h-9 px-4 rounded-[10px] border border-border text-sm text-muted-foreground hover:bg-surface-container-low"
                 >
                   {t('updates.later')}
                 </button>
               )}
               <button
                 onClick={() => void requestUpdateInstall()}
-                className="px-4 py-2 rounded-lg bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 flex items-center gap-1.5"
+                className="h-9 px-4 rounded-[10px] bg-primary text-primary-foreground text-sm font-semibold hover:bg-primary-hover flex items-center gap-1.5"
               >
                 <Download size={16} /> {t('updates.updateNow')}
               </button>
@@ -242,25 +242,25 @@ export function UpdateModals({ currentModule }: { currentModule: ModuleId }) {
       )}
 
       {status === 'confirm_work' && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-[75] flex items-center justify-center p-4 bg-black/50">
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-[75] flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
           <div className="bg-card rounded-xl shadow-xl border border-border w-full max-w-md p-6 space-y-4">
             <div className="flex items-start gap-3">
               <AlertTriangle className="w-6 h-6 text-amber-500 shrink-0 mt-0.5" />
               <div>
-                <h3 className="text-base font-bold text-foreground">{t('updates.openWorkTitle')}</h3>
+                <h3 className="font-headline text-base font-bold text-foreground">{t('updates.openWorkTitle')}</h3>
                 <p className="text-sm text-muted-foreground mt-1">{t('updates.openWorkDesc')}</p>
               </div>
             </div>
-            <div className={`flex flex-wrap justify-end gap-2 pt-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+            <div className="flex flex-wrap justify-end gap-2 pt-2">
               <button
                 onClick={cancelWorkPrompt}
-                className="px-4 py-2 rounded-lg border border-border text-sm text-foreground hover:bg-accent"
+                className="h-10 px-4 rounded-[10px] border border-border text-sm text-foreground hover:bg-surface-container-low"
               >
                 {t('updates.finishInvoiceBtn')}
               </button>
               <button
                 onClick={() => void confirmSaveDraftAndUpdate()}
-                className="px-4 py-2 rounded-lg bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90"
+                className="h-10 px-4 rounded-[10px] bg-primary text-primary-foreground text-sm font-semibold hover:bg-primary-hover"
               >
                 {t('updates.saveDraftAndUpdateBtn')}
               </button>
@@ -270,14 +270,14 @@ export function UpdateModals({ currentModule }: { currentModule: ModuleId }) {
       )}
 
       {showProgressOrError && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-[75] flex items-center justify-center p-4 bg-black/50">
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-[75] flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
           <div className="bg-card rounded-xl shadow-xl border border-border w-full max-w-md p-6 space-y-4">
             {status === 'error' ? (
               <>
                 <div className="flex items-start gap-3">
                   <ShieldAlert className="w-6 h-6 text-destructive shrink-0 mt-0.5" />
                   <div className="space-y-1">
-                    <h3 className="text-base font-bold text-destructive">{t('updates.failedTitle')}</h3>
+                    <h3 className="font-headline text-base font-bold text-destructive">{t('updates.failedTitle')}</h3>
                     <p className="text-sm text-foreground">{resolveUpdateErrorText(t, lastErrorCode)}</p>
                     {activeIncidentRef && (
                       <p className="text-xs text-muted-foreground font-mono">
@@ -286,24 +286,24 @@ export function UpdateModals({ currentModule }: { currentModule: ModuleId }) {
                     )}
                   </div>
                 </div>
-                <div className={`flex flex-wrap justify-end gap-2 pt-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+                <div className="flex flex-wrap justify-end gap-2 pt-2">
                   <button
                     onClick={() => openSupportWithIncident(activeIncidentRef)}
-                    className="px-3 py-2 rounded-lg border border-border text-xs font-medium text-foreground hover:bg-accent flex items-center gap-1.5"
+                    className="h-9 px-3 rounded-[10px] border border-border text-xs font-medium text-foreground hover:bg-surface-container-low flex items-center gap-1.5"
                   >
                     <LifeBuoy size={14} /> {t('updates.contactSupport')}
                   </button>
                   {!mandatoryBlocked && (
                     <button
                       onClick={cancelWorkPrompt}
-                      className="px-4 py-2 rounded-lg border border-border text-sm text-muted-foreground hover:bg-accent"
+                      className="h-9 px-4 rounded-[10px] border border-border text-sm text-muted-foreground hover:bg-surface-container-low"
                     >
                       {t('updates.later')}
                     </button>
                   )}
                   <button
                     onClick={() => void retryUpdate()}
-                    className="px-4 py-2 rounded-lg bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 flex items-center gap-1.5"
+                    className="h-9 px-4 rounded-[10px] bg-primary text-primary-foreground text-sm font-semibold hover:bg-primary-hover flex items-center gap-1.5"
                   >
                     <RefreshCw size={15} /> {t('updates.retry')}
                   </button>

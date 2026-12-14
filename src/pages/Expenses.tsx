@@ -9,15 +9,21 @@ import { generateId } from '@/db';
 import type { Transaction } from '@/types';
 import { isOperatingExpenseTransaction } from '@/services/financials';
 import { isTreasuryAccountLocked } from '@/services/treasuryControls';
-import { toLocalDateKey } from '@/services/reporting';
+import { businessDay } from '@/services/reporting';
 import { round2 } from '@/lib/money';
+import { PageHeader } from '@/components/ui/PageHeader';
+import { StatCard } from '@/components/ui/StatCard';
+import { StatusBadge } from '@/components/ui/StatusBadge';
+import { StateFeedback } from '@/components/ui/StateFeedback';
+import { Button } from '@/components/ui/button';
+import { ModalShell } from '@/components/ui/ModalShell';
 
 const EXPENSE_CATEGORIES = [
   'office', 'utilities', 'salaries', 'rent', 'supplies', 'marketing', 'maintenance', 'other',
 ];
 
 export function Expenses() {
-  const { state, dispatch } = useApp();
+  const { state, tryCommit } = useApp();
   const { can, user } = useAuth();
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
@@ -29,7 +35,7 @@ export function Expenses() {
   const [showModal, setShowModal] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState({
-    amount: '', category: 'office', description: '', date: toLocalDateKey(),
+    amount: '', category: 'office', description: '', date: businessDay(state.data),
     accountId: state.data.treasuryAccounts.find(a => a.isActive && !isTreasuryAccountLocked(state.data, a.id))?.id || '',
   });
 
@@ -46,12 +52,12 @@ export function Expenses() {
 
   const expenses = useMemo(
     () => state.data.transactions
-      .filter(tr => (!activeBranchId || !tr.branchId || tr.branchId === activeBranchId) && isOperatingExpenseTransaction(state.data, tr))
+      .filter(tr => (!activeBranchId || tr.branchId === activeBranchId) && isOperatingExpenseTransaction(state.data, tr))
       .sort((a, b) => (a.date < b.date ? 1 : -1)),
     [state.data, activeBranchId],
   );
 
-  const todayKey = toLocalDateKey();
+  const todayKey = businessDay(state.data);
   const monthKey = todayKey.slice(0, 7);
 
   const filtered = useMemo(() => expenses.filter(tr => {
@@ -83,7 +89,7 @@ export function Expenses() {
   const openNew = () => {
     setEditingId(null);
     setForm({
-      amount: '', category: 'office', description: '', date: toLocalDateKey(),
+      amount: '', category: 'office', description: '', date: businessDay(state.data),
       accountId: selectableAccounts[0]?.id || '',
     });
     setShowModal(true);
@@ -104,7 +110,7 @@ export function Expenses() {
       toast.error(isRTL ? 'رصيد الخزينة أو الحساب غير كافٍ لصرف هذا المصروف.' : 'Insufficient account balance for this expense.');
       return;
     }
-    const txDate = (form.date || toLocalDateKey()).slice(0, 10);
+    const txDate = (form.date || businessDay(state.data)).slice(0, 10);
     const newTr: Transaction = {
       id: editingId || generateId('tr'),
       accountId: account.id,
@@ -120,9 +126,9 @@ export function Expenses() {
       ...(activeBranchId ? { branchId: activeBranchId } : {}),
     };
     if (editingId) {
-      dispatch({ type: 'UPDATE_TRANSACTION', payload: newTr });
+      if (!tryCommit({ type: 'UPDATE_TRANSACTION', payload: newTr })) return;
     } else {
-      dispatch({ type: 'ADD_TRANSACTION', payload: newTr });
+      if (!tryCommit({ type: 'ADD_TRANSACTION', payload: newTr })) return;
     }
     toast.success(t('notifications.saved'));
     setShowModal(false);
@@ -134,57 +140,66 @@ export function Expenses() {
       return;
     }
     if (!window.confirm(t('expenses.confirmDelete'))) return;
-    dispatch({ type: 'DELETE_TRANSACTION', payload: tr.id });
+    if (!tryCommit({ type: 'DELETE_TRANSACTION', payload: tr.id })) return;
     toast.success(isRTL ? 'تم حذف المصروف.' : 'Expense deleted.');
   };
 
-  const accountName = (id: string) => state.data.treasuryAccounts.find(a => a.id === id)?.name || '—';
-
-  const StatCard = ({ label, value, icon, accent }: { label: string; value: string; icon: React.ReactNode; accent: string }) => (
-    <div className="bg-card rounded-xl shadow-sm border border-border p-5 flex items-center justify-between">
-      <div>
-        <p className="text-xs text-muted-foreground mb-1">{label}</p>
-        <h4 className="text-xl font-bold font-numeric text-foreground">{value}</h4>
-      </div>
-      <span className={`text-3xl opacity-20 ${accent}`}>{icon}</span>
-    </div>
-  );
+  const accountName = (id: string) => {
+    const acc = state.data.treasuryAccounts.find(a => a.id === id);
+    if (!acc) return '—';
+    return isRTL ? (acc.nameAr || acc.name) : acc.name;
+  };
 
   return (
     <div className="space-y-6">
-      <div className={`flex items-center justify-between gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
-        <div>
-          <h3 className="text-xl font-bold text-primary">{t('expenses.title')}</h3>
-          <p className="text-sm text-muted-foreground">{t('expenses.subtitle')}</p>
-        </div>
-        {can('expenses', 'create') && (
-          <button onClick={openNew} className="flex items-center gap-2 bg-success text-success-foreground px-4 py-2.5 rounded-lg hover:brightness-110 transition-all font-medium text-sm">
-            <Plus size={16} /> {t('expenses.newExpense')}
-          </button>
-        )}
-      </div>
+      <PageHeader
+        title={t('expenses.title')}
+        subtitle={t('expenses.subtitle')}
+        actions={
+          can('expenses', 'create') ? (
+            <Button size="sm" onClick={openNew} className="gap-1.5">
+              <Plus size={16} />
+              <span>{t('expenses.newExpense')}</span>
+            </Button>
+          ) : undefined
+        }
+      />
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <StatCard label={t('expenses.periodTotal')} value={formatCurrency(totalFiltered)} icon={<Wallet />} accent="text-primary" />
-        <StatCard label={t('expenses.monthTotal')} value={formatCurrency(totalMonth)} icon={<TrendingDown />} accent="text-destructive" />
-        <StatCard label={t('expenses.topCategory')} value={translateCategory(topCategory)} icon={<Receipt />} accent="text-secondary" />
+        <StatCard
+          title={t('expenses.periodTotal')}
+          value={<bdi dir="ltr" className="bidi-isolate font-mono">{formatCurrency(totalFiltered)}</bdi>}
+          icon={<Wallet size={18} />}
+          iconTone="primary"
+        />
+        <StatCard
+          title={t('expenses.monthTotal')}
+          value={<bdi dir="ltr" className="bidi-isolate font-mono">{formatCurrency(totalMonth)}</bdi>}
+          icon={<TrendingDown size={18} />}
+          iconTone="error"
+        />
+        <StatCard
+          title={t('expenses.topCategory')}
+          value={translateCategory(topCategory)}
+          icon={<Receipt size={18} />}
+          iconTone="neutral"
+        />
       </div>
 
       <div className="bg-card rounded-xl shadow-sm border border-border p-4 flex flex-wrap items-center gap-3">
         <div className="relative flex-1 min-w-[240px]">
-          <Search size={16} className="absolute top-1/2 -translate-y-1/2 text-muted-foreground" style={{ [isRTL ? 'right' : 'left']: '0.75rem' }} />
+          <Search size={16} className="absolute start-3 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none" />
           <input
             value={searchQuery}
             onChange={e => setSearchQuery(e.target.value)}
             placeholder={t('common.search')}
-            className="w-full py-2.5 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary bg-background"
-            style={{ [isRTL ? 'paddingRight' : 'paddingLeft']: '2.25rem' }}
+            className="w-full py-2 ps-9 pe-3 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/30 bg-card text-foreground"
           />
         </div>
         <select
           value={categoryFilter}
           onChange={e => setCategoryFilter(e.target.value)}
-          className="border border-border rounded-lg py-2.5 px-3 bg-background text-sm focus:ring-2 focus:ring-primary"
+          className="border border-border rounded-lg py-2 px-3 bg-card text-foreground text-sm focus:outline-none focus:ring-2 focus:ring-primary/30"
         >
           <option value="all">{t('common.all')} {t('expenses.category')}</option>
           {EXPENSE_CATEGORIES.map(c => <option key={c} value={c}>{t(`expenses.cat.${c}`)}</option>)}
@@ -192,7 +207,7 @@ export function Expenses() {
         <select
           value={period}
           onChange={e => setPeriod(e.target.value as 'all' | 'month' | 'today')}
-          className="border border-border rounded-lg py-2.5 px-3 bg-background text-sm focus:ring-2 focus:ring-primary"
+          className="border border-border rounded-lg py-2 px-3 bg-card text-foreground text-sm focus:outline-none focus:ring-2 focus:ring-primary/30"
         >
           <option value="all">{t('common.all')}</option>
           <option value="month">{t('expenses.thisMonth')}</option>
@@ -201,104 +216,159 @@ export function Expenses() {
       </div>
 
       <div className="bg-card rounded-xl shadow-sm border border-border overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="bg-surface-container-low text-on-surface">
-              <tr>
-                <th className={`px-4 py-3 text-xs font-semibold ${isRTL ? 'text-right' : 'text-left'}`}>{t('expenses.date')}</th>
-                <th className={`px-4 py-3 text-xs font-semibold ${isRTL ? 'text-right' : 'text-left'}`}>{t('expenses.category')}</th>
-                <th className={`px-4 py-3 text-xs font-semibold ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.description')}</th>
-                <th className={`px-4 py-3 text-xs font-semibold ${isRTL ? 'text-right' : 'text-left'}`}>{t('expenses.account')}</th>
-                <th className={`px-4 py-3 text-xs font-semibold ${isRTL ? 'text-left' : 'text-right'}`}>{t('expenses.amount')}</th>
-                {can('expenses', 'delete') && <th className="px-4 py-3 text-center text-xs font-semibold">{t('common.actions')}</th>}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border">
-              {filtered.length === 0 && (
-                <tr><td colSpan={can('expenses', 'delete') ? 6 : 5} className="px-4 py-10 text-center text-muted-foreground">{t('expenses.empty')}</td></tr>
-              )}
-              {filtered.map(tr => (
-                <tr key={tr.id} className="hover:bg-accent/40 transition-colors">
-                  <td className="px-4 py-3 font-numeric text-muted-foreground whitespace-nowrap">{new Date(tr.date).toLocaleDateString(isRTL ? 'ar-EG' : 'en-US')}</td>
-                  <td className="px-4 py-3">
-                    <span className="bg-secondary-container text-on-secondary-container px-3 py-1 rounded-full text-xs font-medium">
-                      {translateCategory(tr.category)}
-                    </span>
-                  </td>
-                  <td className="px-4 py-3 text-foreground">{tr.description || '—'}</td>
-                  <td className="px-4 py-3 text-muted-foreground">{accountName(tr.accountId)}</td>
-                  <td className={`px-4 py-3 font-numeric font-semibold text-destructive ${isRTL ? 'text-left' : 'text-right'}`}>{formatCurrency(tr.amount)}</td>
-                  {can('expenses', 'delete') && (
-                    <td className="px-4 py-3 text-center">
-                      {isManagedFinancialTransaction(state.data, tr) ? (
-                        <span
-                          className="inline-flex p-1.5 text-muted-foreground/60 cursor-not-allowed"
-                          title={isRTL ? 'قيد نظامي مُدار لا يمكن حذفه من المصروفات' : 'System-managed entry cannot be deleted here'}
-                        >
-                          <Lock size={15} />
-                        </span>
-                      ) : (
-                        <button onClick={() => handleDelete(tr)} className="p-1.5 text-destructive hover:bg-error-container rounded transition-colors" title={t('common.delete')}>
-                          <Trash2 size={18} />
-                        </button>
-                      )}
-                    </td>
-                  )}
+        {filtered.length === 0 ? (
+          <StateFeedback
+            state={searchQuery.trim() || categoryFilter !== 'all' ? 'no-results' : 'empty'}
+            title={t('expenses.empty')}
+            actionLabel={
+              searchQuery.trim() || categoryFilter !== 'all'
+                ? isRTL
+                  ? 'مسح التصفية'
+                  : 'Clear filters'
+                : can('expenses', 'create')
+                  ? t('expenses.newExpense')
+                  : undefined
+            }
+            onAction={
+              searchQuery.trim() || categoryFilter !== 'all'
+                ? () => {
+                    setSearchQuery('');
+                    setCategoryFilter('all');
+                  }
+                : can('expenses', 'create')
+                  ? openNew
+                  : undefined
+            }
+          />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="bg-surface-container-low border-b border-border">
+                <tr>
+                  <th className="px-4 py-3 text-xs font-semibold text-muted-foreground uppercase text-start">{t('expenses.date')}</th>
+                  <th className="px-4 py-3 text-xs font-semibold text-muted-foreground uppercase text-start">{t('expenses.category')}</th>
+                  <th className="px-4 py-3 text-xs font-semibold text-muted-foreground uppercase text-start">{t('common.description')}</th>
+                  <th className="px-4 py-3 text-xs font-semibold text-muted-foreground uppercase text-start">{t('expenses.account')}</th>
+                  <th className="px-4 py-3 text-xs font-semibold text-muted-foreground uppercase text-end">{t('expenses.amount')}</th>
+                  {can('expenses', 'delete') && <th className="px-4 py-3 text-center text-xs font-semibold text-muted-foreground uppercase">{t('common.actions')}</th>}
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {filtered.map(tr => (
+                  <tr key={tr.id} className="hover:bg-surface-container-low transition-colors">
+                    <td className="px-4 py-3 font-mono text-xs text-muted-foreground whitespace-nowrap">
+                      <bdi dir="ltr" className="bidi-isolate">{new Date(tr.date).toLocaleDateString(isRTL ? 'ar-EG' : 'en-US')}</bdi>
+                    </td>
+                    <td className="px-4 py-3">
+                      <StatusBadge tone="neutral" label={translateCategory(tr.category)} />
+                    </td>
+                    <td className="px-4 py-3 text-foreground">{tr.description || '—'}</td>
+                    <td className="px-4 py-3 text-muted-foreground">{accountName(tr.accountId)}</td>
+                    <td className="px-4 py-3 font-mono font-semibold text-destructive text-end">
+                      <bdi dir="ltr" className="bidi-isolate">{formatCurrency(tr.amount)}</bdi>
+                    </td>
+                    {can('expenses', 'delete') && (
+                      <td className="px-4 py-3 text-center">
+                        {isManagedFinancialTransaction(state.data, tr) ? (
+                          <span
+                            className="inline-flex p-1.5 text-muted-foreground/60 cursor-not-allowed"
+                            title={isRTL ? 'قيد نظامي مُدار لا يمكن حذفه من المصروفات' : 'System-managed entry cannot be deleted here'}
+                          >
+                            <Lock size={15} />
+                          </span>
+                        ) : (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-8 w-8 text-destructive hover:bg-destructive/10"
+                            onClick={() => handleDelete(tr)}
+                            title={t('common.delete')}
+                            aria-label={t('common.delete')}
+                          >
+                            <Trash2 size={16} />
+                          </Button>
+                        )}
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       {showModal && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
-          <div className="bg-card rounded-xl shadow-xl w-full max-w-md p-6">
-            <h3 className="text-lg font-bold text-foreground mb-4">{editingId ? t('expenses.editExpense') : t('expenses.newExpense')}</h3>
-            <div className="space-y-4">
-              <div>
-                <label className="block text-xs text-muted-foreground mb-1">{t('expenses.amount')}</label>
-                <input
-                  type="number" min="0" step="0.01" value={form.amount} onChange={e => setForm({ ...form, amount: e.target.value })}
-                  className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary bg-background font-numeric"
-                  placeholder="0.00"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-muted-foreground mb-1">{t('expenses.category')}</label>
-                <select value={form.category} onChange={e => setForm({ ...form, category: e.target.value })}
-                  className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary bg-background">
-                  {EXPENSE_CATEGORIES.map(c => <option key={c} value={c}>{t(`expenses.cat.${c}`)}</option>)}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs text-muted-foreground mb-1">{t('expenses.account')}</label>
-                <select value={form.accountId} onChange={e => setForm({ ...form, accountId: e.target.value })}
-                  className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary bg-background">
-                  {selectableAccounts.map(a => <option key={a.id} value={a.id}>{isRTL ? a.nameAr : a.name} ({formatCurrency(a.balance)})</option>)}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs text-muted-foreground mb-1">{t('expenses.date')}</label>
-                <input type="date" value={form.date} onChange={e => setForm({ ...form, date: e.target.value })}
-                  className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary bg-background" />
-              </div>
-              <div>
-                <label className="block text-xs text-muted-foreground mb-1">{t('common.description')}</label>
-                <textarea value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} rows={2}
-                  className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary bg-background" />
-              </div>
-            </div>
-            <div className="flex gap-2 mt-6">
-              <button onClick={handleSave} className="flex-1 py-2 bg-success text-success-foreground rounded-lg text-sm font-medium hover:brightness-110 transition-all">
-                {t('common.save')}
-              </button>
-              <button onClick={() => setShowModal(false)} className="flex-1 py-2 border border-border rounded-lg text-sm text-muted-foreground hover:bg-accent">
+        <ModalShell
+          open
+          onClose={() => setShowModal(false)}
+          size="md"
+          title={editingId ? t('expenses.editExpense') : t('expenses.newExpense')}
+          icon={<Receipt size={18} className="text-primary" />}
+          footer={
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" onClick={() => setShowModal(false)}>
                 {t('common.cancel')}
-              </button>
+              </Button>
+              <Button onClick={handleSave}>
+                {t('common.save')}
+              </Button>
+            </div>
+          }
+        >
+          <div className="space-y-4">
+            <div>
+              <label className="block text-xs font-medium text-muted-foreground mb-1">{t('expenses.amount')}</label>
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                value={form.amount}
+                onChange={e => setForm({ ...form, amount: e.target.value })}
+                className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/30 bg-card text-foreground font-mono"
+                placeholder="0.00"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-muted-foreground mb-1">{t('expenses.category')}</label>
+              <select
+                value={form.category}
+                onChange={e => setForm({ ...form, category: e.target.value })}
+                className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/30 bg-card text-foreground"
+              >
+                {EXPENSE_CATEGORIES.map(c => <option key={c} value={c}>{t(`expenses.cat.${c}`)}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-muted-foreground mb-1">{t('expenses.account')}</label>
+              <select
+                value={form.accountId}
+                onChange={e => setForm({ ...form, accountId: e.target.value })}
+                className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/30 bg-card text-foreground"
+              >
+                {selectableAccounts.map(a => <option key={a.id} value={a.id}>{isRTL ? a.nameAr : a.name} ({formatCurrency(a.balance)})</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-muted-foreground mb-1">{t('expenses.date')}</label>
+              <input
+                type="date"
+                value={form.date}
+                onChange={e => setForm({ ...form, date: e.target.value })}
+                className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/30 bg-card text-foreground font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-muted-foreground mb-1">{t('common.description')}</label>
+              <textarea
+                value={form.description}
+                onChange={e => setForm({ ...form, description: e.target.value })}
+                rows={2}
+                className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/30 bg-card text-foreground"
+              />
             </div>
           </div>
-        </div>
+        </ModalShell>
       )}
     </div>
   );

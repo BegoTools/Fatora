@@ -6,6 +6,7 @@ import { recalcCustomerBalances } from '@/context/AppContext';
 import { buildCustomerStatement } from './customerStatement';
 import { formatChartAmount, inDateRange } from './reporting';
 import { exportSalesReport, exportTableReport } from './exportReports';
+import { dailyNetSales, salesSeries } from './dashboard';
 import { saveFile } from './saveFile';
 
 vi.mock('./saveFile', () => ({ saveFile: vi.fn().mockResolvedValue(true) }));
@@ -57,5 +58,27 @@ describe('statement and report regressions', () => {
     await exportTableReport({ title: 'Payroll', columns: ['Employee', 'Net salary'], rows: [['Test employee', 1500]] }, 'hr.xlsx');
     const wb = XLSX.read(await vi.mocked(saveFile).mock.calls[0][0].arrayBuffer());
     expect(XLSX.utils.sheet_to_json(wb.Sheets.Report, { header: 1 })).toContainEqual(['Test employee', 1500]);
+  });
+});
+
+describe('operational dashboard', () => {
+  it('nets scoped documents without substituting journal amounts from other branches', () => {
+    const data = getDefaultState();
+    data.salesInvoices = [sale(1000, 0, 'draft'), { ...sale(114, 114), taxAmount: 14 },
+      { ...sale(25, 25, 'reversed'), reversedAt: '2026-09-28' }];
+    data.journalEntries = [{ date: '2026-09-27', lines: [{ accountId: 'acc-sales-revenue', credit: 5000 }] } as any];
+    const daily = dailyNetSales(data);
+    expect(daily.get('2026-09-27')).toBe(125);
+    expect(daily.get('2026-09-28')).toBe(-25);
+  });
+  it('includes today in the trailing four weeks and excludes day 29', () => {
+    const daily = new Map([['2026-03-03', 900], ['2026-03-04', 2], ['2026-03-31', 5]]);
+    const series = salesSeries(daily, 'month', new Date(2026, 2, 31), 'en');
+    expect(series.map(row => row.sales)).toEqual([2, 0, 0, 5]);
+  });
+  it('retains February and twelve distinct months on March 31', () => {
+    const series = salesSeries(new Map(), 'year', new Date(2024, 2, 31), 'ar-EG');
+    expect(new Set(series.map(row => row.from)).size).toBe(12);
+    expect(series[10].to).toBe('2024-02-29');
   });
 });

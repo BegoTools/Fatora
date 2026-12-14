@@ -2,86 +2,198 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import i18n from '@/i18n';
 
+export interface PrintDocumentOptions {
+  /** Optional direct offline PDF export callback rendered as a toolbar button. */
+  onSavePdf?: () => Promise<void>;
+  /** Called after the print preview dialog closes and focus is restored. */
+  onClose?: () => void;
+  /** Called if the underlying printer / webview print call rejects or throws. */
+  onPrintError?: (error: unknown) => void;
+}
+
 let closePreview: (() => void) | undefined;
 
 /** Print the main webview: popup windows and hidden frame printing are unreliable on desktop. */
-export function printDocument(html: string): void {
+export function printDocument(
+  html: string,
+  pageSize?: 'A4' | 'A4 landscape',
+  options?: PrintDocumentOptions,
+): { close: () => void } {
   closePreview?.();
   const parsed = new DOMParser().parseFromString(html, 'text/html');
   parsed.querySelectorAll('script,iframe,object,embed,link,base,meta').forEach(node => node.remove());
   parsed.querySelectorAll('*').forEach(node => {
     Array.from(node.attributes).forEach(attribute => {
-      if (attribute.name.startsWith('on') || /^(?:javascript|vbscript):/i.test(attribute.value.trim())) node.removeAttribute(attribute.name);
+      if (attribute.name.startsWith('on') || /^(?:javascript|vbscript):/i.test(attribute.value.trim())) {
+        node.removeAttribute(attribute.name);
+      }
     });
   });
+
   const arabic = i18n.language.startsWith('ar');
   const previousTitle = document.title;
-  const previousFocus = document.activeElement as HTMLElement | null;
+  const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
   const host = document.createElement('div');
   host.id = 'document-print-preview';
   host.setAttribute('role', 'dialog');
   host.setAttribute('aria-modal', 'true');
   host.setAttribute('aria-label', arabic ? 'معاينة الطباعة' : 'Print preview');
+
   const shadow = host.attachShadow({ mode: 'open' });
   const layout = document.createElement('style');
-  layout.textContent = `:host{position:fixed;inset:0;z-index:2147483647;display:block;background:#e8edf2;color:#172033;overflow:auto;font:14px Arial,sans-serif}
-    .toolbar{position:sticky;top:0;background:white;padding:16px;display:flex;align-items:center;gap:14px;z-index:1;border-bottom:1px solid #ddd}
-    button{padding:10px 18px;cursor:pointer;border:1px solid #00355f;border-radius:6px;background:#00355f;color:white;font:inherit}button:disabled{opacity:.5}
-    .paper{background:white;margin:20px auto;padding:24px;max-width:1100px;min-height:70vh}
-    @media print{:host{position:static!important;overflow:visible!important;background:white}.toolbar{display:none!important}.paper{margin:0;padding:0;max-width:none;min-height:0}}`;
+  layout.textContent = `:host{position:fixed;inset:0;z-index:2147483647;display:block;background:#eef1f6;color:#191B21;overflow:auto;font:14px "IBM Plex Sans Arabic",Arial,sans-serif}
+    .toolbar{position:sticky;top:0;background:#ffffff;padding:12px 18px;display:flex;align-items:center;flex-wrap:wrap;gap:10px;z-index:2;border-bottom:1px solid #C3C6D4;box-shadow:0 1px 3px rgba(0,0,0,.06)}
+    button{padding:9px 16px;cursor:pointer;border:1px solid #00377D;border-radius:8px;background:#00377D;color:#ffffff;font:600 13px "IBM Plex Sans Arabic",Arial,sans-serif;transition:opacity 120ms ease}
+    button:hover:not(:disabled){opacity:.92}
+    button:focus-visible{outline:2px solid #0A4DA6;outline-offset:2px}
+    button.secondary{background:#ffffff;color:#191B21;border-color:#C3C6D4}
+    button.secondary:hover:not(:disabled){background:#F3F3FB;opacity:1}
+    button:disabled{opacity:.5;cursor:not-allowed}
+    .hint{color:#434752;font-size:12.5px}
+    .hint.error{color:#BA1A1A;font-weight:600}
+    .paper{background:transparent;margin:20px auto;padding:0 16px 24px;max-width:960px;min-height:70vh}
+    @media print{:host{position:static!important;overflow:visible!important;background:#ffffff}.toolbar{display:none!important}.paper{margin:0;padding:0;max-width:none;min-height:0}}`;
+
   const toolbar = document.createElement('div');
   toolbar.className = 'toolbar';
   toolbar.dir = arabic ? 'rtl' : 'ltr';
-  const print = document.createElement('button');
-  print.textContent = arabic ? 'طباعة / حفظ PDF' : 'Print / Save PDF';
-  const close = document.createElement('button');
-  close.textContent = arabic ? 'إغلاق' : 'Close';
+
+  const printBtn = document.createElement('button');
+  printBtn.type = 'button';
+  printBtn.setAttribute('data-action', 'print');
+  printBtn.textContent = arabic ? 'طباعة' : 'Print';
+
+  let savePdfBtn: HTMLButtonElement | null = null;
+  if (options?.onSavePdf) {
+    savePdfBtn = document.createElement('button');
+    savePdfBtn.type = 'button';
+    savePdfBtn.className = 'secondary';
+    savePdfBtn.setAttribute('data-action', 'save-pdf');
+    savePdfBtn.textContent = arabic ? 'حفظ PDF مباشرة' : 'Save PDF';
+  }
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'secondary';
+  closeBtn.setAttribute('data-action', 'close');
+  closeBtn.textContent = arabic ? 'إغلاق' : 'Close';
+
   const hint = document.createElement('span');
-  hint.textContent = arabic ? 'لحفظ PDF، اختر Microsoft Print to PDF أو Save as PDF من نافذة الطباعة.' : 'To save a PDF, choose Microsoft Print to PDF or Save as PDF in the print dialog.';
-  toolbar.append(print, close, hint);
+  hint.className = 'hint';
+  hint.setAttribute('role', 'status');
+  hint.textContent = arabic
+    ? 'اختر الطابعة أو استخدم «حفظ PDF مباشرة» لحفظ نسخة A4 دون نافذة الطباعة.'
+    : 'Choose your printer or use Save PDF for a direct A4 file.';
+
+  if (savePdfBtn) toolbar.append(printBtn, savePdfBtn, closeBtn, hint);
+  else toolbar.append(printBtn, closeBtn, hint);
+
   const paper = document.createElement('div');
   paper.className = 'paper';
   paper.dir = parsed.documentElement.dir || (arabic ? 'rtl' : 'ltr');
-  // Shadow DOM keeps invoice/report styles separate from the live application.
+
+  // Shadow DOM keeps invoice/report styles isolated from the live application.
   parsed.head.querySelectorAll('style').forEach(style => shadow.appendChild(style.cloneNode(true)));
   paper.append(...Array.from(parsed.body.childNodes));
   shadow.append(layout, toolbar, paper);
+
   const printStyle = document.createElement('style');
-  printStyle.textContent = '@media print{html,body{height:auto!important;overflow:visible!important;background:white!important}body> :not(#document-print-preview){display:none!important}#document-print-preview{display:block!important}}';
+  printStyle.textContent = `${pageSize ? `@page {size:${pageSize}; margin:10mm}` : ''}
+    @media print{html,body{height:auto!important;overflow:visible!important;background:white!important}body> :not(#document-print-preview){display:none!important}#document-print-preview{display:block!important;visibility:visible!important}}`;
   document.head.appendChild(printStyle);
   document.body.appendChild(host);
   document.title = parsed.title || previousTitle;
+
   const root = document.getElementById('root');
   const wasInert = root?.inert;
   if (root) root.inert = true;
+
+  const focusableButtons = [printBtn, ...(savePdfBtn ? [savePdfBtn] : []), closeBtn];
+  let closed = false;
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    host.remove();
+    printStyle.remove();
+    document.title = previousTitle;
+    if (root) root.inert = wasInert || false;
+    window.removeEventListener('keydown', onKey, true);
+    closePreview = undefined;
+    if (previousFocus && previousFocus.isConnected) {
+      previousFocus.focus();
+    }
+    options?.onClose?.();
+  };
+
   const onKey = (event: KeyboardEvent) => {
-    if (event.key === 'Escape') cleanup();
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      cleanup();
+      return;
+    }
     if (event.key === 'Tab') {
       event.preventDefault();
-      (shadow.activeElement === print ? close : print).focus();
+      event.stopPropagation();
+      const idx = focusableButtons.indexOf(shadow.activeElement as HTMLButtonElement);
+      const nextIdx = event.shiftKey
+        ? (idx <= 0 ? focusableButtons.length - 1 : idx - 1)
+        : (idx + 1) % focusableButtons.length;
+      focusableButtons[nextIdx]?.focus();
     }
   };
-  const cleanup = () => {
-    host.remove(); printStyle.remove(); document.title = previousTitle;
-    if (root) root.inert = wasInert || false;
-    document.removeEventListener('keydown', onKey);
-    closePreview = undefined;
-    previousFocus?.focus();
-  };
+
   closePreview = cleanup;
-  close.onclick = cleanup;
-  document.addEventListener('keydown', onKey);
-  print.onclick = async () => {
-    print.disabled = true;
+  closeBtn.onclick = cleanup;
+  window.addEventListener('keydown', onKey, true);
+
+  printBtn.onclick = async () => {
+    printBtn.disabled = true;
+    hint.className = 'hint';
     try {
       await document.fonts.ready;
       await Promise.all(Array.from(paper.querySelectorAll('img')).map(img => img.decode().catch(() => undefined)));
       if (isTauri()) await invoke('print_document');
       else window.print();
-    } catch {
-      toast.error(arabic ? 'تعذر فتح الطباعة. أعد تشغيل النسخة المحدّثة من البرنامج وحاول مرة أخرى.' : 'Could not open printing. Restart the updated application and try again.');
-      hint.textContent = arabic ? 'تعذر فتح نافذة الطباعة. أعد المحاولة بعد تشغيل النسخة المحدّثة.' : 'Could not open the print dialog. Retry using the updated application.';
-    } finally { print.disabled = false; }
+    } catch (error) {
+      options?.onPrintError?.(error);
+      const msg = arabic
+        ? 'تعذر فتح الطابعة أو أُلغيت الطباعة. يمكنك المحاولة مجددًا أو حفظ نسخة PDF.'
+        : 'Could not open the printer. You can retry printing or save a PDF copy.';
+      toast.error(msg);
+      hint.className = 'hint error';
+      hint.textContent = msg;
+    } finally {
+      printBtn.disabled = false;
+      if (!closed) printBtn.focus();
+    }
   };
-  print.focus();
+
+  if (savePdfBtn && options?.onSavePdf) {
+    savePdfBtn.onclick = async () => {
+      if (!savePdfBtn) return;
+      savePdfBtn.disabled = true;
+      hint.className = 'hint';
+      try {
+        await options.onSavePdf!();
+        hint.textContent = arabic ? 'تم تجهيز ملف PDF بنجاح.' : 'PDF file prepared successfully.';
+      } catch (error) {
+        options?.onPrintError?.(error);
+        const msg = arabic
+          ? 'تعذر إنشاء ملف PDF. حاول مرة أخرى.'
+          : 'Could not generate PDF file. Please try again.';
+        toast.error(msg);
+        hint.className = 'hint error';
+        hint.textContent = msg;
+      } finally {
+        savePdfBtn.disabled = false;
+      }
+    };
+  }
+
+  printBtn.focus();
+  return { close: cleanup };
 }

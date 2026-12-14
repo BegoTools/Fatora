@@ -18,6 +18,8 @@ export interface SuspendedCartLine {
   quantity: number;
   unitPrice: number;
   discount: number;
+  unitFactor?: number;
+  unitName?: string;
 }
 
 export interface SuspendedSale {
@@ -29,6 +31,10 @@ export interface SuspendedSale {
   paymentMethod: PosPaymentMethod;
   amountPaid: string;
   splitTenders?: PosSplitTender[];
+  manualPayment?: boolean;
+  branchId?: string | null;
+  warehouseId?: string;
+  invoiceDate?: string;
 }
 
 export interface PreUpdatePosDraft extends SuspendedSale {
@@ -55,6 +61,12 @@ function scopeSuffix(scope?: PosSessionScope): string {
 export function getSuspendedSalesKey(scope?: PosSessionScope): string {
   if (!scope || (!scope.teamId && !scope.userId)) return LEGACY_SUSPENDED_KEY;
   return `${SCOPED_SUSPENDED_PREFIX}:${scopeSuffix(scope)}`;
+}
+
+export function isSuspendedKeyForTeam(key: string, teamId: string | null): boolean {
+  if (!teamId && (key === LEGACY_SUSPENDED_KEY || key === OLD_LEGACY_SUSPENDED_KEY)) return true;
+  return [SCOPED_SUSPENDED_PREFIX, OLD_SCOPED_SUSPENDED_PREFIX]
+    .some(prefix => key.startsWith(prefix + ':' + (teamId || 'local') + ':'));
 }
 
 export function getPreUpdateDraftKey(scope?: PosSessionScope): string {
@@ -114,6 +126,9 @@ export function readSuspendedSales(
     if (oldScopedRaw !== null) {
       return parseSuspendedArray(oldScopedRaw);
     }
+    // Pre-team carts have no reliable company identifier. Keep them
+    // available in the local profile, never claim them for a signed-in team.
+    if (scope?.teamId) return [];
     const oldLegacyRaw = storage.getItem(OLD_LEGACY_SUSPENDED_KEY);
     if (oldLegacyRaw !== null) {
       return parseSuspendedArray(oldLegacyRaw);
@@ -161,20 +176,42 @@ export function removeSuspendedSale(
   return remaining;
 }
 
-function validatePreUpdateDraft(draft: PreUpdatePosDraft): boolean {
+export function restoredPayment(draft: SuspendedSale) {
+  // Old carts have no explicit automatic/manual flag. Preserve existing amounts.
+  const manual = draft.manualPayment ?? Boolean(draft.splitTenders?.length || draft.amountPaid);
+  const tenders = (['cash', 'card', 'wallet', 'credit'] as const).map(method => ({
+    method,
+    amount: draft.splitTenders?.length
+      ? draft.splitTenders.find(row => row.method === method)?.amount ?? 0
+      : draft.paymentMethod === method ? Number(draft.amountPaid) || 0 : 0,
+  }));
+  return { manual, tenders };
+}
+
+export function validCartSnapshot(draft: SuspendedSale): boolean {
   if (!draft || typeof draft !== 'object') return false;
   if (typeof draft.id !== 'string' || !draft.id.trim()) return false;
   if (typeof draft.savedAt !== 'string' || !draft.savedAt.trim()) return false;
-  if (!Array.isArray(draft.lines)) return false;
+  if (!Array.isArray(draft.lines) || typeof draft.customerId !== 'string') return false;
+  if (draft.manualPayment !== undefined && typeof draft.manualPayment !== 'boolean') return false;
+  if (draft.invoiceDate && !/^\d{4}-\d{2}-\d{2}$/.test(draft.invoiceDate)) return false;
+  const methods = ['cash', 'card', 'wallet', 'credit'];
+  if (!methods.includes(draft.paymentMethod) || !Number.isFinite(Number(draft.amountPaid)) || Number(draft.amountPaid) < 0) return false;
+  if (draft.splitTenders !== undefined) {
+    if (!Array.isArray(draft.splitTenders) || draft.splitTenders.some(row =>
+      !row || !methods.includes(row.method) || !Number.isFinite(row.amount) || row.amount < 0)) return false;
+    if (new Set(draft.splitTenders.map(row => row.method)).size !== draft.splitTenders.length) return false;
+  }
   for (const line of draft.lines) {
     if (!line || typeof line.itemId !== 'string' || !line.itemId) return false;
+    if (line.unitFactor !== undefined && (!Number.isFinite(line.unitFactor) || line.unitFactor < 1)) return false;
     if (!Number.isFinite(line.quantity) || line.quantity <= 0) return false;
     if (!Number.isFinite(line.unitPrice) || line.unitPrice < 0) return false;
-    if (!Number.isFinite(line.discount) || line.discount < 0) return false;
+    if (!Number.isFinite(line.discount) || line.discount < 0 || line.discount > roundMoney(line.unitPrice * line.quantity)) return false;
   }
   if (!Array.isArray(draft.extraCharges)) return false;
   for (const ec of draft.extraCharges) {
-    if (!ec || typeof ec.id !== 'string' || !Number.isFinite(ec.amount)) return false;
+    if (!ec || typeof ec.id !== 'string' || typeof ec.description !== 'string' || !Number.isFinite(ec.amount) || ec.amount <= 0) return false;
   }
   return true;
 }
@@ -187,7 +224,7 @@ export async function savePreUpdatePosDraft(
     readIdb?: <T>(key: string, strict?: boolean) => Promise<T | null>;
   },
 ): Promise<{ ok: true } | { ok: false; error: string }> {
-  if (!validatePreUpdateDraft(draft)) {
+  if (!validCartSnapshot(draft)) {
     return { ok: false, error: 'invalid_pos_draft' };
   }
   const scope: PosSessionScope = { teamId: draft.teamId, userId: draft.userId };
@@ -240,7 +277,7 @@ export async function readPreUpdatePosDraft(
   const readIdbFn = options?.readIdb ?? idbGet;
   try {
     const fromIdb = (await readIdbFn<PreUpdatePosDraft>(key, false)) ?? (await readIdbFn<PreUpdatePosDraft>(legacyKey, false));
-    if (fromIdb && validatePreUpdateDraft(fromIdb)) {
+    if (fromIdb && validCartSnapshot(fromIdb)) {
       return fromIdb;
     }
   } catch {
@@ -252,7 +289,7 @@ export async function readPreUpdatePosDraft(
     const raw = storage.getItem(key) ?? storage.getItem(legacyKey);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as PreUpdatePosDraft;
-    return validatePreUpdateDraft(parsed) ? parsed : null;
+    return validCartSnapshot(parsed) ? parsed : null;
   } catch {
     return null;
   }

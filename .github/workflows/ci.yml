@@ -33,6 +33,9 @@ jobs:
       - name: Unit & Integration Tests
         run: npm test
 
+      - name: Scoped PostgreSQL round trip
+        run: npm run test:e2e:postgres
+
       - name: Production Build
         run: npm run build
 

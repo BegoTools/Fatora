@@ -1,3 +1,4 @@
+import { getDocumentDate } from './reporting';
 // ============================================================
 // Fatora ERP - المحاسبة المالية المتقدمة والتقارير (Financials & Reports - v2)
 // ------------------------------------------------------------
@@ -141,6 +142,9 @@ export interface TrialBalanceRow {
 }
 
 export interface IncomeStatementReport {
+  costPending: boolean;
+  ledger: { sales: number; cost: number; netProfit: number };
+  operational: { sales: number; cost: number; expenses: number; otherIncome: number };
   periodStart: string;
   periodEnd: string;
   totalSalesRevenue: number;
@@ -296,21 +300,24 @@ export function generateIncomeStatement(
 
   const postedSales = state.salesInvoices.filter(inv => {
     const status = inv.lifecycleStatus || 'posted';
-    const recognitionDate = inv.postedAt || inv.createdAt;
+    const recognitionDate = getDocumentDate(inv);
     return status === 'posted' && isInPeriod(recognitionDate);
   });
   const reversedOriginatedInPeriod = state.salesInvoices.filter(inv =>
-    inv.lifecycleStatus === 'reversed' && inv.reversedAt && isInPeriod(inv.postedAt || inv.createdAt),
+    inv.lifecycleStatus === 'reversed' && inv.reversedAt && isInPeriod(getDocumentDate(inv)),
   );
   const reversedInPeriod = state.salesInvoices.filter(inv =>
-    inv.lifecycleStatus === 'reversed' && inv.reversedAt && isInPeriod(inv.reversedAt),
+    inv.lifecycleStatus === 'reversed' && inv.reversedAt && isInPeriod(inv.reversalDate || inv.reversedAt),
   );
 
-  const filteredReturns = (state.returns || []).filter(returnInvoice => isInPeriod(returnInvoice.createdAt));
-  const filteredExchanges = (state.exchanges || []).filter(exchange => isInPeriod(exchange.createdAt));
+  const filteredReturns = (state.returns || []).filter(returnInvoice => isInPeriod(getDocumentDate(returnInvoice)));
+  const filteredExchanges = (state.exchanges || []).filter(exchange => isInPeriod(getDocumentDate(exchange)));
 
+  const customerCredits = (state.creditDebitNotes || []).filter(n =>
+    n.partyType === 'customer' && n.direction === 'credit' && isInPeriod(getDocumentDate(n)));
   const totalSalesRevenue = round2(
     postedSales.reduce((sum, inv) => sum + netSaleAmt(inv), 0)
+    - customerCredits.reduce((sum, n) => sum + n.amount, 0)
     + reversedOriginatedInPeriod.reduce((sum, inv) => sum + netSaleAmt(inv), 0)
     - reversedInPeriod.reduce((sum, inv) => sum + netSaleAmt(inv), 0)
     - filteredReturns.reduce((sum, returnInvoice) => sum + Math.max(0, round2((returnInvoice.total || 0) - (Number(returnInvoice.taxAmount) || 0))), 0)
@@ -328,10 +335,10 @@ export function generateIncomeStatement(
     const dbItem = itemMap.get(item.itemId);
     return item.unitCost ?? dbItem?.averageCost ?? dbItem?.purchasePrice ?? 0;
   };
-  const documentCost = (items: Array<{ itemId: string; quantity: number; unitCost?: number }>) => items.reduce(
+  const documentCost = (items: Array<{ itemId: string; quantity: number; unitCost?: number }>) => round2(items.reduce(
     (sum, item) => sum + item.quantity * lineCost(item),
     0,
-  );
+  ));
 
   for (const inv of postedSales) costOfGoodsSold += documentCost(inv.items);
   for (const inv of reversedOriginatedInPeriod) costOfGoodsSold += documentCost(inv.items);
@@ -344,72 +351,77 @@ export function generateIncomeStatement(
   costOfGoodsSold = round2(costOfGoodsSold);
 
   // 3. الإيرادات التشغيلية الأخرى والمصروفات التشغيلية
-  // عند وجود قيود يومية، نطابق حسابات الإيرادات والمصروفات الدفترية (بما يشمل تسويات الجرد، التأمينات الاجتماعية، ورواتب الموظفين المعتمدة)
-  // لضمان تطابق صافي ربح قائمة الدخل تماماً مع صافي ربح الميزانية العمومية.
   const periodJournals = (state.journalEntries || []).filter(j => isInPeriod(j.date));
 
-  let otherOperatingIncome: number;
-  let totalOperatingExpenses: number;
-  let effectiveSalesRevenue = totalSalesRevenue;
-  let effectiveCogs = costOfGoodsSold;
+  const costPending = [...postedSales, ...reversedOriginatedInPeriod, ...reversedInPeriod,
+    ...filteredReturns, ...filteredExchanges, ...periodJournals].some(row => row.costPending)
+    || [...postedSales, ...reversedOriginatedInPeriod, ...reversedInPeriod, ...filteredReturns].some(doc =>
+      doc.items.some(line => line.unitCost == null && itemMap.get(line.itemId)?.costRedacted));
+  const operational = {
+    sales: totalSalesRevenue, cost: costOfGoodsSold,
+    otherIncome: round2(state.transactions.filter(t => isInPeriod(t.date || t.createdAt) && isOperatingIncomeTransaction(state, t)).reduce((sum, t) => sum + t.amount, 0)),
+    expenses: round2(state.transactions.filter(t => isInPeriod(t.date || t.createdAt) && isOperatingExpenseTransaction(state, t)).reduce((sum, t) => sum + t.amount, 0)),
+  };
 
-  if (periodJournals.length > 0) {
-    const inferAccountKind = (accountId: string, name: string): 'revenue' | 'expense' | 'other' => {
-      const lower = `${accountId} ${name}`.toLowerCase();
-      if (lower.includes('equity') || lower.includes('capital') || lower.includes('drawings') || lower.includes('payable') || lower.includes('vat-') || lower.includes('accrued') || lower.includes('liability')) {
-        return 'other';
-      }
-      if (lower.includes('revenue') || lower.includes('surplus') || lower.includes('other-income')) return 'revenue';
-      if (lower.includes('expense') || lower.includes('cogs') || lower.includes('deficit') || lower.includes('salaries') || lower.includes('return') || lower.includes('adjustment') || lower.includes('commission')) {
-        return 'expense';
-      }
+  const inferAccountKind = (accountId: string, name: string): 'revenue' | 'expense' | 'other' => {
+    const lower = `${accountId} ${name}`.toLowerCase();
+    if (lower.includes('equity') || lower.includes('capital') || lower.includes('drawings') || lower.includes('payable') || lower.includes('vat-') || lower.includes('accrued') || lower.includes('liability')) {
       return 'other';
-    };
+    }
+    if (lower.includes('revenue') || lower.includes('surplus') || lower.includes('other-income')) return 'revenue';
+    if (lower.includes('expense') || lower.includes('cogs') || lower.includes('deficit') || lower.includes('salaries') || lower.includes('return') || lower.includes('adjustment') || lower.includes('commission')) {
+      return 'expense';
+    }
+    return 'other';
+  };
 
-    let journalSalesRev = 0;
-    let journalSalesReturns = 0;
-    let journalCogs = 0;
-    let journalOtherIncome = 0;
-    let journalOpEx = 0;
+  let journalSalesRev = 0;
+  let journalSalesReturns = 0;
+  let journalCogs = 0;
+  let journalOtherIncome = 0;
+  let journalOpEx = 0;
 
-    for (const j of periodJournals) {
-      for (const l of j.lines) {
-        const netCredit = round2((l.credit || 0) - (l.debit || 0));
-        const netDebit = round2((l.debit || 0) - (l.credit || 0));
-        if (l.accountId === 'acc-sales-revenue') {
-          journalSalesRev = round2(journalSalesRev + netCredit);
-        } else if (l.accountId === 'acc-sales-returns') {
-          journalSalesReturns = round2(journalSalesReturns + netDebit);
-        } else if (l.accountId === 'acc-cogs') {
-          journalCogs = round2(journalCogs + netDebit);
-        } else {
-          const kind = inferAccountKind(l.accountId, l.accountName);
-          if (kind === 'revenue') {
-            journalOtherIncome = round2(journalOtherIncome + netCredit);
-          } else if (kind === 'expense') {
-            journalOpEx = round2(journalOpEx + netDebit);
-          }
+  for (const j of periodJournals) {
+    for (const l of j.lines) {
+      const netCredit = round2((l.credit || 0) - (l.debit || 0));
+      const netDebit = round2((l.debit || 0) - (l.credit || 0));
+      if (l.accountId === 'acc-sales-revenue') {
+        journalSalesRev = round2(journalSalesRev + netCredit);
+      } else if (l.accountId === 'acc-sales-returns') {
+        journalSalesReturns = round2(journalSalesReturns + netDebit);
+      } else if (l.accountId === 'acc-cogs') {
+        journalCogs = round2(journalCogs + netDebit);
+      } else {
+        const kind = inferAccountKind(l.accountId, l.accountName);
+        if (kind === 'revenue') {
+          journalOtherIncome = round2(journalOtherIncome + netCredit);
+        } else if (kind === 'expense') {
+          journalOpEx = round2(journalOpEx + netDebit);
         }
       }
     }
-
-    effectiveSalesRevenue = round2(journalSalesRev - journalSalesReturns);
-    effectiveCogs = round2(journalCogs);
-    otherOperatingIncome = round2(journalOtherIncome);
-    totalOperatingExpenses = round2(journalOpEx);
-  } else {
-    otherOperatingIncome = round2(
-      state.transactions
-        .filter(t => isInPeriod(t.date || t.createdAt) && isOperatingIncomeTransaction(state, t))
-        .reduce((sum, t) => sum + t.amount, 0),
-    );
-
-    totalOperatingExpenses = round2(
-      state.transactions
-        .filter(t => isInPeriod(t.date || t.createdAt) && isOperatingExpenseTransaction(state, t))
-        .reduce((sum, t) => sum + t.amount, 0),
-    );
   }
+
+  const ledger = {
+    sales: round2(journalSalesRev - journalSalesReturns),
+    cost: journalCogs,
+    netProfit: round2(journalSalesRev - journalSalesReturns - journalCogs + journalOtherIncome - journalOpEx),
+  };
+  // Keep document revenue and cost together, even when only some documents have entries.
+  const hasDocuments = customerCredits.length + postedSales.length + reversedOriginatedInPeriod.length + reversedInPeriod.length
+    + filteredReturns.length + filteredExchanges.length > 0;
+  const effectiveSalesRevenue = hasDocuments ? operational.sales : ledger.sales;
+  const effectiveCogs = hasDocuments ? operational.cost : ledger.cost;
+  const linked = new Set((state.journalEntries || []).map(j => j.sourceId));
+  const unposted = state.transactions.filter(t => isInPeriod(t.date || t.createdAt)
+    && !linked.has(t.id) && !(t.referenceNumber && linked.has(t.referenceNumber))
+    && !['Salaries', 'Cash Audit'].includes(t.category));
+  const otherOperatingIncome = periodJournals.length
+    ? round2(journalOtherIncome + unposted.filter(t => isOperatingIncomeTransaction(state,t)).reduce((sum,t) => sum + t.amount,0))
+    : operational.otherIncome;
+  const totalOperatingExpenses = periodJournals.length
+    ? round2(journalOpEx + unposted.filter(t => isOperatingExpenseTransaction(state,t)).reduce((sum,t) => sum + t.amount,0))
+    : operational.expenses;
 
   const finalGrossProfit = round2(effectiveSalesRevenue - effectiveCogs);
 
@@ -442,6 +454,7 @@ export function generateIncomeStatement(
   const netProfit = round2(finalGrossProfit + otherOperatingIncome - totalOperatingExpenses - assetDepreciationExpense);
 
   return {
+    costPending, ledger, operational,
     periodStart: startDate || 'Beginning',
     periodEnd: endDate || new Date().toISOString().split('T')[0],
     totalSalesRevenue: effectiveSalesRevenue,
@@ -498,6 +511,9 @@ export function generateTrialBalance(state: AppState, startDate?: string, endDat
     }
     return Array.from(byAccount.values());
   }
+
+  // A missing period or branch ledger cannot be reconstructed from current company balances.
+  if (state.activeBranchId || startDay || endDay || allEntries.length) return [];
 
   // Fallback for legacy fixtures without posted journal entries
   const rows: TrialBalanceRow[] = [];
@@ -605,7 +621,7 @@ export function generateBalanceSheet(state: AppState, asOfDate?: string): Balanc
   const hasJournalsInRange = (state.journalEntries || []).some(e => !endDay || (e.date || '').slice(0, 10) <= endDay);
   const netIncome = hasJournalsInRange
     ? round2(revenues.reduce((s, r) => s + (-r.netBalance), 0) - expenses.reduce((s, r) => s + r.netBalance, 0))
-    : generateIncomeStatement(state, undefined, endDay || undefined).netProfit;
+    : tb.length ? generateIncomeStatement(state, undefined, endDay || undefined).netProfit : 0;
 
   return {
     asOfDate: endDay || new Date().toISOString().split('T')[0],
@@ -641,19 +657,19 @@ export function generateVatSummary(state: AppState, startDate?: string, endDate?
     const status = inv.lifecycleStatus || 'posted';
     const tax = round2(Math.max(0, Number(inv.taxAmount) || 0));
     if (tax <= 0) continue;
-    if (status === 'posted' && inPeriod(inv.postedAt || inv.createdAt)) {
+    if (status === 'posted' && inPeriod(getDocumentDate(inv))) {
       outputVatSales = round2(outputVatSales + tax);
     } else if (status === 'reversed' && inv.reversedAt) {
-      if (inPeriod(inv.postedAt || inv.createdAt)) outputVatSales = round2(outputVatSales + tax);
-      if (inPeriod(inv.reversedAt)) outputVatReturnsAndReversals = round2(outputVatReturnsAndReversals + tax);
+      if (inPeriod(getDocumentDate(inv))) outputVatSales = round2(outputVatSales + tax);
+      if (inPeriod(inv.reversalDate || inv.reversedAt)) outputVatReturnsAndReversals = round2(outputVatReturnsAndReversals + tax);
     }
   }
   for (const r of state.returns || []) {
-    if (!inPeriod(r.createdAt)) continue;
+    if (!inPeriod(getDocumentDate(r))) continue;
     outputVatReturnsAndReversals = round2(outputVatReturnsAndReversals + Math.max(0, Number(r.taxAmount) || 0));
   }
   for (const ex of state.exchanges || []) {
-    if (!inPeriod(ex.createdAt)) continue;
+    if (!inPeriod(getDocumentDate(ex))) continue;
     outputVatSales = round2(outputVatSales + Math.max(0, Number(ex.newTaxAmount) || 0));
     outputVatReturnsAndReversals = round2(outputVatReturnsAndReversals + Math.max(0, Number(ex.returnedTaxAmount) || 0));
   }
@@ -661,15 +677,15 @@ export function generateVatSummary(state: AppState, startDate?: string, endDate?
     const status = pur.lifecycleStatus || 'posted';
     const tax = round2(Math.max(0, Number(pur.taxAmount) || 0));
     if (tax <= 0) continue;
-    if (status === 'posted' && inPeriod(pur.postedAt || pur.createdAt)) {
+    if (status === 'posted' && inPeriod(getDocumentDate(pur))) {
       inputVatPurchases = round2(inputVatPurchases + tax);
     } else if (status === 'reversed' && pur.reversedAt) {
-      if (inPeriod(pur.postedAt || pur.createdAt)) inputVatPurchases = round2(inputVatPurchases + tax);
-      if (inPeriod(pur.reversedAt)) inputVatReversals = round2(inputVatReversals + tax);
+      if (inPeriod(getDocumentDate(pur))) inputVatPurchases = round2(inputVatPurchases + tax);
+      if (inPeriod(pur.reversalDate || pur.reversedAt)) inputVatReversals = round2(inputVatReversals + tax);
     }
   }
   for (const note of state.creditDebitNotes || []) {
-    if (!inPeriod(note.createdAt)) continue;
+    if (!inPeriod(getDocumentDate(note))) continue;
     const tax = round2(Math.max(0, Number(note.taxAmount) || 0));
     if (tax <= 0) continue;
     if (note.partyType === 'customer') {

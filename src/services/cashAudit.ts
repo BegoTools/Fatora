@@ -1,3 +1,4 @@
+import { businessDay } from './reporting';
 // ============================================================
 // Fatora ERP - خدمة جرد ومطابقة الخزينة (Cash Audit & Reconciliation)
 // ------------------------------------------------------------
@@ -49,7 +50,7 @@ export function performCashAudit(
 
     const journalRes = postJournalEntry(currentState, {
       sourceType: 'cash_audit',
-      sourceId: auditNumber,
+      sourceId: auditNumber, branchId: params.treasuryAccount.branchId, date: businessDay(state, timestamp, params.treasuryAccount.branchId),
       description: isDeficit
         ? `قيد تسوية عجز خزينة: ${params.treasuryAccount.nameAr || params.treasuryAccount.name}`
         : `قيد تسوية زيادة خزينة: ${params.treasuryAccount.nameAr || params.treasuryAccount.name}`,
@@ -97,7 +98,7 @@ export function performCashAudit(
             : `Cash surplus adjustment (${auditNumber})`,
           referenceNumber: auditNumber,
           category: isDeficit ? 'Cash Shortage' : 'Cash Surplus',
-          date: timestamp.slice(0, 10),
+          date: businessDay(state, timestamp, params.treasuryAccount.branchId),
           createdAt: timestamp,
           createdBy: params.createdBy || 'Cashier',
           ...(params.treasuryAccount.branchId ? { branchId: params.treasuryAccount.branchId } : {}),

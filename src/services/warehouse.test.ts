@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { getDefaultState } from '@/db';
 import {
-  MAIN_WAREHOUSE_ID, approveStockCount, approveStockTransfer, cancelStockTransfer,
-  createStockCount, createStockTransfer, dispatchStockTransfer, getReplenishmentRequests,
-  postStockCount, processStockTransfer, receiveStockTransfer,
+  MAIN_WAREHOUSE_ID, approveStockCount, approveStockTransfer, cancelStockCount, cancelStockTransfer,
+  createStockCount, createStockTransfer, dispatchStockTransfer, getItemInTransitQuantity,
+  getItemWarehouseQuantity, getReplenishmentRequests, inspectStockCountDrift,
+  postStockCount, processStockTransfer, receiveStockTransfer, reconcileStockCount, recountStockCount,
+  assertInventoryConservation,
 } from './warehouse';
 
 function stateWithItem(quantity = 10) {
@@ -104,5 +106,105 @@ describe('periodic stock counts and safety stock', () => {
     expect(byWarehouse(state, MAIN_WAREHOUSE_ID)).toBe(10);
     expect(byWarehouse(state, 'wh-branch')).toBe(7);
     expect(state.items[0].stockQuantity).toBe(17);
+  });
+
+  it('T11: preserves inventory conservation and excludes in-transit stock during partial and final receipt', () => {
+    let state = stateWithItem(10);
+    assertInventoryConservation(state);
+    let tr = createStockTransfer(state, {
+      fromWarehouseId: MAIN_WAREHOUSE_ID,
+      toWarehouseId: 'wh-branch',
+      items: [{ itemId: 'item-1', quantity: 10 }],
+      date: '2026-12-13',
+      createdBy: 'owner',
+    });
+    state = tr.updatedState as typeof state;
+    assertInventoryConservation(state);
+
+    tr = approveStockTransfer(state, tr.transferRecord.id, 'owner');
+    state = tr.updatedState as typeof state;
+    tr = dispatchStockTransfer(state, tr.transferRecord.id, 'owner');
+    state = tr.updatedState as typeof state;
+    expect(tr.transferRecord.status).toBe('in_transit');
+    expect(getItemInTransitQuantity(state, 'item-1')).toBe(10);
+    expect(getItemWarehouseQuantity(state.items[0], MAIN_WAREHOUSE_ID, 10)).toBe(0);
+    expect(getItemWarehouseQuantity(state.items[0], 'wh-branch', 10)).toBe(0);
+    expect(state.items[0].stockQuantity).toBe(10);
+    assertInventoryConservation(state);
+
+    // Partial receipt: 4 of 10 received at branch, 6 remain in transit
+    tr = receiveStockTransfer(state, tr.transferRecord.id, [{ itemId: 'item-1', quantity: 4 }], 'branch');
+    state = tr.updatedState as typeof state;
+    expect(tr.transferRecord.status).toBe('partially_received');
+    expect(getItemInTransitQuantity(state, 'item-1')).toBe(6);
+    expect(getItemWarehouseQuantity(state.items[0], 'wh-branch', 6)).toBe(4);
+    expect(state.items[0].stockQuantity).toBe(10);
+    assertInventoryConservation(state);
+
+    // Final receipt: remaining 6 received at branch, 0 in transit
+    tr = receiveStockTransfer(state, tr.transferRecord.id, [{ itemId: 'item-1', quantity: 6 }], 'branch');
+    state = tr.updatedState as typeof state;
+    expect(tr.transferRecord.status).toBe('posted');
+    expect(getItemInTransitQuantity(state, 'item-1')).toBe(0);
+    expect(getItemWarehouseQuantity(state.items[0], 'wh-branch', 0)).toBe(10);
+    expect(state.items[0].stockQuantity).toBe(10);
+    assertInventoryConservation(state);
+  });
+
+  it('W02 / T12: detects stock drift, halts posting, supports recount/reconcile/cancel, and prevents duplicate journals', () => {
+    let state = stateWithItem(10);
+    const first = createStockCount(state, {
+      warehouseId: MAIN_WAREHOUSE_ID,
+      lines: [{ itemId: 'item-1', expectedQuantity: 10, countedQuantity: 8, reason: 'shrinkage' }],
+      date: '2026-12-13',
+      createdBy: 'counter',
+    });
+    state = approveStockCount(first.updatedState, first.countRecord.id, 'manager').updatedState as typeof state;
+
+    // Simulate movement after count capture
+    state.items[0].stockQuantity = 9;
+    state.items[0].stockByWarehouse = [{ warehouseId: MAIN_WAREHOUSE_ID, quantity: 9 }];
+
+    const drift = inspectStockCountDrift(state, first.countRecord.id);
+    expect(drift.hasDrift).toBe(true);
+    expect(drift.lines[0].expectedQuantity).toBe(10);
+    expect(drift.lines[0].currentQuantity).toBe(9);
+    expect(() => postStockCount(state, first.countRecord.id, 'manager')).toThrow(/Stock moved/);
+
+    // Recount supersedes stale count cleanly
+    const recounted = recountStockCount(
+      state,
+      first.countRecord.id,
+      [{ itemId: 'item-1', countedQuantity: 7, reason: 'verified recount' }],
+      'manager',
+      'Recount after sale',
+    );
+    state = recounted.updatedState as typeof state;
+    expect(state.stockCounts?.find(c => c.id === first.countRecord.id)?.status).toBe('cancelled');
+    expect(recounted.countRecord.recountsId).toBe(first.countRecord.id);
+    expect(recounted.countRecord.lines[0].expectedQuantity).toBe(9);
+
+    state = approveStockCount(state, recounted.countRecord.id, 'manager').updatedState as typeof state;
+    const posted = postStockCount(state, recounted.countRecord.id, 'manager');
+    state = posted.updatedState as typeof state;
+    expect(posted.countRecord.status).toBe('posted');
+    expect(state.items[0].stockQuantity).toBe(7);
+    expect((state.journalEntries ?? []).filter(j => j.sourceId === `stock-count:${recounted.countRecord.id}`)).toHaveLength(1);
+    assertInventoryConservation(state);
+
+    // Reconcile and cancel flows
+    const second = createStockCount(state, {
+      warehouseId: MAIN_WAREHOUSE_ID,
+      lines: [{ itemId: 'item-1', expectedQuantity: 7, countedQuantity: 7 }],
+      date: '2026-12-13',
+      createdBy: 'counter',
+    });
+    state = second.updatedState as typeof state;
+    expect(() => reconcileStockCount(state, second.countRecord.id, [{ itemId: 'item-1', countedQuantity: 7 }], 'manager', '')).toThrow(/reason/i);
+    const reconciled = reconcileStockCount(state, second.countRecord.id, [{ itemId: 'item-1', countedQuantity: 6 }], 'manager', 'Adjusted after delivery');
+    state = reconciled.updatedState as typeof state;
+    expect(reconciled.countRecord.status).toBe('draft');
+    const cancelled = cancelStockCount(state, second.countRecord.id, 'manager', 'No longer needed');
+    expect(cancelled.countRecord.status).toBe('cancelled');
   });
 });

@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { FocusTrap } from '@/components/ui/FocusTrap';
 import { useApp } from '@/context/AppContext';
 import { simulateEInvoicePackage, type SimulatedEInvoicePackage } from '@/services/einvoice';
 import type { SaleInvoice } from '@/types';
 import { FileCode, AlertCircle, Copy, Check } from 'lucide-react';
+import { ModalShell } from '@/components/ui/ModalShell';
+import { Button } from '@/components/ui/button';
+import { CodeToken } from '@/components/ui/CodeToken';
 
 export function SimulatedEInvoiceModal({
   isOpen,
@@ -17,6 +19,7 @@ export function SimulatedEInvoiceModal({
 }) {
   const { state, showToast } = useApp();
   const { t, i18n } = useTranslation();
+  const isRTL = i18n.language === 'ar';
   const [pkg, setPkg] = useState<SimulatedEInvoicePackage | null>(null);
   const [copied, setCopied] = useState(false);
 
@@ -36,72 +39,81 @@ export function SimulatedEInvoiceModal({
   };
 
   return (
-    <FocusTrap>
-    <div role="dialog" aria-modal="true" className={`fixed inset-0 bg-black/40 backdrop-blur-sm z-50 flex items-center justify-center p-4 ${i18n.language === 'ar' ? 'dir-rtl text-right' : 'dir-ltr text-left'}`}>
-      <div className="bg-white rounded-2xl max-w-2xl w-full p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto">
-        <div className="flex items-center justify-between border-b pb-3">
-          <div className="flex items-center gap-3">
-            <div className="p-2 bg-blue-50 text-blue-600 rounded-xl">
-              <FileCode className="w-6 h-6" />
-            </div>
-            <div>
-              <h3 className="text-lg font-bold text-gray-900">{t('einvoice.previewTitle')}</h3>
-              <p className="text-xs text-gray-500">{t('einvoice.invoiceNumber')}: {invoice.invoiceNumber}</p>
-            </div>
-          </div>
+    <ModalShell
+      open
+      onClose={onClose}
+      size="2xl"
+      title={t('einvoice.previewTitle')}
+      subtitle={
+        <span>
+          {t('einvoice.invoiceNumber')}:{' '}
+          <bdi dir="ltr" className="bidi-isolate font-mono">{invoice.invoiceNumber}</bdi>
+        </span>
+      }
+      icon={<FileCode className="w-5 h-5 text-primary" />}
+      footer={
+        <div className="flex justify-end">
+          <Button type="button" onClick={onClose}>
+            {t('einvoice.closePreview')}
+          </Button>
         </div>
-
+      }
+    >
+      <div className="space-y-4">
         {/* Disclaimer Banner */}
-        <div className="p-3 bg-amber-50 border border-amber-200 text-amber-900 rounded-xl text-xs flex items-start gap-2">
-          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-          <span>{pkg.disclaimerAr}</span>
+        <div className="p-3 bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-200 rounded-xl text-xs flex items-start gap-2">
+          <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+          <span>
+            {isRTL
+              ? pkg.disclaimerAr
+              : 'Structural compliance preview only (local ZATCA / ETA GS1 simulation — no external tax authority transmission).'}
+          </span>
         </div>
 
         <div className="space-y-3 text-xs">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div className="bg-gray-50 p-3 rounded-xl border space-y-1">
-              <div className="font-bold text-gray-700">{t('einvoice.uuidLabel')}:</div>
-              <div className="font-mono text-[11px] text-blue-600 break-all">{pkg.uuid}</div>
+            <div className="bg-surface-container-low p-3 rounded-xl border border-border/70 space-y-1">
+              <div className="font-semibold text-foreground">{t('einvoice.uuidLabel')}:</div>
+              <CodeToken className="text-primary break-all">{pkg.uuid}</CodeToken>
             </div>
 
-            <div className="bg-gray-50 p-3 rounded-xl border space-y-1">
-              <div className="font-bold text-gray-700">{t('einvoice.hashLabel')}:</div>
-              <div className="font-mono text-[11px] text-gray-600 break-all">{pkg.invoiceHash}</div>
+            <div className="bg-surface-container-low p-3 rounded-xl border border-border/70 space-y-1">
+              <div className="font-semibold text-foreground">{t('einvoice.hashLabel')}:</div>
+              <CodeToken className="text-muted-foreground break-all">{pkg.invoiceHash}</CodeToken>
             </div>
           </div>
 
-          <div className="bg-gray-50 p-3 rounded-xl border space-y-1">
-            <div className="font-bold text-gray-700">{t('einvoice.gs1Label')}:</div>
-            <div className="font-mono text-emerald-700 font-bold">{pkg.gs1CodeMapped}</div>
+          <div className="bg-surface-container-low p-3 rounded-xl border border-border/70 space-y-1">
+            <div className="font-semibold text-foreground">{t('einvoice.gs1Label')}:</div>
+            <div className="font-mono text-emerald-700 dark:text-emerald-400 font-bold break-all">
+              <bdi dir="ltr" className="bidi-isolate">{pkg.gs1CodeMapped}</bdi>
+            </div>
           </div>
 
           <div>
-            <div className="flex justify-between items-center mb-1">
-              <span className="font-bold text-gray-700">{t('einvoice.xmlLabel')}:</span>
-              <button
+            <div className="flex justify-between items-center mb-1.5">
+              <span className="font-semibold text-foreground">{t('einvoice.xmlLabel')}:</span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
                 onClick={handleCopyXml}
-                className="text-blue-600 hover:text-blue-800 flex items-center gap-1 font-medium"
+                className="h-7 px-2.5 text-xs text-primary hover:bg-primary/10 gap-1"
               >
-                {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                {copied ? <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                 <span>{copied ? t('einvoice.copied') : t('einvoice.copyXml')}</span>
-              </button>
+              </Button>
             </div>
             <textarea
               readOnly
               rows={8}
+              dir="ltr"
               value={pkg.xmlPayload}
-              className="w-full font-mono text-[11px] p-3 border rounded-xl bg-gray-900 text-emerald-400 text-left dir-ltr"
+              className="w-full font-mono text-[11px] p-3 border border-border rounded-xl bg-surface-container-low text-emerald-700 dark:text-emerald-300 text-start focus:outline-none focus:ring-2 focus:ring-primary/30"
             />
           </div>
         </div>
-
-        <div className="flex justify-end pt-3 border-t">
-          <button onClick={onClose} className="px-5 py-2 text-white bg-blue-600 rounded-xl text-sm font-bold">
-            {t('einvoice.closePreview')}
-          </button>
-        </div>
       </div>
-    </div>
-    </FocusTrap>
+    </ModalShell>
   );
 }

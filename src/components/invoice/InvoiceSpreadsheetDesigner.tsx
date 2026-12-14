@@ -532,7 +532,7 @@ export function InvoiceSpreadsheetPreview({ sheet, invoice, company, design, isR
     '{{company.address}}': company.address || '—',
     '{{company.taxId}}': company.taxId || '—',
     '{{invoice.number}}': invoice.invoiceNumber,
-    '{{invoice.dateTime}}': new Date(invoice.createdAt).toLocaleString(isRTL ? 'ar-EG' : 'en-US'),
+    '{{invoice.dateTime}}': invoice.businessDate ? invoice.businessDate + ' ' + new Date(invoice.createdAt).toLocaleTimeString(isRTL ? 'ar-EG' : 'en-US') : new Date(invoice.createdAt).toLocaleString(isRTL ? 'ar-EG' : 'en-US'),
     '{{customer.name}}': invoice.partyName || '—',
     '{{owner.name1}}': invoice.ownerName1 || '',
     '{{owner.name2}}': invoice.ownerName2 || '',

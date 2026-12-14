@@ -1,11 +1,15 @@
 import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useApp } from '@/context/AppContext';
-import { FocusTrap } from '@/components/ui/FocusTrap';
 import { createMaintenanceReceipt, getTechnicianLedger } from '@/services/maintenance';
 import { inDateRange } from '@/services/reporting';
 import type { MaintenanceReceipt, MaintenanceStatus, PaymentMethod } from '@/types';
 import { Wrench, Plus, Search, UserCheck } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { StatusBadge } from '@/components/ui/StatusBadge';
+import { StateFeedback } from '@/components/ui/StateFeedback';
+import { CodeToken } from '@/components/ui/CodeToken';
+import { ModalShell } from '@/components/ui/ModalShell';
 
 export function MaintenanceView({ dateFrom, dateTo }: { dateFrom?: string; dateTo?: string } = {}) {
   const { t, i18n } = useTranslation();
@@ -121,49 +125,67 @@ export function MaintenanceView({ dateFrom, dateTo }: { dateFrom?: string; dateT
   };
 
 
+  const inputClassName =
+    'w-full border border-border bg-card text-foreground rounded-lg p-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/30';
+
+  const statusTone = (status: MaintenanceStatus) => {
+    switch (status) {
+      case 'ready':
+        return 'success' as const;
+      case 'under_inspection':
+        return 'warning' as const;
+      case 'cancelled':
+        return 'error' as const;
+      case 'delivered':
+        return 'neutral' as const;
+      case 'received':
+      default:
+        return 'pending' as const;
+    }
+  };
+
   return (
-    <div className={`p-6 space-y-6 ${isRTL ? 'dir-rtl text-right' : 'dir-ltr text-left'}`}>
+    <div className="space-y-6">
       {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 bg-card p-6 rounded-2xl border border-border shadow-sm">
+      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 bg-surface-container-low p-5 rounded-2xl border border-border/70">
         <div className="flex items-center gap-3">
-          <div className="p-3 bg-blue-50 dark:bg-blue-950/50 text-blue-600 rounded-xl">
+          <div className="p-3 bg-primary/10 text-primary rounded-xl shrink-0">
             <Wrench className="w-6 h-6" />
           </div>
           <div>
-            <h1 className="text-xl font-bold text-foreground">{isRTL ? 'إدارة الورش والصيانة' : 'Workshop & Maintenance'}</h1>
+            <h2 className="text-lg font-bold text-foreground">{isRTL ? 'إدارة الورش والصيانة' : 'Workshop & Maintenance'}</h2>
             <p className="text-sm text-muted-foreground">{isRTL ? 'متابعة فواتير استلام الأجهزة وأجور الفنيين وحالات الإصلاح' : 'Track device repair tickets, technician fees, and repair statuses'}</p>
           </div>
         </div>
-        <button
-          onClick={() => setShowAddModal(true)}
-          className="flex items-center justify-center gap-2 px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-medium transition"
-        >
+        <Button onClick={() => setShowAddModal(true)} className="gap-2 shrink-0">
           <Plus className="w-4 h-4" />
           <span>{isRTL ? 'إصدار فاتورة صيانة جديد' : 'New Maintenance Receipt'}</span>
-        </button>
+        </Button>
       </div>
 
       {/* Navigation Tabs */}
       <div className="flex border-b border-border gap-4">
         <button
+          type="button"
           onClick={() => setActiveTab('receipts')}
-          className={`pb-3 text-sm font-medium border-b-2 transition ${
+          className={`pb-3 text-sm font-semibold border-b-2 transition ${
             activeTab === 'receipts'
-              ? 'border-blue-600 text-blue-600'
+              ? 'border-primary text-primary'
               : 'border-transparent text-muted-foreground hover:text-foreground'
           }`}
         >
-          {isRTL ? 'فواتير الصيانة' : 'Maintenance Receipts'} ({receipts.length})
+          {isRTL ? 'فواتير الصيانة' : 'Maintenance Receipts'} (<bdi dir="ltr" className="bidi-isolate font-mono">{receipts.length}</bdi>)
         </button>
         <button
+          type="button"
           onClick={() => setActiveTab('technicians')}
-          className={`pb-3 text-sm font-medium border-b-2 transition ${
+          className={`pb-3 text-sm font-semibold border-b-2 transition ${
             activeTab === 'technicians'
-              ? 'border-blue-600 text-blue-600'
+              ? 'border-primary text-primary'
               : 'border-transparent text-muted-foreground hover:text-foreground'
           }`}
         >
-          {isRTL ? 'كشف حساب الفنيين والصنايعية' : 'Technicians Ledger'} ({technicianLedger.length})
+          {isRTL ? 'كشف حساب الفنيين والصنايعية' : 'Technicians Ledger'} (<bdi dir="ltr" className="bidi-isolate font-mono">{technicianLedger.length}</bdi>)
         </button>
       </div>
 
@@ -171,62 +193,78 @@ export function MaintenanceView({ dateFrom, dateTo }: { dateFrom?: string; dateT
         <div className="space-y-4">
           {/* Search bar */}
           <div className="relative">
-            <Search className={`w-5 h-5 absolute ${isRTL ? 'right-3' : 'left-3'} top-3 text-muted-foreground`} />
+            <Search className="w-4 h-4 absolute start-3 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none" />
             <input
               type="text"
               placeholder={isRTL ? 'البحث برقم الفاتورة، اسم العميل، اسم الجهاز، أو الفني...' : 'Search by receipt #, customer, device, or technician...'}
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
-              className={`w-full ${isRTL ? 'pr-10 pl-4' : 'pl-10 pr-4'} py-2.5 border border-border bg-card rounded-xl focus:ring-2 focus:ring-blue-500 outline-none text-sm`}
+              className="w-full ps-9 pe-4 py-2.5 border border-border bg-card text-foreground rounded-xl focus:outline-none focus:ring-2 focus:ring-primary/30 text-sm"
             />
           </div>
 
           {/* Receipts Table */}
-          <div className="bg-card rounded-2xl border border-border overflow-hidden shadow-sm">
-            <div className="overflow-x-auto">
-              <table className={`w-full ${isRTL ? 'text-right' : 'text-left'} text-sm`}>
-                <thead className="bg-muted/50 text-muted-foreground border-b border-border">
-                  <tr>
-                    <th className="p-4 font-semibold">{isRTL ? 'رقم الفاتورة' : 'Receipt #'}</th>
-                    <th className="p-4 font-semibold">{t('common.customer')}</th>
-                    <th className="p-4 font-semibold">{isRTL ? 'الجهاز والعطل' : 'Device & Fault'}</th>
-                    <th className="p-4 font-semibold">{isRTL ? 'الفني المسؤول' : 'Technician'}</th>
-                    <th className="p-4 font-semibold">{isRTL ? 'التكلفة والمدفوع' : 'Cost & Deposit'}</th>
-                    <th className="p-4 font-semibold">{t('common.status')}</th>
-                    <th className="p-4 font-semibold">{isRTL ? 'تغيير الحالة' : 'Update Status'}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border">
-                  {filteredReceipts.length === 0 ? (
+          <div className="bg-card rounded-2xl border border-border overflow-hidden">
+            {filteredReceipts.length === 0 ? (
+              <StateFeedback
+                state={searchQuery.trim() ? 'no-results' : 'empty'}
+                title={isRTL ? 'لا توجد فواتير صيانة مطابقة للبحث' : 'No matching maintenance receipts'}
+                actionLabel={searchQuery.trim() ? (isRTL ? 'مسح البحث' : 'Clear search') : undefined}
+                onAction={searchQuery.trim() ? () => setSearchQuery('') : undefined}
+              />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-start text-sm">
+                  <thead className="bg-surface-container-low text-muted-foreground border-b border-border text-xs uppercase">
                     <tr>
-                      <td colSpan={7} className="p-8 text-center text-muted-foreground">
-                        {isRTL ? 'لا توجد فواتير صيانة مطابقة للبحث' : 'No matching maintenance receipts'}
-                      </td>
+                      <th className="p-4 text-start font-semibold">{isRTL ? 'رقم الفاتورة' : 'Receipt #'}</th>
+                      <th className="p-4 text-start font-semibold">{t('common.customer')}</th>
+                      <th className="p-4 text-start font-semibold">{isRTL ? 'الجهاز والعطل' : 'Device & Fault'}</th>
+                      <th className="p-4 text-start font-semibold">{isRTL ? 'الفني المسؤول' : 'Technician'}</th>
+                      <th className="p-4 text-start font-semibold">{isRTL ? 'التكلفة والمدفوع' : 'Cost & Deposit'}</th>
+                      <th className="p-4 text-start font-semibold">{t('common.status')}</th>
+                      <th className="p-4 text-start font-semibold">{isRTL ? 'تغيير الحالة' : 'Update Status'}</th>
                     </tr>
-                  ) : (
-                    filteredReceipts.map(r => (
-                      <tr key={r.id} className="hover:bg-muted/30 transition">
-                        <td className="p-4 font-semibold text-primary font-mono">{r.receiptNumber}</td>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {filteredReceipts.map(r => (
+                      <tr key={r.id} className="hover:bg-surface-container-low transition-colors">
+                        <td className="p-4">
+                          <CodeToken className="text-primary">{r.receiptNumber}</CodeToken>
+                        </td>
                         <td className="p-4">
                           <div className="font-medium text-foreground">{r.customerName}</div>
-                          <div className="text-xs text-muted-foreground">{r.customerPhone}</div>
+                          {r.customerPhone && (
+                            <div className="text-xs font-mono text-muted-foreground">
+                              <bdi dir="ltr" className="bidi-isolate">{r.customerPhone}</bdi>
+                            </div>
+                          )}
                         </td>
                         <td className="p-4">
                           <div className="font-medium text-foreground">{r.deviceName}</div>
-                          <div className="text-xs text-rose-600">{isRTL ? 'العطل' : 'Fault'}: {r.reportedFault}</div>
+                          <div className="text-xs text-destructive">{isRTL ? 'العطل' : 'Fault'}: {r.reportedFault}</div>
                         </td>
-                        <td className="p-4 text-muted-foreground">{r.technicianName}</td>
+                        <td className="p-4 text-muted-foreground">{r.technicianName || '—'}</td>
                         <td className="p-4">
-                          <div className="text-foreground font-medium font-mono">{r.expectedCost} {currencyLabel}</div>
-                          <div className="text-xs text-emerald-600 font-mono">{isRTL ? 'العربون' : 'Deposit'}: {r.depositPaid} {currencyLabel}</div>
+                          <div className="text-foreground font-medium font-mono">
+                            <bdi dir="ltr" className="bidi-isolate">{r.expectedCost} {currencyLabel}</bdi>
+                          </div>
+                          <div className="text-xs text-emerald-600 dark:text-emerald-400 font-mono">
+                            {isRTL ? 'العربون' : 'Deposit'}: <bdi dir="ltr" className="bidi-isolate">{r.depositPaid} {currencyLabel}</bdi>
+                          </div>
                         </td>
-                        <td className="p-4"><span className="rounded-full bg-muted px-2 py-1 text-xs text-foreground">{t(`maintenance.status.${r.status === 'under_inspection' ? 'inspecting' : r.status}`)}</span></td>
+                        <td className="p-4">
+                          <StatusBadge
+                            tone={statusTone(r.status)}
+                            label={t(`maintenance.status.${r.status === 'under_inspection' ? 'inspecting' : r.status}`)}
+                          />
+                        </td>
                         <td className="p-4">
                           <select
                             value={r.status}
                             disabled={r.status === 'delivered' || r.status === 'cancelled'}
                             onChange={e => handleStatusChange(r, e.target.value as MaintenanceStatus)}
-                            className="bg-background border border-border rounded-lg px-2.5 py-1 text-xs focus:outline-none disabled:opacity-60"
+                            className="bg-card text-foreground border border-border rounded-lg px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-primary/30 disabled:opacity-60"
                           >
                             <option value="received">{t('maintenance.status.received')}</option>
                             <option value="under_inspection">{t('maintenance.status.inspecting')}</option>
@@ -236,208 +274,231 @@ export function MaintenanceView({ dateFrom, dateTo }: { dateFrom?: string; dateT
                           </select>
                         </td>
                       </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </div>
       ) : (
         /* Technicians Ledger Tab */
-        <div className="bg-card rounded-2xl border border-border p-6 shadow-sm space-y-4">
-          <h2 className="text-lg font-bold text-foreground flex items-center gap-2">
-            <UserCheck className="w-5 h-5 text-blue-600" />
+        <div className="bg-card rounded-2xl border border-border p-6 space-y-4">
+          <h3 className="text-base font-bold text-foreground flex items-center gap-2">
+            <UserCheck className="w-5 h-5 text-primary" />
             <span>{isRTL ? 'كشف حساب أجور وعمولات الفنيين والصنايعية' : 'Technicians Wages & Commissions'}</span>
-          </h2>
+          </h3>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {technicianLedger.map(tech => (
-              <div key={tech.technicianName} className="bg-muted/30 p-4 rounded-xl border border-border space-y-2">
-                <div className="font-bold text-foreground text-base">{tech.technicianName}</div>
-                <div className="flex justify-between text-sm text-muted-foreground">
-                  <span>{t('maintenance.totalDevices')}:</span>
-                  <span className="font-semibold">{tech.totalJobs}</span>
+          {technicianLedger.length === 0 ? (
+            <StateFeedback
+              state="empty"
+              title={isRTL ? 'لا توجد بيانات فنيين ضمن هذه الفترة' : 'No technician records in this period'}
+            />
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {technicianLedger.map(tech => (
+                <div key={tech.technicianName} className="bg-surface-container-low p-4 rounded-xl border border-border/70 space-y-2">
+                  <div className="font-bold text-foreground text-base">{tech.technicianName}</div>
+                  <div className="flex justify-between text-sm text-muted-foreground">
+                    <span>{t('maintenance.totalDevices')}:</span>
+                    <bdi dir="ltr" className="bidi-isolate font-mono font-semibold text-foreground">{tech.totalJobs}</bdi>
+                  </div>
+                  <div className="flex justify-between text-sm text-muted-foreground">
+                    <span>{t('maintenance.completedDevices')}:</span>
+                    <bdi dir="ltr" className="bidi-isolate font-mono font-semibold text-emerald-600 dark:text-emerald-400">{tech.completedJobs}</bdi>
+                  </div>
+                  <div className="flex justify-between text-sm pt-2 border-t border-border font-bold text-primary">
+                    <span>{t('maintenance.totalDue')}:</span>
+                    <bdi dir="ltr" className="bidi-isolate font-mono">{tech.totalCommissions} {currencyLabel}</bdi>
+                  </div>
                 </div>
-                <div className="flex justify-between text-sm text-muted-foreground">
-                  <span>{t('maintenance.completedDevices')}:</span>
-                  <span className="font-semibold text-emerald-600">{tech.completedJobs}</span>
-                </div>
-                <div className="flex justify-between text-sm pt-2 border-t border-border font-bold text-primary">
-                  <span>{t('maintenance.totalDue')}:</span>
-                  <span>{tech.totalCommissions} {currencyLabel}</span>
-                </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
       {/* Add Maintenance Modal */}
       {showAddModal && (
-        <FocusTrap>
-        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className={`bg-card text-foreground border border-border rounded-2xl max-w-lg w-full p-6 shadow-xl space-y-4 ${isRTL ? 'text-right' : 'text-left'}`}>
-            <h3 className="text-lg font-bold border-b border-border pb-3">{isRTL ? 'إصدار فاتورة استلام صيانة جديدة' : 'New Maintenance Receipt'}</h3>
-
-            <form onSubmit={handleSubmit} className="space-y-3 text-sm">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-muted-foreground font-medium mb-1">{isRTL ? 'اسم العميل *' : 'Customer Name *'}</label>
-                  <input
-                    type="text"
-                    required
-                    value={customerName}
-                    onChange={e => setCustomerName(e.target.value)}
-                    className="w-full border border-border bg-background rounded-lg p-2 text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="block text-muted-foreground font-medium mb-1">{isRTL ? 'هاتف العميل' : 'Customer Phone'}</label>
-                  <input
-                    type="text"
-                    value={customerPhone}
-                    onChange={e => setCustomerPhone(e.target.value)}
-                    className="w-full border border-border bg-background rounded-lg p-2 text-sm"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-muted-foreground font-medium mb-1">{isRTL ? 'اسم الجهاز والنوع *' : 'Device & Model *'}</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder={isRTL ? 'مثال: لاب توب ديل G15' : 'e.g. Dell G15 Laptop'}
-                    value={deviceName}
-                    onChange={e => setDeviceName(e.target.value)}
-                    className="w-full border border-border bg-background rounded-lg p-2 text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="block text-muted-foreground font-medium mb-1">{isRTL ? 'الفني المسؤول' : 'Assigned Technician'}</label>
-                  <input
-                    type="text"
-                    placeholder={isRTL ? 'اسم الفني' : 'Technician name'}
-                    value={technicianName}
-                    onChange={e => setTechnicianName(e.target.value)}
-                    className="w-full border border-border bg-background rounded-lg p-2 text-sm"
-                  />
-                </div>
-              </div>
-
+        <ModalShell
+          open
+          onClose={() => setShowAddModal(false)}
+          size="lg"
+          title={isRTL ? 'إصدار فاتورة استلام صيانة جديدة' : 'New Maintenance Receipt'}
+          icon={<Wrench size={18} className="text-primary" />}
+          footer={
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="outline" onClick={() => setShowAddModal(false)}>
+                {t('common.cancel')}
+              </Button>
+              <Button type="submit" form="maintenance-add-form">
+                {t('common.save')}
+              </Button>
+            </div>
+          }
+        >
+          <form id="maintenance-add-form" onSubmit={handleSubmit} className="space-y-3 text-sm">
+            <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-muted-foreground font-medium mb-1">{isRTL ? 'العطل المُبلَّغ عنه *' : 'Reported Fault *'}</label>
-                <textarea
+                <label className="block text-xs text-muted-foreground font-medium mb-1">{isRTL ? 'اسم العميل *' : 'Customer Name *'}</label>
+                <input
+                  type="text"
                   required
-                  rows={2}
-                  value={reportedFault}
-                  onChange={e => setReportedFault(e.target.value)}
-                  className="w-full border border-border bg-background rounded-lg p-2 text-sm"
+                  value={customerName}
+                  onChange={e => setCustomerName(e.target.value)}
+                  className={inputClassName}
                 />
               </div>
-
-              <div className="grid grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-muted-foreground font-medium mb-1">{isRTL ? 'التكلفة التقديرية' : 'Estimated Cost'}</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={expectedCost}
-                    onChange={e => setExpectedCost(parseFloat(e.target.value) || 0)}
-                    className="w-full border border-border bg-background rounded-lg p-2 text-sm font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block text-muted-foreground font-medium mb-1">{isRTL ? 'العربون المدفوع' : 'Deposit Paid'}</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={depositPaid}
-                    onChange={e => setDepositPaid(parseFloat(e.target.value) || 0)}
-                    className="w-full border border-border bg-background rounded-lg p-2 text-sm font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block text-muted-foreground font-medium mb-1">{isRTL ? 'عمولة الفني' : 'Technician Commission'}</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={technicianCommission}
-                    onChange={e => setTechnicianCommission(parseFloat(e.target.value) || 0)}
-                    className="w-full border border-border bg-background rounded-lg p-2 text-sm font-mono"
-                  />
-                </div>
-              </div>
-
-              <div className="flex justify-end gap-2 pt-4 border-t border-border">
-                <button
-                  type="button"
-                  onClick={() => setShowAddModal(false)}
-                  className="px-4 py-2 text-muted-foreground bg-muted rounded-lg hover:bg-accent"
-                >
-                  {t('common.cancel')}
-                </button>
-                <button type="submit" className="px-4 py-2 text-white bg-blue-600 rounded-lg">
-                  {t('common.save')}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-        </FocusTrap>
-      )}
-
-      {deliveryTarget && (
-        <FocusTrap>
-        <div role="dialog" aria-modal="true" className="fixed inset-0 bg-black/40 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className={`bg-card text-foreground border border-border rounded-2xl max-w-md w-full p-6 shadow-xl space-y-4 ${isRTL ? 'text-right' : 'text-left'}`}>
-            <h3 className="text-lg font-bold">{isRTL ? 'تسوية تسليم الصيانة' : 'Settle Maintenance Delivery'} #{deliveryTarget.receiptNumber}</h3>
-            <form onSubmit={handleConfirmDelivery} className="space-y-3 text-sm">
               <div>
-                <label className="block text-muted-foreground font-medium mb-1">{isRTL ? 'التكلفة النهائية للصيانة' : 'Final Repair Cost'}</label>
+                <label className="block text-xs text-muted-foreground font-medium mb-1">{isRTL ? 'هاتف العميل' : 'Customer Phone'}</label>
+                <input
+                  type="text"
+                  value={customerPhone}
+                  onChange={e => setCustomerPhone(e.target.value)}
+                  className={`${inputClassName} font-mono`}
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs text-muted-foreground font-medium mb-1">{isRTL ? 'اسم الجهاز والنوع *' : 'Device & Model *'}</label>
+                <input
+                  type="text"
+                  required
+                  placeholder={isRTL ? 'مثال: لاب توب ديل G15' : 'e.g. Dell G15 Laptop'}
+                  value={deviceName}
+                  onChange={e => setDeviceName(e.target.value)}
+                  className={inputClassName}
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-muted-foreground font-medium mb-1">{isRTL ? 'الفني المسؤول' : 'Assigned Technician'}</label>
+                <input
+                  type="text"
+                  placeholder={isRTL ? 'اسم الفني' : 'Technician name'}
+                  value={technicianName}
+                  onChange={e => setTechnicianName(e.target.value)}
+                  className={inputClassName}
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs text-muted-foreground font-medium mb-1">{isRTL ? 'العطل المُبلَّغ عنه *' : 'Reported Fault *'}</label>
+              <textarea
+                required
+                rows={2}
+                value={reportedFault}
+                onChange={e => setReportedFault(e.target.value)}
+                className={inputClassName}
+              />
+            </div>
+
+            <div className="grid grid-cols-3 gap-3">
+              <div>
+                <label className="block text-xs text-muted-foreground font-medium mb-1">{isRTL ? 'التكلفة التقديرية' : 'Estimated Cost'}</label>
                 <input
                   type="number"
                   min={0}
-                  step="0.01"
-                  value={deliveryFinalCost}
-                  onChange={e => setDeliveryFinalCost(parseFloat(e.target.value) || 0)}
-                  className="w-full border border-border bg-background rounded-lg p-2 font-mono"
+                  value={expectedCost}
+                  onChange={e => setExpectedCost(parseFloat(e.target.value) || 0)}
+                  className={`${inputClassName} font-mono`}
                 />
               </div>
-              <div className="bg-muted/40 rounded-lg p-3 text-xs space-y-1">
-                <div className="flex justify-between"><span>{isRTL ? 'العربون المدفوع مسبقاً:' : 'Prior Deposit:'}</span><span className="font-mono">{deliveryTarget.depositPaid} {currencyLabel}</span></div>
-                <div className="flex justify-between font-bold text-primary"><span>{isRTL ? 'المتبقي / المرتجع عند التسليم:' : 'Balance / Refund Due:'}</span><span className="font-mono">{Math.round((deliveryFinalCost - deliveryTarget.depositPaid) * 100) / 100} {currencyLabel}</span></div>
+              <div>
+                <label className="block text-xs text-muted-foreground font-medium mb-1">{isRTL ? 'العربون المدفوع' : 'Deposit Paid'}</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={depositPaid}
+                  onChange={e => setDepositPaid(parseFloat(e.target.value) || 0)}
+                  className={`${inputClassName} font-mono`}
+                />
               </div>
+              <div>
+                <label className="block text-xs text-muted-foreground font-medium mb-1">{isRTL ? 'عمولة الفني' : 'Technician Commission'}</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={technicianCommission}
+                  onChange={e => setTechnicianCommission(parseFloat(e.target.value) || 0)}
+                  className={`${inputClassName} font-mono`}
+                />
+              </div>
+            </div>
+          </form>
+        </ModalShell>
+      )}
+
+      {deliveryTarget && (
+        <ModalShell
+          open
+          onClose={() => setDeliveryTarget(null)}
+          size="md"
+          title={`${isRTL ? 'تسوية تسليم الصيانة' : 'Settle Maintenance Delivery'} #${deliveryTarget.receiptNumber}`}
+          icon={<Wrench size={18} className="text-emerald-600 dark:text-emerald-400" />}
+          footer={
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="outline" onClick={() => setDeliveryTarget(null)}>
+                {t('common.cancel')}
+              </Button>
+              <Button type="submit" form="maintenance-delivery-form" className="bg-emerald-600 hover:bg-emerald-700 text-white">
+                {isRTL ? 'تأكيد التسليم والترحيل' : 'Confirm Delivery & Post'}
+              </Button>
+            </div>
+          }
+        >
+          <form id="maintenance-delivery-form" onSubmit={handleConfirmDelivery} className="space-y-3 text-sm">
+            <div>
+              <label className="block text-xs text-muted-foreground font-medium mb-1">{isRTL ? 'التكلفة النهائية للصيانة' : 'Final Repair Cost'}</label>
+              <input
+                type="number"
+                min={0}
+                step="0.01"
+                value={deliveryFinalCost}
+                onChange={e => setDeliveryFinalCost(parseFloat(e.target.value) || 0)}
+                className={`${inputClassName} font-mono`}
+              />
+            </div>
+            <div className="bg-surface-container-low border border-border/70 rounded-xl p-3 text-xs space-y-1.5">
+              <div className="flex justify-between">
+                <span>{isRTL ? 'العربون المدفوع مسبقاً:' : 'Prior Deposit:'}</span>
+                <bdi dir="ltr" className="bidi-isolate font-mono">{deliveryTarget.depositPaid} {currencyLabel}</bdi>
+              </div>
+              <div className="flex justify-between font-bold text-primary">
+                <span>{isRTL ? 'المتبقي / المرتجع عند التسليم:' : 'Balance / Refund Due:'}</span>
+                <bdi dir="ltr" className="bidi-isolate font-mono">
+                  {Math.round((deliveryFinalCost - deliveryTarget.depositPaid) * 100) / 100} {currencyLabel}
+                </bdi>
+              </div>
+            </div>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" checked={deliveryCollectBalance} onChange={e => setDeliveryCollectBalance(e.target.checked)} />
+              <span>{isRTL ? 'تحصيل المبلغ المتبقي فوراً عند التسليم' : 'Collect remaining balance immediately on delivery'}</span>
+            </label>
+            {deliveryCollectBalance && deliveryFinalCost > deliveryTarget.depositPaid && (
+              <div>
+                <label className="block text-xs text-muted-foreground font-medium mb-1">{isRTL ? 'وسيلة التحصيل' : 'Collection Method'}</label>
+                <select value={deliveryPaymentMethod} onChange={e => setDeliveryPaymentMethod(e.target.value as PaymentMethod)} className={inputClassName}>
+                  <option value="cash">{t('common.cash')}</option>
+                  <option value="card">{t('common.card')}</option>
+                  <option value="wallet">{t('common.wallet')}</option>
+                </select>
+              </div>
+            )}
+            {(deliveryTarget.technicianCommission || 0) > 0 && (
               <label className="flex items-center gap-2 cursor-pointer">
-                <input type="checkbox" checked={deliveryCollectBalance} onChange={e => setDeliveryCollectBalance(e.target.checked)} />
-                <span>{isRTL ? 'تحصيل المبلغ المتبقي فوراً عند التسليم' : 'Collect remaining balance immediately on delivery'}</span>
+                <input type="checkbox" checked={deliveryPayCommission} onChange={e => setDeliveryPayCommission(e.target.checked)} />
+                <span>
+                  {isRTL
+                    ? `صرف عمولة الفني (${deliveryTarget.technicianCommission} ${currencyLabel}) من الخزينة الآن`
+                    : `Pay technician commission (${deliveryTarget.technicianCommission} ${currencyLabel}) from safe now`}
+                </span>
               </label>
-              {deliveryCollectBalance && deliveryFinalCost > deliveryTarget.depositPaid && (
-                <div>
-                  <label className="block text-muted-foreground font-medium mb-1">{isRTL ? 'وسيلة التحصيل' : 'Collection Method'}</label>
-                  <select value={deliveryPaymentMethod} onChange={e => setDeliveryPaymentMethod(e.target.value as PaymentMethod)} className="w-full border border-border bg-background rounded-lg p-2">
-                    <option value="cash">{t('common.cash')}</option>
-                    <option value="card">{t('common.card')}</option>
-                    <option value="wallet">{t('common.wallet')}</option>
-                  </select>
-                </div>
-              )}
-              {(deliveryTarget.technicianCommission || 0) > 0 && (
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input type="checkbox" checked={deliveryPayCommission} onChange={e => setDeliveryPayCommission(e.target.checked)} />
-                  <span>{isRTL ? `صرف عمولة الفني (${deliveryTarget.technicianCommission} ${currencyLabel}) من الخزينة الآن` : `Pay technician commission (${deliveryTarget.technicianCommission} ${currencyLabel}) from safe now`}</span>
-                </label>
-              )}
-              <div className="flex justify-end gap-2 pt-3 border-t border-border">
-                <button type="button" onClick={() => setDeliveryTarget(null)} className="px-4 py-2 text-muted-foreground bg-muted rounded-lg">{t('common.cancel')}</button>
-                <button type="submit" className="px-4 py-2 text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg font-bold">{isRTL ? 'تأكيد التسليم والترحيل' : 'Confirm Delivery & Post'}</button>
-              </div>
-            </form>
-          </div>
-        </div>
-        </FocusTrap>
+            )}
+          </form>
+        </ModalShell>
       )}
     </div>
   );

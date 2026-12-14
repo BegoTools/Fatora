@@ -1,6 +1,7 @@
 import { saveFile } from '@/services/saveFile';
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { AlertTriangle, RefreshCcw, Download } from 'lucide-react';
+import logoUrl from '@/assets/logo.png';
 
 interface Props {
   children: ReactNode;
@@ -39,7 +40,7 @@ export class ErrorBoundary extends Component<Props, State> {
       componentStack: this.state.errorInfo?.componentStack,
       url: window.location.href,
       userAgent: navigator.userAgent,
-      time: new Date().toISOString()
+      time: new Date().toISOString(),
     };
     const blob = new Blob([JSON.stringify(errorData, null, 2)], { type: 'application/json' });
     void saveFile(blob, `error_report_${Date.now()}.json`);
@@ -48,38 +49,45 @@ export class ErrorBoundary extends Component<Props, State> {
   public render() {
     if (this.state.hasError) {
       const isRTL = document.documentElement.dir === 'rtl' || localStorage.getItem('i18nextLng') === 'ar';
-      
+
       return (
-        <div className="min-h-screen flex items-center justify-center bg-background p-4" dir={isRTL ? 'rtl' : 'ltr'}>
-          <div className="bg-card max-w-md w-full rounded-2xl border border-border shadow-xl p-8 text-center space-y-6">
-            <div className="w-16 h-16 bg-destructive/10 text-destructive rounded-2xl flex items-center justify-center mx-auto">
-              <AlertTriangle size={32} />
+        <div className="min-h-screen flex items-center justify-center bg-background text-foreground p-4" dir={isRTL ? 'rtl' : 'ltr'}>
+          <div className="bg-card max-w-md w-full rounded-xl border border-border shadow-xs p-8 text-center space-y-6">
+            <div className="flex items-center justify-center gap-3">
+              <div className="w-12 h-12 rounded-xl bg-white border border-outline-variant/70 p-1.5 flex items-center justify-center">
+                <img src={logoUrl} alt="Fatora ERP" className="w-full h-full object-contain" />
+              </div>
+              <div className="w-12 h-12 bg-error-container/40 text-destructive border border-destructive/30 rounded-xl flex items-center justify-center">
+                <AlertTriangle size={24} />
+              </div>
             </div>
-            
+
             <div className="space-y-2">
-              <h1 className="text-xl font-bold text-foreground">
+              <h1 className="font-headline text-xl font-bold text-foreground">
                 {isRTL ? 'عذراً، حدث خطأ غير متوقع' : 'Oops, an unexpected error occurred'}
               </h1>
-              <p className="text-sm text-muted-foreground">
-                {isRTL 
+              <p className="text-sm text-muted-foreground leading-relaxed">
+                {isRTL
                   ? 'لقد واجه التطبيق مشكلة. يمكنك إعادة تحميل الصفحة أو تصدير تفاصيل الخطأ لدعم العملاء.'
                   : 'The application encountered a problem. You can reload the page or export the error details for support.'}
               </p>
             </div>
 
-            <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-4">
+            <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-2">
               <button
+                type="button"
                 onClick={this.handleReload}
-                className="w-full sm:w-auto flex items-center justify-center gap-2 px-6 py-2.5 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors"
+                className="w-full sm:w-auto h-10 flex items-center justify-center gap-2 px-5 bg-primary text-primary-foreground rounded-[10px] text-sm font-semibold hover:bg-primary-hover transition-colors"
               >
-                <RefreshCcw size={18} />
+                <RefreshCcw size={16} />
                 {isRTL ? 'إعادة تحميل' : 'Reload Page'}
               </button>
               <button
+                type="button"
                 onClick={this.handleExport}
-                className="w-full sm:w-auto flex items-center justify-center gap-2 px-6 py-2.5 bg-muted text-foreground border border-border rounded-lg font-medium hover:bg-accent transition-colors"
+                className="w-full sm:w-auto h-10 flex items-center justify-center gap-2 px-5 bg-card text-foreground border border-border rounded-[10px] text-sm font-medium hover:bg-surface-container-low transition-colors"
               >
-                <Download size={18} />
+                <Download size={16} />
                 {isRTL ? 'تصدير الخطأ' : 'Export Error'}
               </button>
             </div>

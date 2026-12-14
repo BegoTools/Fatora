@@ -4,9 +4,16 @@ import type { RoleDefinition, PermissionModule, PermissionAction } from '@/types
 import * as authService from '@/services/auth';
 import type { AuthResult } from '@/services/auth';
 import { getRoles } from '@/services/roles';
-import { clearTenantLocalCache, forceSync, getActiveTeamId, resetFileStoreSession } from '@/db/fileStore';
-import { aiManager } from '@/services/ai';
+import { toast } from 'sonner';
+import i18n from '@/i18n';
+import { canHandOffConflict, canDiscardTenantCache, clearTenantLocalCache, forceSync, getActiveTeamId, resetFileStoreSession } from '@/db/fileStore';
 import { supabase } from '@/services/supabase';
+
+function clearAssistantHistory() {
+  void import('@/services/ai').then(({ aiManager }) => aiManager.clearHistory()).catch(() => {
+    console.warn('Assistant history cleanup unavailable');
+  });
+}
 
 interface AuthContextValue {
   user: User | null;
@@ -77,6 +84,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           });
         }
       } else if (event === 'SIGNED_OUT') {
+        resetFileStoreSession();
+        clearAssistantHistory();
         setIsPasswordRecovery(false);
         setUser(null);
       }
@@ -218,10 +227,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (previousTeamId && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
       await forceSync().catch(() => false);
     }
+    if (previousTeamId && !await canDiscardTenantCache(previousTeamId) && !await canHandOffConflict(previousTeamId).catch(() => false)) {
+      toast.error(i18n.language === 'ar'
+        ? 'لم يتم تسجيل الخروج. توجد بيانات لم نتأكد من مزامنتها. راجع حالة الحفظ والمزامنة ثم حاول مرة أخرى.'
+        : 'Sign-out paused. Check local storage and sync pending changes before signing out.');
+      return;
+    }
     await authService.logout();
     await clearTenantLocalCache(previousTeamId);
     resetFileStoreSession();
-    aiManager.clearHistory();
+    clearAssistantHistory();
     clearRecoveryUrlParams();
     setIsPasswordRecovery(false);
     setUser(null);
@@ -249,7 +264,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     await authService.logout();
     await clearTenantLocalCache(previousTeamId);
     resetFileStoreSession();
-    aiManager.clearHistory();
+    clearAssistantHistory();
     setUser(null);
   }, [user?.teamId]);
 

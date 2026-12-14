@@ -1,3 +1,5 @@
+import { generateIncomeStatement } from '../financials';
+import { scopeFinancials } from '../reconciliation';
 // ============================================================
 // Fatora ERP - بناء سياق البيانات للذكاء الاصطناعي
 // ============================================================
@@ -17,9 +19,9 @@ export interface AIContextScopeOptions {
 const isPostedDoc = (doc: { lifecycleStatus?: string }) => (doc.lifecycleStatus || 'posted') === 'posted';
 
 export function buildAIContext(state: AppState, scope?: AIContextScopeOptions): string {
-  const canView = (mod: PermissionModule) => (scope?.can ? scope.can(mod, 'view') : true);
+  const canView = (mod: PermissionModule) => (scope?.can ? scope.can(mod, 'view') : false);
   const branchId = scope?.branchId ?? state.activeBranchId;
-  const inBranch = <T extends { branchId?: string }>(row: T) => !branchId || !row.branchId || row.branchId === branchId;
+  const inBranch = <T extends { branchId?: string }>(row: T) => !branchId || row.branchId === branchId;
   const currency = state.company?.currencySymbol || 'ج.م';
 
   const lines: string[] = [
@@ -88,19 +90,9 @@ export function buildAIContext(state: AppState, scope?: AIContextScopeOptions): 
   }
 
   if (canView('reports')) {
-    const itemMap = new Map((state.items || []).map((i) => [i.id, i]));
-    const totalSales = postedSales.reduce((sum, inv) => sum + inv.total, 0);
-    const totalCOGS = postedSales.reduce(
-      (sum, inv) =>
-        sum +
-        inv.items.reduce((s, li) => {
-          const it = itemMap.get(li.itemId);
-          const cost = li.unitCost ?? it?.averageCost ?? it?.purchasePrice ?? 0;
-          return s + cost * li.quantity;
-        }, 0),
-      0,
-    );
-    lines.push(`- مجمل ربح المبيعات التقديري: ${(totalSales - totalCOGS).toLocaleString()} ${currency}`);
+    const statement = generateIncomeStatement(scopeFinancials(state, branchId));
+    lines.push(statement.costPending ? '- الربح بانتظار التحقق من التكلفة'
+      : `- مجمل ربح المبيعات: ${statement.grossProfit.toLocaleString()} ${currency}`);
   }
 
   if (canView('sales') && postedSales.length > 0) {

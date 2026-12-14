@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { mayDispatchDocument } from '@/context/appCommands';
 import { appReducer } from '@/context/AppContext';
 import { getDefaultState } from '@/db';
 import { closeTreasuryShift } from '@/services/treasuryControls';
@@ -530,5 +531,32 @@ describe('P0 cash and inventory integration flows', () => {
     expect(afterMaint.data.treasuryAccounts[0].balance).toBe(100);
     expect(afterMaint.data.transactions.some(t => t.category === 'Maintenance Deposit' && t.amount === 100)).toBe(true);
     expect(afterMaint.data.journalEntries?.some(j => j.sourceType === 'maintenance' && j.totalDebit === 100)).toBe(true);
+  });
+});
+
+describe('document and stock command boundaries', () => {
+  it('requires both action and module access for a sale', () => {
+    const action = { type: 'ADD_SALE' as const, payload: sale('s', 'a', null) };
+    expect(mayDispatchDocument(action, (_, permission) => permission === 'view')).toBe(false);
+    expect(mayDispatchDocument(action, (_, permission) => permission === 'create')).toBe(false);
+    expect(mayDispatchDocument(action, module => module === 'sales')).toBe(true);
+  });
+
+  it('rejects all lines when a product disappears before checkout', () => {
+    const state = context({ ...getDefaultState(), items: [item('a', 10)] });
+    const invoice = sale('s', 'a', null);
+    invoice.items.push(...sale('s2', 'missing', null).items);
+    expect(appReducer(state, { type: 'ADD_SALE', payload: invoice })).toBe(state);
+    expect(state.data.items[0].stockQuantity).toBe(10);
+    expect(state.data.transactions).toHaveLength(0);
+  });
+
+  it('rejects non-finite and stale stock requests without posting adjustments', () => {
+    const state = context({ ...getDefaultState(), items: [item('a', 2)] });
+    for (const type of ['STOCK_RECEIPT', 'STOCK_ISSUE', 'STOCK_DAMAGE'] as const) {
+      expect(appReducer(state, { type, payload: { itemId: 'a', quantity: Infinity } })).toBe(state);
+    }
+    expect(appReducer(state, { type: 'STOCK_ISSUE', payload: { itemId: 'a', quantity: 3 } })).toBe(state);
+    expect(appReducer(state, { type: 'STOCK_ADJUST', payload: { itemId: 'a', newQuantity: NaN } })).toBe(state);
   });
 });

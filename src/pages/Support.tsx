@@ -15,9 +15,14 @@ import {
   RefreshCw,
   Send,
   ShieldCheck,
-  X,
 } from 'lucide-react';
 import telegramQrImg from '@/assets/telegram-qr.jpg';
+import { PageHeader } from '@/components/ui/PageHeader';
+import { StatusBadge } from '@/components/ui/StatusBadge';
+import { StateFeedback } from '@/components/ui/StateFeedback';
+import { CodeToken } from '@/components/ui/CodeToken';
+import { Button } from '@/components/ui/button';
+import { ModalShell } from '@/components/ui/ModalShell';
 import { isTauri } from '@/db/fileStore';
 import { useAuth } from '@/context/AuthContext';
 import { useUpdates } from '@/context/UpdateContext';
@@ -393,67 +398,81 @@ export function Support() {
 
   return (
     <div className="space-y-6 max-w-6xl mx-auto">
+      <PageHeader
+        title={t('nav.support')}
+        subtitle={t('support.directChannelsDesc')}
+        actions={
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void checkForUpdates({ manual: true })}
+            disabled={status === 'checking' || status === 'downloading' || status === 'installing'}
+            className="gap-1.5"
+          >
+            <RefreshCw size={14} className={status === 'checking' ? 'animate-spin' : ''} />
+            <span>{status === 'checking' ? t('support.checkingUpdates') : t('support.checkUpdates')}</span>
+          </Button>
+        }
+      />
+
       {/* 1. Application Version & Updates */}
       <section className="bg-card rounded-xl border border-border p-6 space-y-4">
-        <div className={`flex flex-wrap items-center justify-between gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <LifeBuoy className="w-5 h-5 text-primary" />
             <h3 className="text-base font-bold text-foreground">{t('support.appInfoTitle')}</h3>
           </div>
-          <button
-            onClick={() => void checkForUpdates({ manual: true })}
-            disabled={status === 'checking' || status === 'downloading' || status === 'installing'}
-            className="flex items-center gap-2 px-4 py-2 rounded-lg bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 disabled:opacity-50"
-          >
-            <RefreshCw size={15} className={status === 'checking' ? 'animate-spin' : ''} />
-            {status === 'checking' ? t('support.checkingUpdates') : t('support.checkUpdates')}
-          </button>
+          {status === 'up_to_date' && (
+            <StatusBadge
+              tone="success"
+              icon={<CheckCircle2 size={12} />}
+              label={t('support.upToDate')}
+            />
+          )}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          <div className="rounded-lg border border-border p-3 bg-muted/20">
+          <div className="rounded-xl border border-border/70 p-3 bg-surface-container-low">
             <p className="text-xs text-muted-foreground">{t('support.currentVersion')}</p>
-            <p className="text-sm font-bold font-mono text-foreground mt-0.5">v{currentVersion}</p>
+            <p className="text-sm font-bold font-mono text-foreground mt-0.5"><bdi dir="ltr" className="bidi-isolate">v{currentVersion}</bdi></p>
           </div>
-          <div className="rounded-lg border border-border p-3 bg-muted/20">
+          <div className="rounded-xl border border-border/70 p-3 bg-surface-container-low">
             <p className="text-xs text-muted-foreground">{t('support.platformArch')}</p>
-            <p className="text-sm font-semibold font-mono text-foreground mt-0.5">{platform} / {arch}</p>
+            <p className="text-sm font-semibold font-mono text-foreground mt-0.5"><bdi dir="ltr" className="bidi-isolate">{platform} / {arch}</bdi></p>
           </div>
-          <div className="rounded-lg border border-border p-3 bg-muted/20">
+          <div className="rounded-xl border border-border/70 p-3 bg-surface-container-low">
             <p className="text-xs text-muted-foreground">{t('support.channel')}</p>
-            <p className="text-sm font-semibold font-mono text-foreground mt-0.5">{channel}</p>
+            <p className="text-sm font-semibold font-mono text-foreground mt-0.5"><bdi dir="ltr" className="bidi-isolate">{channel}</bdi></p>
           </div>
-          <div className="rounded-lg border border-border p-3 bg-muted/20">
+          <div className="rounded-xl border border-border/70 p-3 bg-surface-container-low">
             <p className="text-xs text-muted-foreground">{t('support.lastChecked')}</p>
-            <p className="text-xs font-medium text-foreground mt-1">
-              {lastCheckedAt ? new Date(lastCheckedAt).toLocaleString(isRTL ? 'ar-EG' : 'en-US') : t('support.neverChecked')}
+            <p className="text-xs font-mono text-foreground mt-1">
+              <bdi dir="ltr" className="bidi-isolate">
+                {lastCheckedAt ? new Date(lastCheckedAt).toLocaleString(isRTL ? 'ar-EG' : 'en-US') : t('support.neverChecked')}
+              </bdi>
             </p>
           </div>
         </div>
 
-        <div className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border px-3 py-2 bg-muted/10 ${isRTL ? 'flex-row-reverse' : ''}`}>
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/70 px-3 py-2 bg-surface-container-low">
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
             <span>{t('support.installId')}:</span>
-            <code className="font-mono text-foreground">{installId}</code>
+            <CodeToken className="text-foreground">{installId}</CodeToken>
           </div>
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="sm"
             onClick={() => void copyInstallId()}
-            className="text-xs text-primary hover:underline flex items-center gap-1"
+            className="h-7 px-2 text-xs text-primary hover:bg-primary/10 gap-1"
           >
-            <Copy size={13} /> {t('support.copyDiagnostics')}
-          </button>
+            <Copy size={13} />
+            <span>{t('support.copyDiagnostics')}</span>
+          </Button>
         </div>
 
-        {status === 'up_to_date' && (
-          <div className="flex items-center gap-2 text-xs text-emerald-600 dark:text-emerald-400">
-            <CheckCircle2 size={15} />
-            <span>{t('support.upToDate')}</span>
-          </div>
-        )}
-
         {status === 'error' && lastErrorCode && (
-          <div className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive space-y-1">
+          <div className="rounded-xl border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive space-y-1">
             <p className="font-semibold">{resolveUpdateErrorText(t, lastErrorCode)}</p>
             {activeIncidentRef && (
               <p className="font-mono">{t('updates.failedDesc', { ref: activeIncidentRef })}</p>
@@ -472,18 +491,13 @@ export function Support() {
               </p>
             </div>
             <div className="flex items-center gap-2">
-              <button
-                onClick={openWhatsNew}
-                className="px-3 py-1.5 rounded-lg border border-border text-xs font-medium hover:bg-accent"
-              >
+              <Button variant="outline" size="sm" onClick={openWhatsNew}>
                 {t('updates.whatsNew')}
-              </button>
-              <button
-                onClick={() => void requestUpdateInstall()}
-                className="px-4 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-medium hover:bg-primary/90 flex items-center gap-1.5"
-              >
-                <Download size={14} /> {t('updates.updateNow')}
-              </button>
+              </Button>
+              <Button size="sm" onClick={() => void requestUpdateInstall()} className="gap-1.5">
+                <Download size={14} />
+                <span>{t('updates.updateNow')}</span>
+              </Button>
             </div>
           </div>
         )}
@@ -491,7 +505,7 @@ export function Support() {
 
       {/* 2. Direct Technical Support Channels */}
       <section className="bg-card rounded-xl border border-border p-6 space-y-5">
-        <div className={`flex flex-wrap items-center justify-between gap-2 ${isRTL ? 'flex-row-reverse text-right' : ''}`}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-base font-bold text-foreground">{t('support.directChannelsTitle')}</h3>
             <p className="text-xs text-muted-foreground mt-1">{t('support.directChannelsDesc')}</p>
@@ -658,27 +672,23 @@ export function Support() {
         {/* Conversations Sidebar */}
         <section className="lg:col-span-4 space-y-4">
           <div className="bg-card rounded-xl border border-border p-5 space-y-3">
-            <div className={`flex items-center justify-between gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+            <div className="flex items-center justify-between gap-2">
               <h3 className="text-base font-bold text-foreground">{t('support.myTicketsTitle')}</h3>
-              <button
-                type="button"
-                onClick={startNewChat}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 transition"
-              >
+              <Button size="sm" onClick={startNewChat} className="h-8 px-3 text-xs gap-1.5">
                 <MessageSquarePlus size={14} />
                 <span>{t('support.newChatBtn')}</span>
-              </button>
+              </Button>
             </div>
 
             {isPlatformAdmin && (
-              <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-muted/50 border border-border">
+              <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-surface-container-low border border-border/70">
                 <button
                   type="button"
                   onClick={() => setInboxMode('mine')}
-                  className={`px-2 py-1.5 rounded-md text-xs font-medium transition ${
+                  className={`px-2 py-1.5 rounded-lg text-xs font-medium transition ${
                     inboxMode === 'mine'
-                      ? 'bg-card text-foreground shadow-sm'
-                      : 'text-muted-foreground hover:text-foreground'
+                      ? 'bg-primary text-primary-foreground shadow-sm'
+                      : 'text-muted-foreground hover:text-foreground hover:bg-card'
                   }`}
                 >
                   {t('support.adminTabMine')}
@@ -686,10 +696,10 @@ export function Support() {
                 <button
                   type="button"
                   onClick={() => setInboxMode('admin')}
-                  className={`flex items-center justify-center gap-1 px-2 py-1.5 rounded-md text-xs font-medium transition ${
+                  className={`flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium transition ${
                     inboxMode === 'admin'
-                      ? 'bg-card text-foreground shadow-sm'
-                      : 'text-muted-foreground hover:text-foreground'
+                      ? 'bg-primary text-primary-foreground shadow-sm'
+                      : 'text-muted-foreground hover:text-foreground hover:bg-card'
                   }`}
                 >
                   <Inbox size={12} />
@@ -699,7 +709,7 @@ export function Support() {
             )}
 
             {displayedTickets.length === 0 ? (
-              <p className="text-xs text-muted-foreground py-6 text-center">{t('support.noTickets')}</p>
+              <StateFeedback state="empty" title={t('support.noTickets')} />
             ) : (
               <div className="space-y-2 max-h-[380px] overflow-y-auto">
                 {displayedTickets.map((ticket) => {
@@ -713,30 +723,37 @@ export function Support() {
                       className={`w-full text-start rounded-xl border p-3 space-y-1.5 transition ${
                         selected
                           ? 'border-primary bg-primary/5 ring-1 ring-primary/30'
-                          : 'border-border hover:bg-muted/40'
+                          : 'border-border hover:bg-surface-container-low'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-mono font-semibold text-primary">{ticket.ticketRef}</span>
+                        <CodeToken className="text-primary">{ticket.ticketRef}</CodeToken>
                         <div className="flex items-center gap-1.5">
                           {unread > 0 && (
-                            <span className="px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-bold">
-                              {unread}
-                            </span>
+                            <StatusBadge tone="error" label={String(unread)} />
                           )}
-                          <span className="text-[11px] px-2 py-0.5 rounded-full bg-muted text-foreground">
-                            {statusLabel(ticket.status)}
-                          </span>
+                          <StatusBadge
+                            tone={
+                              ticket.status === 'resolved'
+                                ? 'success'
+                                : ticket.status === 'queued_offline'
+                                  ? 'warning'
+                                  : ticket.status === 'closed'
+                                    ? 'neutral'
+                                    : 'pending'
+                            }
+                            label={statusLabel(ticket.status)}
+                          />
                         </div>
                       </div>
                       <p className="text-sm font-medium text-foreground truncate">{ticket.subject}</p>
                       <div className="flex items-center justify-between text-[11px] text-muted-foreground">
                         <span>{categoryLabel(ticket.category)}</span>
-                        <span>
+                        <bdi dir="ltr" className="bidi-isolate font-mono">
                           {new Date(ticket.lastMessageAt || ticket.createdAtUtc).toLocaleDateString(
                             isRTL ? 'ar-EG' : 'en-US',
                           )}
-                        </span>
+                        </bdi>
                       </div>
                     </button>
                   );
@@ -748,28 +765,22 @@ export function Support() {
           <div className="bg-card rounded-xl border border-border p-5 space-y-3">
             <h3 className="text-base font-bold text-foreground">{t('support.externalSupportTitle')}</h3>
             {supportContact && (
-              <p className="text-xs text-foreground font-mono">{supportContact}</p>
+              <p className="text-xs text-foreground font-mono"><bdi dir="ltr" className="bidi-isolate">{supportContact}</bdi></p>
             )}
             <div className="space-y-2">
-              <button
-                type="button"
-                onClick={() => void copyDiagnosticsSummary()}
-                className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg border border-border text-xs font-medium hover:bg-accent"
-              >
-                <Copy size={14} /> {t('support.copyDiagnostics')}
-              </button>
-              <button
-                type="button"
-                onClick={() => void openExternalUrl(supportUrl)}
-                className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg border border-border text-xs font-medium hover:bg-accent"
-              >
-                <ExternalLink size={14} /> {t('support.openExternalChannel')}
-              </button>
+              <Button variant="outline" size="sm" onClick={() => void copyDiagnosticsSummary()} className="w-full gap-2 text-xs">
+                <Copy size={14} />
+                <span>{t('support.copyDiagnostics')}</span>
+              </Button>
+              <Button variant="outline" size="sm" onClick={() => void openExternalUrl(supportUrl)} className="w-full gap-2 text-xs">
+                <ExternalLink size={14} />
+                <span>{t('support.openExternalChannel')}</span>
+              </Button>
               <a
                 href="./support-recovery.html"
                 target="_blank"
                 rel="noopener noreferrer"
-                className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg border border-border text-xs font-medium hover:bg-accent text-foreground"
+                className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg border border-border text-xs font-medium hover:bg-surface-container-low text-foreground transition-colors"
               >
                 <LifeBuoy size={14} /> {t('support.openRecoveryPage')}
               </a>
@@ -785,15 +796,20 @@ export function Support() {
               <div className="border-b border-border pb-4 flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-1 min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-mono font-bold text-primary bg-primary/10 px-2 py-0.5 rounded">
-                      {activeTicket.ticketRef}
-                    </span>
-                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20">
-                      {t('support.chatLiveBadge')}
-                    </span>
-                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-muted text-foreground">
-                      {statusLabel(activeTicket.status)}
-                    </span>
+                    <CodeToken className="text-primary">{activeTicket.ticketRef}</CodeToken>
+                    <StatusBadge tone="success" pulse label={t('support.chatLiveBadge')} />
+                    <StatusBadge
+                      tone={
+                        activeTicket.status === 'resolved'
+                          ? 'success'
+                          : activeTicket.status === 'queued_offline'
+                            ? 'warning'
+                            : activeTicket.status === 'closed'
+                              ? 'neutral'
+                              : 'pending'
+                      }
+                      label={statusLabel(activeTicket.status)}
+                    />
                   </div>
                   <h3 className="text-base font-bold text-foreground truncate">{activeTicket.subject}</h3>
                   <p className="text-xs text-muted-foreground">{categoryLabel(activeTicket.category)}</p>
@@ -817,27 +833,26 @@ export function Support() {
                       <option value="closed">{t('support.statuses.closed')}</option>
                     </select>
                   )}
-                  <button
+                  <Button
                     type="button"
+                    variant="outline"
+                    size="icon"
+                    className="h-8 w-8 text-muted-foreground"
                     onClick={() => void loadMessagesForTicket(activeTicket)}
-                    className="p-2 rounded-lg border border-border hover:bg-accent text-muted-foreground"
                     title={t('common.refresh')}
+                    aria-label={t('common.refresh')}
                   >
                     <RefreshCw size={14} className={loadingMessages ? 'animate-spin' : ''} />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={startNewChat}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border text-xs font-medium hover:bg-accent"
-                  >
+                  </Button>
+                  <Button variant="outline" size="sm" onClick={startNewChat} className="h-8 px-3 text-xs gap-1.5">
                     <MessageSquarePlus size={14} />
                     <span>{t('support.newChatBtn')}</span>
-                  </button>
+                  </Button>
                 </div>
               </div>
 
               {/* Chat Messages Feed */}
-              <div className="flex-1 overflow-y-auto max-h-[380px] space-y-3 p-3 rounded-xl bg-muted/20 border border-border/60">
+              <div className="flex-1 overflow-y-auto max-h-[380px] space-y-3 p-3 rounded-xl bg-surface-container-low border border-border/60">
                 {messages.map((msg) => {
                   const isSupport = msg.senderType === 'support';
                   return (
@@ -848,8 +863,8 @@ export function Support() {
                       <div
                         className={`max-w-[82%] rounded-2xl px-4 py-2.5 text-sm shadow-sm ${
                           isSupport
-                            ? 'bg-card border border-border text-foreground rounded-tl-sm'
-                            : 'bg-primary text-primary-foreground rounded-tr-sm'
+                            ? 'bg-card border border-border text-foreground rounded-ss-sm'
+                            : 'bg-primary text-primary-foreground rounded-se-sm'
                         }`}
                       >
                         <div className="flex items-center gap-2 mb-1 text-[11px] opacity-80">
@@ -857,17 +872,19 @@ export function Support() {
                             {isSupport ? msg.senderName || t('support.chatSenderSupport') : t('support.chatSenderUser')}
                           </span>
                           {msg.deliveredVia === 'gmail_reply' && (
-                            <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px]">
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px]">
                               {t('support.chatViaGmailBadge')}
                             </span>
                           )}
                         </div>
                         <p className="whitespace-pre-wrap leading-relaxed">{msg.body}</p>
                         <p className="text-[10px] opacity-70 mt-1 text-end">
-                          {new Date(msg.createdAtUtc).toLocaleTimeString(isRTL ? 'ar-EG' : 'en-US', {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
+                          <bdi dir="ltr" className="bidi-isolate font-mono">
+                            {new Date(msg.createdAtUtc).toLocaleTimeString(isRTL ? 'ar-EG' : 'en-US', {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </bdi>
                         </p>
                       </div>
                     </div>
@@ -878,7 +895,7 @@ export function Support() {
 
               {/* Reply Composer */}
               {activeTicket.status === 'closed' ? (
-                <div className="rounded-xl border border-border bg-muted/40 p-3 text-xs text-muted-foreground text-center">
+                <div className="rounded-xl border border-border bg-surface-container-low p-3 text-xs text-muted-foreground text-center">
                   {t('support.chatClosedNotice')}
                 </div>
               ) : (
@@ -897,16 +914,16 @@ export function Support() {
                       }}
                       placeholder={t('support.chatReplyPlaceholder')}
                       disabled={sendingReply || activeTicket.status === 'queued_offline'}
-                      className="flex-1 px-3 py-2 border border-border rounded-xl text-sm bg-card text-foreground focus:outline-none focus:ring-2 focus:ring-primary resize-none"
+                      className="flex-1 px-3 py-2 border border-border rounded-xl text-sm bg-card text-foreground focus:outline-none focus:ring-2 focus:ring-primary/30 resize-none"
                     />
-                    <button
+                    <Button
                       type="submit"
                       disabled={sendingReply || !replyText.trim() || activeTicket.status === 'queued_offline'}
-                      className="px-4 py-2 rounded-xl bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 disabled:opacity-50 flex items-center gap-1.5 self-end"
+                      className="self-end gap-1.5"
                     >
                       <Send size={15} />
                       <span>{sendingReply ? t('support.chatSending') : t('support.chatSendBtn')}</span>
-                    </button>
+                    </Button>
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
                     <span>
@@ -919,7 +936,7 @@ export function Support() {
                           })
                         : ''}
                     </span>
-                    <span dir="ltr">{replyText.length}/2000</span>
+                    <bdi dir="ltr" className="bidi-isolate font-mono">{replyText.length}/2000</bdi>
                   </div>
                 </form>
               )}
@@ -929,10 +946,7 @@ export function Support() {
               <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-base font-bold text-foreground">{t('support.contactOwnerTitle')}</h3>
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[11px] font-medium border border-emerald-500/20">
-                    <Mail size={12} />
-                    {t('support.autoForwardGmailTag')}
-                  </span>
+                  <StatusBadge tone="success" icon={<Mail size={12} />} label={t('support.autoForwardGmailTag')} />
                 </div>
                 <p className="text-xs text-muted-foreground">{t('support.contactOwnerDesc')}</p>
               </div>
@@ -946,7 +960,7 @@ export function Support() {
                     <select
                       value={category}
                       onChange={(e) => setCategory(e.target.value as SupportTicketCategory)}
-                      className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-card text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+                      className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-card text-foreground focus:outline-none focus:ring-2 focus:ring-primary/30"
                     >
                       <option value="update">{t('support.categories.update')}</option>
                       <option value="crash">{t('support.categories.crash')}</option>
@@ -965,7 +979,7 @@ export function Support() {
                       onChange={(e) => setIncidentRef(e.target.value)}
                       placeholder={t('support.incidentRefPlaceholder')}
                       dir="ltr"
-                      className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono bg-card text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+                      className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono bg-card text-foreground focus:outline-none focus:ring-2 focus:ring-primary/30"
                     />
                   </div>
                 </div>
@@ -982,7 +996,7 @@ export function Support() {
                     value={subject}
                     onChange={(e) => setSubject(e.target.value)}
                     placeholder={t('support.subjectPlaceholder')}
-                    className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-card text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+                    className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-card text-foreground focus:outline-none focus:ring-2 focus:ring-primary/30"
                   />
                 </div>
 
@@ -998,17 +1012,17 @@ export function Support() {
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
                     placeholder={t('support.descriptionPlaceholder')}
-                    className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-card text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+                    className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-card text-foreground focus:outline-none focus:ring-2 focus:ring-primary/30"
                   />
                 </div>
 
-                <div className="rounded-lg border border-border bg-muted/20 p-3">
+                <div className="rounded-xl border border-border bg-surface-container-low p-3">
                   <button
                     type="button"
                     onClick={() => setShowDiagnostics((prev) => !prev)}
                     className="flex items-center gap-2 text-xs font-medium text-foreground"
                   >
-                    <ShieldCheck size={14} className="text-emerald-600" />
+                    <ShieldCheck size={14} className="text-emerald-600 dark:text-emerald-400" />
                     <span>{t('support.diagnosticsPreview')}</span>
                   </button>
                   {showDiagnostics && (
@@ -1019,14 +1033,10 @@ export function Support() {
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <button
-                    type="submit"
-                    disabled={submitting}
-                    className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 disabled:opacity-50"
-                  >
+                  <Button type="submit" disabled={submitting} className="gap-2">
                     <Send size={15} />
-                    {submitting ? t('support.submittingTicket') : t('support.submitTicket')}
-                  </button>
+                    <span>{submitting ? t('support.submittingTicket') : t('support.submitTicket')}</span>
+                  </Button>
                   {quota && (
                     <span className="text-[11px] text-muted-foreground">
                       {t('support.chatQuotaLabel', {
@@ -1046,34 +1056,14 @@ export function Support() {
 
       {/* Enlarged Telegram QR Modal */}
       {qrModalOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          onClick={() => setQrModalOpen(false)}
-          className="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-black/60"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="bg-card rounded-2xl border border-border shadow-2xl max-w-sm w-full p-5 space-y-4"
-          >
-            <div className={`flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
-              <h4 className="text-sm font-bold text-foreground">{t('support.telegramTitle')}</h4>
-              <button
-                type="button"
-                onClick={() => setQrModalOpen(false)}
-                className="p-1 rounded-lg hover:bg-accent text-muted-foreground"
-                aria-label={t('common.close')}
-              >
-                <X size={18} />
-              </button>
-            </div>
-            <div className="rounded-xl overflow-hidden border border-border bg-neutral-900">
-              <img
-                src={telegramQrImg}
-                alt={t('support.telegramQrAlt')}
-                className="w-full max-h-[60vh] object-contain mx-auto"
-              />
-            </div>
+        <ModalShell
+          open
+          onClose={() => setQrModalOpen(false)}
+          size="sm"
+          title={t('support.telegramTitle')}
+          icon={<QrCode size={18} className="text-primary" />}
+          closeOnBackdropClick
+          footer={
             <button
               type="button"
               onClick={() => void openExternalUrl(OWNER_SUPPORT_CHANNELS.telegramUrl)}
@@ -1083,8 +1073,16 @@ export function Support() {
               <span>{t('support.openTelegramBtn')}</span>
               <ExternalLink size={13} />
             </button>
+          }
+        >
+          <div className="rounded-xl overflow-hidden border border-border bg-neutral-900">
+            <img
+              src={telegramQrImg}
+              alt={t('support.telegramQrAlt')}
+              className="w-full max-h-[60vh] object-contain mx-auto"
+            />
           </div>
-        </div>
+        </ModalShell>
       )}
     </div>
   );

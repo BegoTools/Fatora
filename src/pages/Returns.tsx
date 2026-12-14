@@ -1,34 +1,93 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
-import { Plus, X, RotateCcw } from 'lucide-react';
-
+import { Eye, Plus, RotateCcw, Banknote, Receipt } from 'lucide-react';
+import { InvoiceView } from '@/components/invoice/InvoiceView';
 import { cashAvailableForSale, useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { generateId, generateInvoiceNumber } from '@/db';
 import { round2 } from '@/lib/money';
 import { getInvoiceEffectiveRemaining } from '@/services/treasuryControls';
+import { getAuthorizedWarehouses, hasWarehouseAccess } from '@/services/warehouse';
 import type { ReturnInvoice, SaleItem, AuditLogEntry } from '@/types';
+import { PageHeader } from '@/components/ui/PageHeader';
+import { StatCard } from '@/components/ui/StatCard';
+import { Button } from '@/components/ui/button';
+import { CodeToken } from '@/components/ui/CodeToken';
+import { StateFeedback } from '@/components/ui/StateFeedback';
+import { ModalShell } from '@/components/ui/ModalShell';
 
-const inp = 'w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary bg-card text-foreground';
+const invoicePageSize = 100;
+const inp =
+  'w-full px-3 py-2 border border-border rounded-[10px] text-sm focus:outline-none focus:ring-2 focus:ring-primary bg-card text-foreground';
 
 export function Returns() {
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
-  const { state, dispatch } = useApp();
+  const { state, dispatch, tryCommit } = useApp();
   const { user, can } = useAuth();
   const { returns, salesInvoices, customers } = state.data;
 
   const [showModal, setShowModal] = useState(false);
   const [invoiceId, setInvoiceId] = useState('');
+  const [invoiceQuery, setInvoiceQuery] = useState('');
+  const [invoicePage, setInvoicePage] = useState(0);
+  const [legacyWarehouseId, setLegacyWarehouseId] = useState('');
   const [qtys, setQtys] = useState<Record<string, number>>({});
   const [refund, setRefund] = useState('');
   const [refundManuallyEdited, setRefundManuallyEdited] = useState(false);
   const [notes, setNotes] = useState('');
+  const [viewReturn, setViewReturn] = useState<ReturnInvoice | null>(null);
 
-  const formatCurrency = (v: number) => `${(v || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
+  const authorizedWarehouses = useMemo(
+    () => getAuthorizedWarehouses(state.data, user, state.data.activeBranchId),
+    [state.data, user],
+  );
+  const warehouseLabel = (whId?: string) => {
+    if (!whId) return '—';
+    const wh = (state.data.warehouses || []).find(w => w.id === whId);
+    if (!wh) return whId;
+    return isRTL ? (wh.nameAr || wh.name) : (wh.name || wh.nameAr);
+  };
 
-  const selectedInvoice = salesInvoices.find(i => i.id === invoiceId);
+  const currencySymbol = state.data.company.currencySymbol || '';
+  const formatCurrency = (v: number) =>
+    `${round2(v || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${currencySymbol}`;
+
+  const totalReturnsValue = useMemo(
+    () => round2(returns.reduce((s, r) => s + (r.total || 0), 0)),
+    [returns],
+  );
+  const totalRefundedCash = useMemo(
+    () => round2(returns.reduce((s, r) => s + (r.refund || 0), 0)),
+    [returns],
+  );
+
+  const branchId = state.data.activeBranchId;
+  const eligibleInvoices = useMemo(() => showModal ? salesInvoices.filter(i =>
+    (i.lifecycleStatus || 'posted') === 'posted' && (!branchId || !i.branchId || i.branchId === branchId)
+  ).reverse() : [], [showModal, salesInvoices, branchId]);
+  const matchingInvoices = useMemo(() => {
+    const query = invoiceQuery.trim().toLowerCase();
+    return query ? eligibleInvoices.filter(i =>
+      `#${i.invoiceNumber} ${i.customerName}`.toLowerCase().includes(query)
+    ) : eligibleInvoices;
+  }, [eligibleInvoices, invoiceQuery]);
+  const pageCount = Math.max(1, Math.ceil(matchingInvoices.length / invoicePageSize));
+  const page = Math.min(invoicePage, pageCount - 1);
+  const pageInvoices = matchingInvoices.slice(page * invoicePageSize, (page + 1) * invoicePageSize);
+  const selectedInvoice = pageInvoices.find(i => i.id === invoiceId);
+  const selectInvoice = (id: string) => {
+    setInvoiceId(id);
+    setQtys({});
+    setRefundManuallyEdited(false);
+  };
+  const resolvedWarehouseId = selectedInvoice?.warehouseId
+    ? selectedInvoice.warehouseId
+    : (authorizedWarehouses.length === 1 ? authorizedWarehouses[0].id : legacyWarehouseId);
+  const hasReturnWarehouseAccess = Boolean(
+    resolvedWarehouseId && hasWarehouseAccess(state.data, resolvedWarehouseId, user, state.data.activeBranchId),
+  );
   const returnedQuantityByItem = new Map<string, number>();
   const returnedTotalByItem = new Map<string, number>();
   let priorReturnedTax = 0;
@@ -121,11 +180,21 @@ export function Returns() {
   }, [showModal, maxCashRefund, refundManuallyEdited]);
 
   const openNew = () => {
-    setInvoiceId(''); setQtys({}); setRefund(''); setRefundManuallyEdited(false); setNotes(''); setShowModal(true);
+    setInvoiceQuery('');
+    setInvoicePage(0);
+    setInvoiceId('');
+    setLegacyWarehouseId(authorizedWarehouses.length === 1 ? authorizedWarehouses[0].id : '');
+    setQtys({}); setRefund(''); setRefundManuallyEdited(false); setNotes(''); setShowModal(true);
   };
 
   const save = () => {
     if (returnItems.length === 0) return;
+    if (!resolvedWarehouseId || !hasReturnWarehouseAccess) {
+      toast.error(isRTL
+        ? 'اختر مخزناً مصرحاً به أو تأكد من صلاحيتك على مخزن الفاتورة الأصلية.'
+        : 'Select an authorized warehouse or verify access to the original invoice warehouse.');
+      return;
+    }
     const cust = selectedInvoice?.customerId ? customers.find(c => c.id === selectedInvoice.customerId) : undefined;
     const refundAmount = maxCashRefund > 0 ? round2(Math.max(0, Math.min(maxCashRefund, Number(refund) || 0))) : 0;
     const ret: ReturnInvoice = {
@@ -138,11 +207,12 @@ export function Returns() {
       items: returnItems,
       total: returnTotal,
       refund: refundAmount,
+      warehouseId: resolvedWarehouseId,
       notes: notes.trim(),
       createdAt: new Date().toISOString(),
       createdBy: user?.name || 'System',
     };
-    dispatch({ type: 'ADD_RETURN', payload: ret });
+    if (!tryCommit({ type: 'ADD_RETURN', payload: ret })) return;
     const audit: AuditLogEntry = {
       id: generateId('audit'), action: 'return.create', entityType: 'ReturnInvoice', entityId: ret.id,
       description: `${t('returns.newReturn')} #${ret.returnNumber}`, after: JSON.stringify(ret),
@@ -154,147 +224,274 @@ export function Returns() {
   };
 
   return (
-    <div className="space-y-4">
-      <div className={`flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
-        <h2 className="text-lg font-semibold text-foreground flex items-center gap-2"><RotateCcw size={20} /> {t('returns.title')}</h2>
-        {can('returns', 'create') && (
-          <button onClick={openNew} className="flex items-center gap-1.5 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90">
-            <Plus size={16} /> {t('returns.newReturn')}
-          </button>
-        )}
+    <div className="space-y-6">
+      <PageHeader
+        title={t('returns.title')}
+        subtitle={isRTL ? 'مراجعة وتسجيل مرتجعات المبيعات المرتبطة بالفواتير والمخازن' : 'Process and track customer returns linked to original sales invoices'}
+        actions={
+          can('returns', 'create') ? (
+            <Button type="button" onClick={openNew}>
+              <Plus size={16} />
+              {t('returns.newReturn')}
+            </Button>
+          ) : undefined
+        }
+      />
+
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <StatCard
+          title={t('returns.title')}
+          value={<bdi dir="ltr" className="bidi-isolate">{returns.length}</bdi>}
+          icon={<RotateCcw size={18} />}
+          iconTone="primary"
+        />
+        <StatCard
+          title={t('returns.returnTotal')}
+          value={<bdi dir="ltr" className="bidi-isolate">{formatCurrency(totalReturnsValue)}</bdi>}
+          icon={<Receipt size={18} />}
+          iconTone="warning"
+        />
+        <StatCard
+          title={t('returns.refund')}
+          value={<bdi dir="ltr" className="bidi-isolate">{formatCurrency(totalRefundedCash)}</bdi>}
+          icon={<Banknote size={18} />}
+          iconTone="error"
+        />
       </div>
 
-      <div className="bg-card rounded-xl border border-border overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="bg-muted/30 text-xs text-muted-foreground uppercase">
-                <th className={`px-4 py-3 ${isRTL ? 'text-right' : 'text-left'}`}>{t('returns.returnNumber')}</th>
-                <th className={`px-4 py-3 ${isRTL ? 'text-right' : 'text-left'}`}>{t('returns.originalInvoice')}</th>
-                <th className={`px-4 py-3 ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.customer')}</th>
-                <th className={`px-4 py-3 ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.items')}</th>
-                <th className={`px-4 py-3 ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.total')}</th>
-                <th className={`px-4 py-3 ${isRTL ? 'text-right' : 'text-left'}`}>{t('returns.refund')}</th>
-                <th className={`px-4 py-3 ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.date')}</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border">
-              {returns.length === 0 && (
-                <tr><td colSpan={7} className="px-4 py-8 text-center text-muted-foreground">{t('returns.empty')}</td></tr>
-              )}
-              {returns.slice().reverse().map(r => (
-                <tr key={r.id} className="hover:bg-muted/50">
-                  <td className="px-4 py-3 font-mono text-primary">{r.returnNumber}</td>
-                  <td className="px-4 py-3 font-mono text-muted-foreground">{r.originalInvoiceNumber}</td>
-                  <td className="px-4 py-3">{r.customerName}</td>
-                  <td className="px-4 py-3 text-muted-foreground">{r.items.length}</td>
-                  <td className="px-4 py-3 font-mono">{formatCurrency(r.total)}</td>
-                  <td className="px-4 py-3 font-mono text-destructive">{formatCurrency(r.refund)}</td>
-                  <td className="px-4 py-3 text-muted-foreground whitespace-nowrap">{new Date(r.createdAt).toLocaleDateString()}</td>
+      {returns.length === 0 ? (
+        <StateFeedback
+          state="empty"
+          title={t('returns.empty')}
+          description={isRTL ? 'يمكنك تسجيل مرتجع جديد من الزر أعلاه لاختيار الفاتورة الأصلية.' : 'Create a new return above by selecting an eligible posted sale.'}
+          actionLabel={can('returns', 'create') ? t('returns.newReturn') : undefined}
+          onAction={can('returns', 'create') ? openNew : undefined}
+        />
+      ) : (
+        <div className="bg-card rounded-xl border border-border overflow-hidden shadow-xs">
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="bg-surface-container-low text-xs text-muted-foreground border-b border-border">
+                  <th className="px-4 py-3 text-start font-semibold">{t('returns.returnNumber')}</th>
+                  <th className="px-4 py-3 text-start font-semibold">{t('returns.originalInvoice')}</th>
+                  <th className="px-4 py-3 text-start font-semibold">{t('common.customer')}</th>
+                  <th className="px-4 py-3 text-start font-semibold">{isRTL ? 'المخزن' : 'Warehouse'}</th>
+                  <th className="px-4 py-3 text-start font-semibold">{t('common.items')}</th>
+                  <th className="px-4 py-3 text-start font-semibold">{t('common.total')}</th>
+                  <th className="px-4 py-3 text-start font-semibold">{t('returns.refund')}</th>
+                  <th className="px-4 py-3 text-start font-semibold">{t('common.date')}</th>
+                  <th className="px-4 py-3 text-start font-semibold">{t('common.actions')}</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {showModal && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
-          <div className="bg-card rounded-xl shadow-xl w-full max-w-lg max-h-[92vh] overflow-hidden flex flex-col">
-            <div className={`p-5 border-b border-border flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
-              <h3 className="text-lg font-semibold text-foreground">{t('returns.newReturn')}</h3>
-              <button onClick={() => setShowModal(false)} className="p-1.5 rounded hover:bg-accent"><X size={18} /></button>
-            </div>
-            <div className="p-5 space-y-4 overflow-y-auto">
-              <div>
-                <label className="block text-xs text-muted-foreground mb-1">{t('returns.originalInvoice')}</label>
-                <select value={invoiceId} onChange={e => { setInvoiceId(e.target.value); setQtys({}); setRefundManuallyEdited(false); }} className={inp}>
-                  <option value="">{t('returns.selectInvoice')}</option>
-                  {salesInvoices
-                    .filter(i => (i.lifecycleStatus || 'posted') === 'posted' && (!state.data.activeBranchId || !i.branchId || i.branchId === state.data.activeBranchId))
-                    .slice()
-                    .reverse()
-                    .map(i => (
-                    <option key={i.id} value={i.id}>#{i.invoiceNumber} — {i.customerName} — {formatCurrency(i.total)}</option>
-                  ))}
-                </select>
-              </div>
-
-              {selectedInvoice && (
-                <div className="border border-border rounded-lg divide-y divide-border">
-                  {selectedInvoice.items.map((li, index) => {
-                    const lineKey = `${index}:${li.itemId}`;
-                    const returnedBeforeThisLine = selectedInvoice.items.slice(0, index)
-                      .reduce((sum, previous, previousIndex) => previous.itemId === li.itemId
-                        ? sum + Math.max(0, qtys[`${previousIndex}:${previous.itemId}`] || 0)
-                        : sum, 0);
-                    const available = Math.max(0, li.quantity - (returnedQuantityByItem.get(li.itemId) || 0) - returnedBeforeThisLine);
-                    return (
-                    <div key={lineKey} className={`flex items-center gap-3 p-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                      <div className="flex-1 min-w-0">
-                        <p className="text-sm text-foreground truncate">{li.itemName}</p>
-                        <p className="text-xs text-muted-foreground font-mono">{formatCurrency(li.unitPrice)} × {li.quantity} — المتاح للإرجاع: {available}</p>
-                      </div>
-                      <input
-                        type="number" min={0} max={available}
-                        value={qtys[lineKey] || 0}
-                        onChange={e => setQtys({ ...qtys, [lineKey]: Math.max(0, Math.min(available, Number(e.target.value))) })}
-                        className="w-16 text-center text-sm font-mono border border-border rounded-md py-1 bg-card focus:ring-2 focus:ring-primary focus:outline-none"
-                      />
-                    </div>
-                  );})}
-                </div>
-              )}
-
-              <div className={`flex justify-between text-sm font-medium ${isRTL ? 'flex-row-reverse' : ''}`}>
-                <span className="text-muted-foreground">{t('returns.returnTotal')}</span>
-                <span className="font-mono text-primary">{formatCurrency(returnTotal)}</span>
-              </div>
-              {returnTaxAmt > 0 && (
-                <div className={`flex justify-between text-xs text-muted-foreground ${isRTL ? 'flex-row-reverse' : ''}`}>
-                  <span>{isRTL ? 'تشمل ضريبة القيمة المضافة المستردة' : 'Includes Reversed VAT'}</span>
-                  <span className="font-mono">{formatCurrency(returnTaxAmt)}</span>
-                </div>
-              )}
-
-              <div>
-                <div className={`flex justify-between text-xs text-muted-foreground mb-1 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                  <label>{t('returns.refund')}</label>
-                  <span>{isRTL ? `الحد المتاح للاسترداد النقدي: ${formatCurrency(maxCashRefund)}` : `Max cash refund: ${formatCurrency(maxCashRefund)}`}</span>
-                </div>
-                <input
-                  type="number"
-                  min={0}
-                  max={maxCashRefund}
-                  disabled={maxCashRefund <= 0}
-                  value={maxCashRefund <= 0 ? '0' : refund}
-                  onChange={e => {
-                    setRefundManuallyEdited(true);
-                    const v = Math.max(0, Math.min(maxCashRefund, Number(e.target.value) || 0));
-                    setRefund(e.target.value === '' ? '' : String(v));
-                  }}
-                  placeholder={String(maxCashRefund)}
-                  className={`${inp} font-mono disabled:opacity-50`}
-                />
-                <p className="text-[11px] text-muted-foreground mt-1">
-                  {isUnpaidCreditInvoice
-                    ? (isRTL ? 'الفاتورة أصلها آجل غير مدفوع — قيمة المرتجع تُخصم تلقائياً من رصيد العميل دون صرف نقدية.' : 'Original sale was unpaid credit — return reduces customer balance with no cash disbursement.')
-                    : t('returns.refundHint')}
-                </p>
-              </div>
-
-              <div>
-                <label className="block text-xs text-muted-foreground mb-1">{t('customers.notes')}</label>
-                <textarea value={notes} onChange={e => setNotes(e.target.value)} rows={2} className={inp} />
-              </div>
-
-              <div className={`flex justify-end gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                <button onClick={() => setShowModal(false)} className="px-4 py-2 border border-border rounded-lg text-sm text-muted-foreground">{t('common.cancel')}</button>
-                <button onClick={save} disabled={returnItems.length === 0} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50">{t('common.save')}</button>
-              </div>
-            </div>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {returns.slice().reverse().map(r => (
+                  <tr key={r.id} className="hover:bg-surface-container-low transition-colors">
+                    <td className="px-4 py-3"><CodeToken className="text-primary font-semibold text-xs">{r.returnNumber}</CodeToken></td>
+                    <td className="px-4 py-3"><CodeToken className="text-muted-foreground text-xs">{r.originalInvoiceNumber}</CodeToken></td>
+                    <td className="px-4 py-3 font-medium text-foreground">{r.customerName}</td>
+                    <td className="px-4 py-3 text-xs text-muted-foreground">{warehouseLabel(r.warehouseId)}</td>
+                    <td className="px-4 py-3 text-muted-foreground font-numeric">{r.items.length}</td>
+                    <td className="px-4 py-3"><bdi dir="ltr" className="font-mono tabular-nums bidi-isolate">{formatCurrency(r.total)}</bdi></td>
+                    <td className="px-4 py-3 text-destructive font-medium"><bdi dir="ltr" className="font-mono tabular-nums bidi-isolate">{formatCurrency(r.refund)}</bdi></td>
+                    <td className="px-4 py-3 text-muted-foreground whitespace-nowrap"><CodeToken className="text-xs">{new Date(r.createdAt).toLocaleDateString(isRTL ? 'ar-EG' : 'en-US')}</CodeToken></td>
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      <button
+                        type="button"
+                        aria-label={t('invoice.view')}
+                        title={t('invoice.view')}
+                        onClick={() => setViewReturn(r)}
+                        className="p-1.5 rounded-[8px] hover:bg-primary/10 text-primary transition-colors"
+                      >
+                        <Eye size={15} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         </div>
+      )}
+
+      <ModalShell
+        open={showModal}
+        onClose={() => setShowModal(false)}
+        title={t('returns.newReturn')}
+        icon={<RotateCcw size={18} />}
+        size="lg"
+        footer={
+          <>
+            <Button type="button" variant="outline" onClick={() => setShowModal(false)}>
+              {t('common.cancel')}
+            </Button>
+            <Button
+              type="button"
+              onClick={save}
+              disabled={returnItems.length === 0 || !resolvedWarehouseId || !hasReturnWarehouseAccess}
+            >
+              {t('common.save')}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <div>
+            {eligibleInvoices.length > invoicePageSize && (
+              <div className="mb-2 space-y-2">
+                <input id="return-sale-search" type="search" className={inp}
+                  aria-label={isRTL ? 'بحث برقم الفاتورة أو اسم العميل' : 'Search by invoice number or customer'}
+                  placeholder={isRTL ? 'رقم الفاتورة أو اسم العميل' : 'Invoice number or customer'}
+                  value={invoiceQuery} onChange={e => {
+                    setInvoiceQuery(e.target.value);
+                    setInvoicePage(0);
+                    selectInvoice('');
+                  }} />
+                <div className="flex items-center justify-between gap-2 text-sm">
+                  <Button type="button" variant="outline" disabled={!page}
+                    onClick={() => { setInvoicePage(page - 1); selectInvoice(''); }}>
+                    {isRTL ? 'السابق' : 'Previous'}
+                  </Button>
+                  <span role="status">{matchingInvoices.length ? <bdi dir="ltr">{page + 1} / {pageCount}</bdi>
+                    : (isRTL ? 'لا توجد نتائج' : 'No matches')}</span>
+                  <Button type="button" variant="outline" disabled={page + 1 >= pageCount}
+                    onClick={() => { setInvoicePage(page + 1); selectInvoice(''); }}>
+                    {isRTL ? 'التالي' : 'Next'}
+                  </Button>
+                </div>
+              </div>
+            )}
+            <label htmlFor="return-sale" className="block text-xs font-medium text-muted-foreground mb-1">{t('returns.originalInvoice')}</label>
+            <select id="return-sale" value={selectedInvoice?.id ?? ''} onChange={e => selectInvoice(e.target.value)} className={inp}>
+              <option value="">{t('returns.selectInvoice')}</option>
+              {pageInvoices.map(i => (
+                  <option key={i.id} value={i.id}>#{i.invoiceNumber} — {i.customerName} — {formatCurrency(i.total)}</option>
+                ))}
+            </select>
+          </div>
+
+          {selectedInvoice && (
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-muted-foreground mb-1">{isRTL ? 'مخزن الإرجاع' : 'Return Warehouse'}</label>
+                {selectedInvoice.warehouseId ? (
+                  <div className={`px-3 py-2 rounded-[10px] border text-xs font-medium ${hasReturnWarehouseAccess ? 'border-border bg-surface-container-low text-foreground' : 'border-destructive/40 bg-destructive/10 text-destructive'}`}>
+                    {warehouseLabel(selectedInvoice.warehouseId)}
+                    {!hasReturnWarehouseAccess && (
+                      <span className="block mt-1 font-normal">
+                        {isRTL ? 'ليست لديك صلاحية الإرجاع إلى مخزن هذه الفاتورة.' : 'You do not have access to this invoice warehouse.'}
+                      </span>
+                    )}
+                  </div>
+                ) : authorizedWarehouses.length === 0 ? (
+                  <div className="px-3 py-2 rounded-[10px] border border-destructive/40 bg-destructive/10 text-destructive text-xs">
+                    {isRTL ? 'لا يوجد مخزن مصرح به لتنفيذ المرتجع.' : 'No authorized warehouse available.'}
+                  </div>
+                ) : authorizedWarehouses.length === 1 ? (
+                  <div className="px-3 py-2 rounded-[10px] border border-border bg-surface-container-low text-xs font-medium text-foreground">
+                    {warehouseLabel(authorizedWarehouses[0].id)}
+                  </div>
+                ) : (
+                  <select
+                    value={legacyWarehouseId}
+                    onChange={e => setLegacyWarehouseId(e.target.value)}
+                    className={inp}
+                  >
+                    <option value="">{isRTL ? 'اختر مخزن الاستلام...' : 'Select receiving warehouse...'}</option>
+                    {authorizedWarehouses.map(wh => (
+                      <option key={wh.id} value={wh.id}>{isRTL ? (wh.nameAr || wh.name) : (wh.name || wh.nameAr)}</option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
+              <div className="border border-border rounded-xl divide-y divide-border overflow-hidden">
+                {selectedInvoice.items.map((li, index) => {
+                  const lineKey = `${index}:${li.itemId}`;
+                  const returnedBeforeThisLine = selectedInvoice.items.slice(0, index)
+                    .reduce((sum, previous, previousIndex) => previous.itemId === li.itemId
+                      ? sum + Math.max(0, qtys[`${previousIndex}:${previous.itemId}`] || 0)
+                      : sum, 0);
+                  const available = Math.max(0, li.quantity - (returnedQuantityByItem.get(li.itemId) || 0) - returnedBeforeThisLine);
+                  return (
+                    <div key={lineKey} className="flex items-center justify-between gap-3 p-3 bg-card">
+                      <div className="flex-1 min-w-0">
+                        <p className="text-sm font-medium text-foreground truncate">{li.itemName}</p>
+                        <p className="text-xs text-muted-foreground font-mono tabular-nums mt-0.5">
+                          <bdi dir="ltr" className="bidi-isolate">{formatCurrency(li.unitPrice)} × {li.quantity}</bdi>
+                          {' · '}
+                          {isRTL ? 'المتاح للإرجاع' : 'Available'}: {available}
+                        </p>
+                      </div>
+                      <input
+                        type="number"
+                        min={0}
+                        max={available}
+                        value={qtys[lineKey] || 0}
+                        onChange={e => setQtys({ ...qtys, [lineKey]: Math.max(0, Math.min(available, Number(e.target.value))) })}
+                        aria-label={`${li.itemName} ${t('common.quantity')}`}
+                        className="w-20 text-center text-sm font-mono tabular-nums border border-border rounded-[10px] py-1.5 bg-surface-container-low text-foreground focus:ring-2 focus:ring-primary focus:outline-none"
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="rounded-xl bg-surface-container-low border border-border p-3.5 space-y-2">
+            <div className="flex justify-between text-sm font-semibold">
+              <span className="text-muted-foreground">{t('returns.returnTotal')}</span>
+              <bdi dir="ltr" className="font-mono text-primary tabular-nums bidi-isolate">{formatCurrency(returnTotal)}</bdi>
+            </div>
+            {returnTaxAmt > 0 && (
+              <div className="flex justify-between text-xs text-muted-foreground">
+                <span>{isRTL ? 'تشمل ضريبة القيمة المضافة المستردة' : 'Includes Reversed VAT'}</span>
+                <bdi dir="ltr" className="font-mono tabular-nums bidi-isolate">{formatCurrency(returnTaxAmt)}</bdi>
+              </div>
+            )}
+          </div>
+
+          <div>
+            <div className="flex justify-between text-xs text-muted-foreground mb-1">
+              <label>{t('returns.refund')}</label>
+              <span>{isRTL ? `الحد المتاح للاسترداد النقدي: ${formatCurrency(maxCashRefund)}` : `Max cash refund: ${formatCurrency(maxCashRefund)}`}</span>
+            </div>
+            <input
+              type="number"
+              min={0}
+              max={maxCashRefund}
+              disabled={maxCashRefund <= 0}
+              value={maxCashRefund <= 0 ? '0' : refund}
+              onChange={e => {
+                setRefundManuallyEdited(true);
+                const v = Math.max(0, Math.min(maxCashRefund, Number(e.target.value) || 0));
+                setRefund(e.target.value === '' ? '' : String(v));
+              }}
+              placeholder={String(maxCashRefund)}
+              className={`${inp} font-mono tabular-nums disabled:opacity-50`}
+            />
+            <p className="text-[11px] text-muted-foreground mt-1">
+              {isUnpaidCreditInvoice
+                ? (isRTL ? 'الفاتورة أصلها آجل غير مدفوع — قيمة المرتجع تُخصم تلقائياً من رصيد العميل دون صرف نقدية.' : 'Original sale was unpaid credit — return reduces customer balance with no cash disbursement.')
+                : t('returns.refundHint')}
+            </p>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-muted-foreground mb-1">{t('customers.notes')}</label>
+            <textarea value={notes} onChange={e => setNotes(e.target.value)} rows={2} className={inp} />
+          </div>
+        </div>
+      </ModalShell>
+
+      {viewReturn && (
+        <InvoiceView
+          invoice={viewReturn}
+          type="return"
+          party={customers.find(c => c.id === viewReturn.customerId)}
+          onClose={() => setViewReturn(null)}
+        />
       )}
     </div>
   );

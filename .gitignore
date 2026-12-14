@@ -47,3 +47,8 @@ testsprite_tests/tmp/config.json
 # Updater signing keys (never commit private keys)
 *.key
 fatora-updater*
+
+# Local recovery points and isolated release checks
+.rollback/
+.tmp/
+/New UI.zip

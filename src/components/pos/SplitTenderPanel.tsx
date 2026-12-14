@@ -8,7 +8,13 @@ interface SplitTenderPanelProps {
   formatCurrency: (value: number) => string;
 }
 
-const collectedMethods: PosPaymentMethod[] = ['cash', 'card', 'wallet'];
+const collectedMethods = ['cash', 'card', 'wallet'] as const;
+
+const methodLabels: Record<(typeof collectedMethods)[number], { ar: string; en: string }> = {
+  cash: { ar: 'نقدي', en: 'Cash' },
+  card: { ar: 'بطاقة', en: 'Card' },
+  wallet: { ar: 'محفظة', en: 'Wallet' },
+};
 
 export function SplitTenderPanel({ isRTL, totalDue, tenders, onChange, formatCurrency }: SplitTenderPanelProps) {
   const setAmount = (method: PosPaymentMethod, rawValue: string) => {
@@ -22,18 +28,47 @@ export function SplitTenderPanel({ isRTL, totalDue, tenders, onChange, formatCur
   const cashChange = !overNonCash && paid > due ? roundMoney(paid - due) : 0;
 
   return (
-    <div className="space-y-2" data-testid="split-tender-panel">
-      <div className="flex justify-between text-xs text-muted-foreground"><span>{isRTL ? 'دفعة + آجل' : 'Payment + credit remainder'}</span><span>{formatCurrency(Math.max(0, roundMoney(due - paid)))}</span></div>
+    <div
+      className="space-y-2.5 rounded-[10px] border border-border bg-surface-container-low p-3"
+      data-testid="split-tender-panel"
+    >
+      <div className="flex items-center justify-between text-xs text-muted-foreground">
+        <span>{isRTL ? 'دفعة + آجل' : 'Payment + credit remainder'}</span>
+        <bdi dir="ltr" className="font-mono font-medium tabular-nums text-foreground">
+          {formatCurrency(Math.max(0, roundMoney(due - paid)))}
+        </bdi>
+      </div>
       <div className="grid grid-cols-3 gap-2">
         {collectedMethods.map(method => {
           const tender = tenders.find(value => value.method === method) ?? { method, amount: 0 };
-          return <label key={method} className="text-[11px] text-muted-foreground capitalize">{method}
-            <input aria-label={`${method} split amount`} type="number" min="0" value={tender.amount || ''} onChange={event => setAmount(method, event.target.value)} className="mt-1 w-full rounded border border-border bg-card px-2 py-1 font-mono text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary" />
-          </label>;
+          const label = isRTL ? methodLabels[method].ar : methodLabels[method].en;
+          return (
+            <label key={method} className="text-[11px] font-medium text-muted-foreground">
+              <span className="block truncate">{label}</span>
+              <input
+                aria-label={`${method} split amount`}
+                type="number"
+                min="0"
+                step="0.01"
+                value={tender.amount || ''}
+                onChange={event => setAmount(method, event.target.value)}
+                className="mt-1 w-full rounded-[8px] border border-border bg-card px-2 py-1.5 font-mono text-sm text-foreground tabular-nums focus:outline-none focus:ring-2 focus:ring-primary"
+              />
+            </label>
+          );
         })}
       </div>
-      {overNonCash && <p className="text-xs text-destructive">{isRTL ? 'إجمالي الدفعات غير النقدية لا يجوز أن يتجاوز المستحق.' : 'Non-cash tenders cannot exceed the amount due.'}</p>}
-      {cashChange > 0 && <p className="text-xs text-emerald-600 dark:text-emerald-400 font-mono">{isRTL ? `الباقي للعميل: ${formatCurrency(cashChange)}` : `Change due: ${formatCurrency(cashChange)}`}</p>}
+      {overNonCash && (
+        <p className="text-xs font-medium text-destructive">
+          {isRTL ? 'إجمالي الدفعات غير النقدية لا يجوز أن يتجاوز المستحق.' : 'Non-cash tenders cannot exceed the amount due.'}
+        </p>
+      )}
+      {cashChange > 0 && (
+        <p className="text-xs text-emerald-600 dark:text-emerald-400 font-mono tabular-nums">
+          {isRTL ? 'الباقي للعميل:' : 'Change due:'}{' '}
+          <bdi dir="ltr">{formatCurrency(cashChange)}</bdi>
+        </p>
+      )}
     </div>
   );
 }

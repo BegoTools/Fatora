@@ -1,20 +1,28 @@
 import { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Mail, Lock, User as UserIcon, Loader2, Eye, EyeOff, Globe, KeyRound, CheckCircle2, ArrowLeft, ArrowRight } from 'lucide-react';
+import {
+  Mail, Lock, User as UserIcon, Loader2, Eye, EyeOff, Globe,
+  KeyRound, CheckCircle2, ArrowLeft, ArrowRight, Moon, Sun, AlertCircle,
+} from 'lucide-react';
 import { toast } from 'sonner';
-import logoUrl from '@/assets/logo.png';
 import { useAuth } from '@/context/AuthContext';
 import * as authService from '@/services/auth';
 import type { AuthResult, RecoveryMethod } from '@/services/auth';
+import { BrandMark } from '@/components/ui/BrandMark';
+import { applyDocumentDirection, applyTheme, getSavedTheme, type ThemeMode } from '@/lib/bootstrapTheme';
 
 type LoginMode = 'login' | 'register' | 'forgot' | 'reset';
 
 export function Login() {
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
-  const { login, loginWithGoogle, register, isPasswordRecovery, beginPasswordRecovery, completePasswordReset, cancelPasswordRecovery } = useAuth();
+  const {
+    login, loginWithGoogle, register, isPasswordRecovery,
+    beginPasswordRecovery, completePasswordReset, cancelPasswordRecovery,
+  } = useAuth();
 
   const [mode, setMode] = useState<LoginMode>(() => (isPasswordRecovery ? 'reset' : 'login'));
+  const [theme, setTheme] = useState<ThemeMode>(() => getSavedTheme());
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -33,6 +41,10 @@ export function Login() {
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    applyDocumentDirection(i18n.language);
+  }, [i18n.language]);
 
   useEffect(() => {
     if (isPasswordRecovery) {
@@ -229,42 +241,63 @@ export function Login() {
 
   const toggleLanguage = () => {
     const newLang = i18n.language === 'en' ? 'ar' : 'en';
-    i18n.changeLanguage(newLang);
+    void i18n.changeLanguage(newLang);
     localStorage.setItem('i18nextLng', newLang);
-    document.documentElement.dir = newLang === 'ar' ? 'rtl' : 'ltr';
-    document.documentElement.lang = newLang;
+    applyDocumentDirection(newLang);
+  };
+
+  const toggleTheme = () => {
+    const next: ThemeMode = theme === 'dark' ? 'light' : 'dark';
+    setTheme(applyTheme(next, true));
   };
 
   const subtitleText = mode === 'login'
-    ? (isRTL ? 'سجّل الدخول للمتابعة' : 'Sign in to continue')
+    ? (isRTL ? 'سجّل الدخول للمتابعة إلى مساحة العمل' : 'Sign in to continue to your workspace')
     : mode === 'register'
-      ? (isRTL ? 'أنشئ حسابك للبدء' : 'Create your account to get started')
+      ? (isRTL ? 'أنشئ حسابك لبدء إدارة متجرك' : 'Create your account to get started')
       : mode === 'forgot'
         ? (isRTL ? 'استعادة كلمة المرور عبر البريد الإلكتروني' : 'Recover password via email verification')
         : (isRTL ? 'أدخل كلمة المرور الجديدة لحسابك' : 'Choose a new password for your account');
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-primary/10 via-background to-background p-4" dir={isRTL ? 'rtl' : 'ltr'}>
-      <button
-        onClick={toggleLanguage}
-        className={`absolute top-4 ${isRTL ? 'left-4' : 'right-4'} flex items-center gap-2 px-3 py-2 rounded-lg text-sm text-muted-foreground hover:bg-accent transition-colors`}
-      >
-        <Globe size={16} />
-        {isRTL ? 'English' : 'العربية'}
-      </button>
+    <div
+      className="min-h-screen relative flex flex-col justify-between bg-background text-foreground p-4 sm:p-6 overflow-x-hidden"
+      dir={isRTL ? 'rtl' : 'ltr'}
+    >
+      {/* Subtle tonal top bar */}
+      <header className="w-full max-w-5xl mx-auto flex items-center justify-end gap-2">
+        <button
+          type="button"
+          onClick={toggleTheme}
+          aria-label={t('app.toggleTheme')}
+          className="inline-flex items-center gap-1.5 h-9 px-3 rounded-[10px] border border-border bg-card text-xs font-medium text-on-surface-variant hover:bg-surface-container-low hover:text-foreground transition-colors"
+        >
+          {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+          <span>{theme === 'dark' ? t('app.lightMode') : t('app.darkMode')}</span>
+        </button>
+        <button
+          type="button"
+          onClick={toggleLanguage}
+          aria-label={t('common.language')}
+          className="inline-flex items-center gap-1.5 h-9 px-3 rounded-[10px] border border-border bg-card text-xs font-medium text-on-surface-variant hover:bg-surface-container-low hover:text-foreground transition-colors"
+        >
+          <Globe size={15} />
+          <span>{isRTL ? 'English' : 'العربية'}</span>
+        </button>
+      </header>
 
-      <div className="w-full max-w-md">
-        <div className="text-center mb-8">
-          <div className="w-20 h-20 mx-auto rounded-[22%] flex items-center justify-center mb-4 shadow-lg overflow-hidden">
-            <img src={logoUrl} alt="Fatora ERP" className="w-full h-full object-contain" />
-          </div>
-          <h1 className="text-2xl font-bold text-foreground">{t('app.name')}</h1>
-          <p className="text-sm text-muted-foreground mt-1">{subtitleText}</p>
+      <main className="w-full max-w-[440px] mx-auto my-auto py-6">
+        <div className="text-center mb-7 flex flex-col items-center">
+          <BrandMark variant="app-badge" className="mb-4" />
+          <h1 className="font-headline text-2xl sm:text-[28px] leading-tight font-bold text-foreground">
+            {t('app.name')}
+          </h1>
+          <p className="text-sm text-muted-foreground mt-1.5">{subtitleText}</p>
         </div>
 
-        <div className="bg-card rounded-2xl border border-border shadow-xl p-6">
+        <div className="bg-card rounded-xl border border-border shadow-xs p-6 sm:p-7">
           {mode === 'register' && (
-            <div className="mb-4 p-3 rounded-lg bg-primary/10 text-primary text-xs text-center">
+            <div className="mb-4 p-3 rounded-[10px] border border-primary/20 bg-primary/8 text-primary text-xs text-center">
               {isRTL
                 ? 'إنشاء حساب جديد سيقوم بإنشاء مساحة عمل (Team) خاصة بك كمالك.'
                 : 'Creating a new account will create a new workspace (Team) for you as an owner.'}
@@ -276,17 +309,23 @@ export function Login() {
               <form onSubmit={handleSubmit} className="space-y-4">
                 {mode === 'register' && (
                   <div>
-                    <label className="block text-xs font-medium text-muted-foreground mb-1.5">
-                      {isRTL ? 'الاسم' : 'Name'}
+                    <label htmlFor="auth-name" className="block text-xs font-semibold text-on-surface-variant mb-1.5">
+                      {isRTL ? 'الاسم الكامل' : 'Full Name'}
                     </label>
                     <div className="relative">
-                      <UserIcon size={16} className={`absolute top-1/2 -translate-y-1/2 ${isRTL ? 'right-3' : 'left-3'} text-muted-foreground`} />
+                      <UserIcon
+                        size={16}
+                        aria-hidden="true"
+                        className="absolute top-1/2 -translate-y-1/2 start-3 text-muted-foreground pointer-events-none"
+                      />
                       <input
+                        id="auth-name"
+                        autoComplete="name"
                         type="text"
                         value={name}
                         onChange={e => setName(e.target.value)}
                         required
-                        className={`w-full py-2.5 ${isRTL ? 'pr-9 pl-3' : 'pl-9 pr-3'} bg-muted/50 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent`}
+                        className="w-full h-10 ps-9 pe-3 bg-surface-container-low border border-input rounded-[10px] text-sm text-foreground placeholder:text-muted-foreground focus:bg-card focus:outline-none focus:ring-2 focus:ring-ring"
                         placeholder={isRTL ? 'اسمك الكامل' : 'Your full name'}
                       />
                     </div>
@@ -294,17 +333,23 @@ export function Login() {
                 )}
 
                 <div>
-                  <label className="block text-xs font-medium text-muted-foreground mb-1.5">
+                  <label htmlFor="auth-email" className="block text-xs font-semibold text-on-surface-variant mb-1.5">
                     {isRTL ? 'البريد الإلكتروني' : 'Email'}
                   </label>
                   <div className="relative">
-                    <Mail size={16} className={`absolute top-1/2 -translate-y-1/2 ${isRTL ? 'right-3' : 'left-3'} text-muted-foreground`} />
+                    <Mail
+                      size={16}
+                      aria-hidden="true"
+                      className="absolute top-1/2 -translate-y-1/2 start-3 text-muted-foreground pointer-events-none"
+                    />
                     <input
+                      id="auth-email"
+                      autoComplete="username"
                       type="email"
                       value={email}
                       onChange={e => setEmail(e.target.value)}
                       required
-                      className={`w-full py-2.5 ${isRTL ? 'pr-9 pl-3' : 'pl-9 pr-3'} bg-muted/50 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent`}
+                      className="w-full h-10 ps-9 pe-3 bg-surface-container-low border border-input rounded-[10px] text-sm text-foreground placeholder:text-muted-foreground focus:bg-card focus:outline-none focus:ring-2 focus:ring-ring"
                       placeholder="name@example.com"
                       dir="ltr"
                     />
@@ -313,34 +358,42 @@ export function Login() {
 
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
-                    <label className="block text-xs font-medium text-muted-foreground">
+                    <label htmlFor="auth-password" className="block text-xs font-semibold text-on-surface-variant">
                       {isRTL ? 'كلمة السر' : 'Password'}
                     </label>
                     {mode === 'login' && (
                       <button
                         type="button"
                         onClick={() => switchMode('forgot')}
-                        className="text-xs text-primary font-medium hover:underline"
+                        className="text-xs text-primary font-semibold hover:underline"
                       >
                         {isRTL ? 'نسيت كلمة المرور؟' : 'Forgot password?'}
                       </button>
                     )}
                   </div>
                   <div className="relative">
-                    <Lock size={16} className={`absolute top-1/2 -translate-y-1/2 ${isRTL ? 'right-3' : 'left-3'} text-muted-foreground`} />
+                    <Lock
+                      size={16}
+                      aria-hidden="true"
+                      className="absolute top-1/2 -translate-y-1/2 start-3 text-muted-foreground pointer-events-none"
+                    />
                     <input
+                      id="auth-password"
+                      autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
                       type={showPassword ? 'text' : 'password'}
                       value={password}
                       onChange={e => setPassword(e.target.value)}
                       required
-                      className={`w-full py-2.5 ${isRTL ? 'pr-9 pl-9' : 'pl-9 pr-9'} bg-muted/50 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent`}
+                      className="w-full h-10 ps-9 pe-9 bg-surface-container-low border border-input rounded-[10px] text-sm text-foreground placeholder:text-muted-foreground focus:bg-card focus:outline-none focus:ring-2 focus:ring-ring"
                       placeholder="••••••••"
                       dir="ltr"
                     />
                     <button
                       type="button"
+                      aria-label={isRTL ? 'إظهار كلمة المرور' : 'Show password'}
+                      aria-pressed={showPassword}
                       onClick={() => setShowPassword(!showPassword)}
-                      className={`absolute top-1/2 -translate-y-1/2 ${isRTL ? 'left-3' : 'right-3'} text-muted-foreground hover:text-foreground`}
+                      className="absolute top-1/2 -translate-y-1/2 end-3 text-muted-foreground hover:text-foreground"
                     >
                       {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
                     </button>
@@ -348,13 +401,19 @@ export function Login() {
                 </div>
 
                 {error && (
-                  <p className="text-xs text-destructive text-center">{error}</p>
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2 rounded-[10px] border border-destructive/40 bg-error-container/30 px-3 py-2.5 text-xs text-destructive"
+                  >
+                    <AlertCircle size={15} className="shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>{error}</span>
+                  </div>
                 )}
 
                 <button
                   type="submit"
                   disabled={loading || googleLoading}
-                  className="w-full flex items-center justify-center gap-2 py-2.5 bg-primary text-primary-foreground rounded-lg text-sm font-semibold hover:bg-primary/90 disabled:opacity-60 transition-colors"
+                  className="w-full h-10 flex items-center justify-center gap-2 bg-primary text-primary-foreground rounded-[10px] text-sm font-semibold hover:bg-primary-hover disabled:opacity-60 transition-colors"
                 >
                   {loading && <Loader2 size={16} className="animate-spin" />}
                   {mode === 'login'
@@ -363,9 +422,9 @@ export function Login() {
                 </button>
               </form>
 
-              <div className="relative my-4 flex items-center">
+              <div className="relative my-5 flex items-center">
                 <div className="flex-grow border-t border-border" />
-                <span className="mx-3 flex-shrink text-xs text-muted-foreground">
+                <span className="mx-3 flex-shrink text-xs font-medium text-muted-foreground">
                   {isRTL ? 'أو' : 'OR'}
                 </span>
                 <div className="flex-grow border-t border-border" />
@@ -375,7 +434,7 @@ export function Login() {
                 type="button"
                 onClick={handleGoogleAuth}
                 disabled={loading || googleLoading}
-                className="w-full flex items-center justify-center gap-2.5 py-2.5 px-4 bg-background border border-border rounded-lg text-sm font-medium text-foreground hover:bg-accent disabled:opacity-60 transition-colors"
+                className="w-full h-10 flex items-center justify-center gap-2.5 px-4 bg-card border border-border rounded-[10px] text-sm font-medium text-foreground hover:bg-surface-container-low disabled:opacity-60 transition-colors"
               >
                 {googleLoading ? (
                   <Loader2 size={16} className="animate-spin" />
@@ -399,8 +458,9 @@ export function Login() {
                   <>
                     {isRTL ? 'ليس لديك حساب؟' : "Don't have an account?"}{' '}
                     <button
+                      type="button"
                       onClick={() => switchMode('register')}
-                      className="text-primary font-medium hover:underline"
+                      className="text-primary font-semibold hover:underline"
                     >
                       {isRTL ? 'أنشئ حساباً' : 'Sign up'}
                     </button>
@@ -409,8 +469,9 @@ export function Login() {
                   <>
                     {isRTL ? 'لديك حساب بالفعل؟' : 'Already have an account?'}{' '}
                     <button
+                      type="button"
                       onClick={() => switchMode('login')}
-                      className="text-primary font-medium hover:underline"
+                      className="text-primary font-semibold hover:underline"
                     >
                       {isRTL ? 'تسجيل الدخول' : 'Sign in'}
                     </button>
@@ -423,7 +484,7 @@ export function Login() {
           {mode === 'forgot' && (
             <div className="space-y-4">
               <div>
-                <p className="text-xs font-medium text-muted-foreground mb-2">
+                <p className="text-xs font-semibold text-on-surface-variant mb-2">
                   {isRTL ? 'اختر طريقة التحقق عبر البريد:' : 'Choose email verification method:'}
                 </p>
                 <div className="grid grid-cols-2 gap-2">
@@ -441,10 +502,10 @@ export function Login() {
                         setError('');
                         setInfoMessage('');
                       }}
-                      className={`flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-lg border text-xs font-medium transition-colors ${
+                      className={`flex items-center justify-center gap-1.5 h-10 px-3 rounded-[10px] border text-xs font-medium transition-colors ${
                         recoveryMethod === option.id
                           ? 'border-primary bg-primary/10 text-primary'
-                          : 'border-border bg-muted/30 text-muted-foreground hover:bg-accent'
+                          : 'border-border bg-surface-container-low text-muted-foreground hover:bg-accent hover:text-foreground'
                       }`}
                     >
                       {option.icon}
@@ -456,17 +517,23 @@ export function Login() {
 
               <form onSubmit={handleSendRecovery} className="space-y-3">
                 <div>
-                  <label className="block text-xs font-medium text-muted-foreground mb-1.5">
+                  <label htmlFor="auth-recovery-email" className="block text-xs font-semibold text-on-surface-variant mb-1.5">
                     {isRTL ? 'البريد الإلكتروني' : 'Email'}
                   </label>
                   <div className="relative">
-                    <Mail size={16} className={`absolute top-1/2 -translate-y-1/2 ${isRTL ? 'right-3' : 'left-3'} text-muted-foreground`} />
+                    <Mail
+                      size={16}
+                      aria-hidden="true"
+                      className="absolute top-1/2 -translate-y-1/2 start-3 text-muted-foreground pointer-events-none"
+                    />
                     <input
+                      id="auth-recovery-email"
+                      autoComplete="email"
                       type="email"
                       value={email}
                       onChange={e => setEmail(e.target.value)}
                       required
-                      className={`w-full py-2.5 ${isRTL ? 'pr-9 pl-3' : 'pl-9 pr-3'} bg-muted/50 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent`}
+                      className="w-full h-10 ps-9 pe-3 bg-surface-container-low border border-input rounded-[10px] text-sm text-foreground focus:bg-card focus:outline-none focus:ring-2 focus:ring-ring"
                       placeholder="name@example.com"
                       dir="ltr"
                     />
@@ -477,7 +544,7 @@ export function Login() {
                   <button
                     type="submit"
                     disabled={loading}
-                    className="w-full flex items-center justify-center gap-2 py-2.5 bg-primary text-primary-foreground rounded-lg text-sm font-semibold hover:bg-primary/90 disabled:opacity-60 transition-colors"
+                    className="w-full h-10 flex items-center justify-center gap-2 bg-primary text-primary-foreground rounded-[10px] text-sm font-semibold hover:bg-primary-hover disabled:opacity-60 transition-colors"
                   >
                     {loading && <Loader2 size={16} className="animate-spin" />}
                     {recoveryMethod === 'email_link'
@@ -488,30 +555,39 @@ export function Login() {
               </form>
 
               {infoMessage && (
-                <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-xs flex items-start gap-2">
-                  <CheckCircle2 size={16} className="flex-shrink-0 mt-0.5" />
+                <div
+                  role="status"
+                  className="p-3 rounded-[10px] bg-emerald-500/12 border border-emerald-600/30 text-emerald-800 dark:text-emerald-200 text-xs flex items-start gap-2"
+                >
+                  <CheckCircle2 size={16} className="flex-shrink-0 mt-0.5" aria-hidden="true" />
                   <span>{infoMessage}</span>
                 </div>
               )}
 
               {codeSent && (
-                <form onSubmit={handleVerifyOtp} className="space-y-3 pt-2 border-t border-border">
+                <form onSubmit={handleVerifyOtp} className="space-y-3 pt-3 border-t border-border">
                   <div>
-                    <label className="block text-xs font-medium text-muted-foreground mb-1.5">
+                    <label htmlFor="auth-code" className="block text-xs font-semibold text-on-surface-variant mb-1.5">
                       {recoveryMethod === 'email_link'
                         ? (isRTL ? 'أدخل الرمز (إن وُجد في البريد) أو افتح الرابط المرسل' : 'Enter code (if shown in email) or click the sent link')
                         : (isRTL ? 'رمز التحقق (6 أرقام)' : 'Verification Code (6 digits)')}
                     </label>
                     <div className="relative">
-                      <KeyRound size={16} className={`absolute top-1/2 -translate-y-1/2 ${isRTL ? 'right-3' : 'left-3'} text-muted-foreground`} />
+                      <KeyRound
+                        size={16}
+                        aria-hidden="true"
+                        className="absolute top-1/2 -translate-y-1/2 start-3 text-muted-foreground pointer-events-none"
+                      />
                       <input
+                        id="auth-code"
+                        autoComplete="one-time-code"
                         type="text"
                         inputMode="numeric"
                         maxLength={8}
                         value={otpCode}
                         onChange={e => setOtpCode(e.target.value)}
                         required
-                        className={`w-full py-2.5 ${isRTL ? 'pr-9 pl-3' : 'pl-9 pr-3'} bg-muted/50 border border-border rounded-lg text-sm font-mono tracking-widest text-center focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent`}
+                        className="w-full h-10 ps-9 pe-3 bg-surface-container-low border border-input rounded-[10px] text-sm font-mono tracking-widest text-center focus:bg-card focus:outline-none focus:ring-2 focus:ring-ring"
                         placeholder="000000"
                         dir="ltr"
                       />
@@ -522,7 +598,7 @@ export function Login() {
                     <button
                       type="submit"
                       disabled={loading || otpCode.trim().length < 6}
-                      className="flex-1 flex items-center justify-center gap-2 py-2.5 bg-primary text-primary-foreground rounded-lg text-sm font-semibold hover:bg-primary/90 disabled:opacity-60 transition-colors"
+                      className="flex-1 h-10 flex items-center justify-center gap-2 bg-primary text-primary-foreground rounded-[10px] text-sm font-semibold hover:bg-primary-hover disabled:opacity-60 transition-colors"
                     >
                       {loading && <Loader2 size={16} className="animate-spin" />}
                       {isRTL ? 'تحقق ومتابعة' : 'Verify & Continue'}
@@ -531,7 +607,7 @@ export function Login() {
                       type="button"
                       disabled={loading || resendCooldown > 0}
                       onClick={() => handleSendRecovery()}
-                      className="px-3 py-2.5 border border-border rounded-lg text-xs font-medium text-muted-foreground hover:bg-accent disabled:opacity-50"
+                      className="h-10 px-3 border border-border rounded-[10px] text-xs font-medium text-muted-foreground hover:bg-surface-container-low disabled:opacity-50"
                     >
                       {resendCooldown > 0
                         ? `${resendCooldown}s`
@@ -542,7 +618,13 @@ export function Login() {
               )}
 
               {error && (
-                <p className="text-xs text-destructive text-center">{error}</p>
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-[10px] border border-destructive/40 bg-error-container/30 px-3 py-2.5 text-xs text-destructive"
+                >
+                  <AlertCircle size={15} className="shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>{error}</span>
+                </div>
               )}
 
               <p className="text-[11px] text-muted-foreground text-center pt-1">
@@ -555,7 +637,7 @@ export function Login() {
                 <button
                   type="button"
                   onClick={() => switchMode('login')}
-                  className="inline-flex items-center gap-1.5 text-sm text-primary font-medium hover:underline"
+                  className="inline-flex items-center gap-1.5 text-sm text-primary font-semibold hover:underline"
                 >
                   {isRTL ? <ArrowRight size={14} /> : <ArrowLeft size={14} />}
                   {isRTL ? 'العودة لتسجيل الدخول' : 'Back to Sign In'}
@@ -566,32 +648,40 @@ export function Login() {
 
           {mode === 'reset' && (
             <form onSubmit={handleResetPassword} className="space-y-4">
-              <div className="p-3 rounded-lg bg-primary/10 text-primary text-xs text-center">
+              <div className="p-3 rounded-[10px] border border-primary/20 bg-primary/10 text-primary text-xs text-center">
                 {isRTL
                   ? 'تم التحقق من هويتك بنجاح. أدخل كلمة المرور الجديدة لحسابك.'
                   : 'Identity verified. Set a strong new password for your account.'}
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-muted-foreground mb-1.5">
+                <label htmlFor="auth-new" className="block text-xs font-semibold text-on-surface-variant mb-1.5">
                   {isRTL ? 'كلمة السر الجديدة' : 'New Password'}
                 </label>
                 <div className="relative">
-                  <Lock size={16} className={`absolute top-1/2 -translate-y-1/2 ${isRTL ? 'right-3' : 'left-3'} text-muted-foreground`} />
+                  <Lock
+                    size={16}
+                    aria-hidden="true"
+                    className="absolute top-1/2 -translate-y-1/2 start-3 text-muted-foreground pointer-events-none"
+                  />
                   <input
+                    id="auth-new"
+                    autoComplete="new-password"
                     type={showNewPassword ? 'text' : 'password'}
                     value={newPassword}
                     onChange={e => setNewPassword(e.target.value)}
                     minLength={8}
                     required
-                    className={`w-full py-2.5 ${isRTL ? 'pr-9 pl-9' : 'pl-9 pr-9'} bg-muted/50 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent`}
+                    className="w-full h-10 ps-9 pe-9 bg-surface-container-low border border-input rounded-[10px] text-sm text-foreground focus:bg-card focus:outline-none focus:ring-2 focus:ring-ring"
                     placeholder="••••••••"
                     dir="ltr"
                   />
                   <button
                     type="button"
+                    aria-label={isRTL ? 'إظهار كلمة المرور' : 'Show password'}
+                    aria-pressed={showNewPassword}
                     onClick={() => setShowNewPassword(!showNewPassword)}
-                    className={`absolute top-1/2 -translate-y-1/2 ${isRTL ? 'left-3' : 'right-3'} text-muted-foreground hover:text-foreground`}
+                    className="absolute top-1/2 -translate-y-1/2 end-3 text-muted-foreground hover:text-foreground"
                   >
                     {showNewPassword ? <EyeOff size={16} /> : <Eye size={16} />}
                   </button>
@@ -599,18 +689,24 @@ export function Login() {
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-muted-foreground mb-1.5">
+                <label htmlFor="auth-confirm" className="block text-xs font-semibold text-on-surface-variant mb-1.5">
                   {isRTL ? 'تأكيد كلمة السر الجديدة' : 'Confirm New Password'}
                 </label>
                 <div className="relative">
-                  <Lock size={16} className={`absolute top-1/2 -translate-y-1/2 ${isRTL ? 'right-3' : 'left-3'} text-muted-foreground`} />
+                  <Lock
+                    size={16}
+                    aria-hidden="true"
+                    className="absolute top-1/2 -translate-y-1/2 start-3 text-muted-foreground pointer-events-none"
+                  />
                   <input
+                    id="auth-confirm"
+                    autoComplete="new-password"
                     type={showNewPassword ? 'text' : 'password'}
                     value={confirmPassword}
                     onChange={e => setConfirmPassword(e.target.value)}
                     minLength={8}
                     required
-                    className={`w-full py-2.5 ${isRTL ? 'pr-9 pl-3' : 'pl-9 pr-3'} bg-muted/50 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent`}
+                    className="w-full h-10 ps-9 pe-3 bg-surface-container-low border border-input rounded-[10px] text-sm text-foreground focus:bg-card focus:outline-none focus:ring-2 focus:ring-ring"
                     placeholder="••••••••"
                     dir="ltr"
                   />
@@ -618,13 +714,19 @@ export function Login() {
               </div>
 
               {error && (
-                <p className="text-xs text-destructive text-center">{error}</p>
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-[10px] border border-destructive/40 bg-error-container/30 px-3 py-2.5 text-xs text-destructive"
+                >
+                  <AlertCircle size={15} className="shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>{error}</span>
+                </div>
               )}
 
               <button
                 type="submit"
                 disabled={loading}
-                className="w-full flex items-center justify-center gap-2 py-2.5 bg-primary text-primary-foreground rounded-lg text-sm font-semibold hover:bg-primary/90 disabled:opacity-60 transition-colors"
+                className="w-full h-10 flex items-center justify-center gap-2 bg-primary text-primary-foreground rounded-[10px] text-sm font-semibold hover:bg-primary-hover disabled:opacity-60 transition-colors"
               >
                 {loading && <Loader2 size={16} className="animate-spin" />}
                 {isRTL ? 'حفظ كلمة المرور الجديدة' : 'Save New Password'}
@@ -642,7 +744,11 @@ export function Login() {
             </form>
           )}
         </div>
-      </div>
+      </main>
+
+      <footer className="w-full max-w-5xl mx-auto flex items-center justify-center py-2">
+        <BrandMark variant="sidebar-footer" />
+      </footer>
     </div>
   );
 }

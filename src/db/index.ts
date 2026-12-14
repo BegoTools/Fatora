@@ -6,8 +6,9 @@
 // نحتفظ بنسخة في الذاكرة لتوفير واجهة متزامنة (sync) للمكوّنات.
 // ============================================================
 
-import type { AppState, CompanySettings, TreasuryAccount, InvoiceDesign } from '@/types';
-import { createInvoiceSpreadsheetTemplate } from '@/components/invoice/invoiceSpreadsheetTemplate';
+import type { User, AppState, CompanySettings, TreasuryAccount, InvoiceDesign } from '@/types';
+import { createInvoiceSpreadsheetTemplate, isCustomizedInvoiceSpreadsheet } from '@/components/invoice/invoiceSpreadsheetTemplate';
+import { createDefaultUniversalConfig, INVOICE_DESIGN_SCHEMA_VERSION, resolveUniversalConfig } from '@/components/invoice/invoiceDesignSchema';
 import { idbGet, idbSet } from './idb';
 import {
   loadFromFile,
@@ -49,11 +50,15 @@ const defaultCompany: CompanySettings = {
 
 // إعدادات تصميم الفواتير الافتراضية
 export function getDefaultInvoiceDesign(): InvoiceDesign {
-  return {
+  const baseDesign: InvoiceDesign = {
     templateId: 'standard',
-    accentColor: '#00355f',
+    schemaVersion: INVOICE_DESIGN_SCHEMA_VERSION,
+    renderer: 'universal',
+    version: 1,
+    accentColor: '#00377D',
     logo: '',
     showLogo: true,
+    showQr: true,
     showManagement: true,
     managementName: '',
     showSalesPerson: true,
@@ -62,23 +67,25 @@ export function getDefaultInvoiceDesign(): InvoiceDesign {
     customField2: { labelEn: '', labelAr: '', value: '' },
     footerTextEn: '',
     footerTextAr: '',
-    thankYouEn: 'Thank you for your business!',
-    thankYouAr: 'شكرًا لتعاملكم معنا',
+    thankYouEn: 'Thank you for your business • We are always glad to serve you',
+    thankYouAr: 'شكراً لتعاملكم معنا • تسعدنا خدمتكم دائماً',
     labels: {},
-    // One persisted sheet is the source of truth for editor, preview, and print.
+    // Legacy workbook retained for backwards compatibility with customized spreadsheet templates.
     spreadsheet: createInvoiceSpreadsheetTemplate(),
     layout: {
       sectionOrder: ['header', 'details', 'items', 'totals', 'footer'],
-      fontFamily: 'Arial, sans-serif',
-      baseFontSize: 13,
+      fontFamily: 'IBM Plex Sans Arabic, Arial, sans-serif',
+      baseFontSize: 14,
       headerHeight: 112,
-      logoWidth: 150,
-      tableFontSize: 13,
+      logoWidth: 56,
+      tableFontSize: 14,
       showFooter: true,
-      tableHeaderColor: '#000000',
-      totalsLabelColor: '#434343',
+      tableHeaderColor: '#F3F3FB',
+      totalsLabelColor: '#434752',
     },
   };
+  baseDesign.universal = createDefaultUniversalConfig(baseDesign);
+  return baseDesign;
 }
 
 // خزينة رئيسية واحدة برصيد صفر حتى يعمل النظام من البداية
@@ -143,6 +150,7 @@ export function getDefaultState(): AppState {
     },
     maintenanceReceipts: [],
     warehouses: getDefaultWarehouses(),
+    warehouseMemberships: [],
     stockTransfers: [],
     stockCounts: [],
     bundleAssemblies: [],
@@ -166,10 +174,10 @@ export function loadState(): AppState {
  * مع fallback لـ IndexedDB في وضع المتصفح. الكتابة متسلسلة وآمنة.
  * يُعيد Promise يمكن للمستدعي انتظاره لضمان الاستمرارية.
  */
-export function saveState(state: AppState): void {
+export function saveState(state: AppState, operation?: import('./syncLedger').OperationRef): void {
   setFileCache(state);
   // الكتابة للملف بشكل ذرّي ومتسلسل (fire-and-forget آمن: يُسلسل في طابور)
-  void saveToFile(state);
+  void saveToFile(state, undefined, operation);
 }
 
 export async function saveStateDurable(
@@ -202,7 +210,7 @@ export {
 const MIGRATION_FLAG = 'fatora_migrated_to_file';
 const LEGACY_MIGRATION_FLAG = 'easy_store_migrated_to_file';
 
-export async function loadStateAsync(expectedTeamId?: string | null): Promise<AppState> {
+export async function loadStateAsync(expectedTeamId?: string | null, actor?: User): Promise<AppState> {
   if (expectedTeamId !== undefined) {
     setActiveTeamId(expectedTeamId);
   }
@@ -210,7 +218,8 @@ export async function loadStateAsync(expectedTeamId?: string | null): Promise<Ap
   const scopedKey = `state:${resolvedTeamId || 'local'}`;
 
   // 1. اقرأ من الملف (طبقة fileStore / Supabase) أولًا — لا نبتلع أخطاء السحابة
-  const fromFile = await loadFromFile(resolvedTeamId);
+  const fromFile = await loadFromFile(resolvedTeamId, actor);
+  if (resolvedTeamId !== getActiveTeamId()) throw new Error('Company session changed');
   if (fromFile) {
     const migrated = migrate(fromFile);
     setFileCache(migrated);
@@ -261,13 +270,21 @@ export function migrate(state: Partial<AppState>): AppState {
     ...base,
     ...state,
     company: { ...base.company, ...(state.company || {}) },
-    invoiceDesign: {
-      ...base.invoiceDesign,
-      ...(state.invoiceDesign || {}),
-      customField1: { ...base.invoiceDesign.customField1, ...(state.invoiceDesign?.customField1 || {}) },
-      customField2: { ...base.invoiceDesign.customField2, ...(state.invoiceDesign?.customField2 || {}) },
-      labels: { ...base.invoiceDesign.labels, ...(state.invoiceDesign?.labels || {}) },
-    },
+    invoiceDesign: (() => {
+      const mergedDesign: InvoiceDesign = {
+        ...base.invoiceDesign,
+        ...(state.invoiceDesign || {}),
+        schemaVersion: state.invoiceDesign?.schemaVersion ?? INVOICE_DESIGN_SCHEMA_VERSION,
+        renderer:
+          state.invoiceDesign?.renderer
+          ?? (isCustomizedInvoiceSpreadsheet(state.invoiceDesign?.spreadsheet) ? 'spreadsheet' : 'universal'),
+        customField1: { ...base.invoiceDesign.customField1, ...(state.invoiceDesign?.customField1 || {}) },
+        customField2: { ...base.invoiceDesign.customField2, ...(state.invoiceDesign?.customField2 || {}) },
+        labels: { ...base.invoiceDesign.labels, ...(state.invoiceDesign?.labels || {}) },
+      };
+      mergedDesign.universal = resolveUniversalConfig(mergedDesign);
+      return mergedDesign;
+    })(),
   };
   // Normalize items so newly-added fields exist on old data
   migrated.items = (state.items || []).map(it => ({
@@ -282,6 +299,7 @@ export function migrate(state: Partial<AppState>): AppState {
   migrated.maintenanceReceipts = state.maintenanceReceipts || [];
   migrated.customerTransactions = state.customerTransactions || [];
   migrated.warehouses = state.warehouses || getDefaultWarehouses();
+  migrated.warehouseMemberships = state.warehouseMemberships || [];
   migrated.stockTransfers = state.stockTransfers || [];
   migrated.stockCounts = state.stockCounts || [];
   migrated.branches = state.branches || [];
@@ -303,7 +321,6 @@ export function resetToZero(): AppState {
 }
 
 export async function clearDatabase(): Promise<void> {
-  setFileCache(getDefaultState());
   await clearFileStore();
 }
 
@@ -368,6 +385,7 @@ const importSchema = z.object({
   sectorProfile: z.record(z.string(), z.unknown()).optional(),
   maintenanceReceipts: z.array(entityRecordSchema).optional(),
   warehouses: z.array(entityRecordSchema).optional(),
+  warehouseMemberships: z.array(z.record(z.string(), z.unknown())).optional(),
   stockTransfers: z.array(entityRecordSchema).optional(),
   bundleAssemblies: z.array(entityRecordSchema).optional(),
   branches: z.array(entityRecordSchema).optional(),
@@ -413,7 +431,7 @@ export function parseAndMigrateBackupState(json: string): AppState | null {
       'items', 'customers', 'suppliers', 'categories', 'returns', 'exchanges', 'customerAdjustments', 'creditDebitNotes',
       'auditLogs', 'treasuryAccounts', 'transactions', 'employees', 'attendanceRecords', 'payrollRecords', 'employeeAdvances',
       'installments', 'maintenanceReceipts', 'fixedAssets',
-      'users', 'notifications', 'journalEntries', 'customerTransactions', 'warehouses', 'stockTransfers', 'bundleAssemblies',
+      'users', 'notifications', 'journalEntries', 'customerTransactions', 'warehouses', 'warehouseMemberships', 'stockTransfers', 'bundleAssemblies',
       'branches', 'branchMemberships', 'loyaltyTiers', 'coupons', 'customerSegments', 'segmentPriceRules', 'paymentAllocations', 'stockCounts',
     ];
 

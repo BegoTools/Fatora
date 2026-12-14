@@ -150,7 +150,7 @@ describe('Phase 1 W2/W3 pre-update open-work protection & durable save gate', ()
   });
 
   it('reads legacy v1 suspended sales after baseline upgrade and preserves balances/document totals across migrate (W2)', () => {
-    // Legacy 1.0.0 suspended sale under v1 key remains readable under scoped v2 reader
+    // Legacy 1.0.0 carts remain readable locally without assigning them to another company.
     writeSuspendedSales(storage, [
       {
         id: 'legacy-1',
@@ -162,7 +162,8 @@ describe('Phase 1 W2/W3 pre-update open-work protection & durable save gate', ()
         amountPaid: '100',
       },
     ]);
-    const migratedSuspended = readSuspendedSales(storage, { teamId: 'team-1', userId: 'u1' });
+    expect(readSuspendedSales(storage, { teamId: 'team-1', userId: 'u1' })).toEqual([]);
+    const migratedSuspended = readSuspendedSales(storage, { userId: 'u1' });
     expect(migratedSuspended).toHaveLength(1);
     expect(migratedSuspended[0].id).toBe('legacy-1');
 

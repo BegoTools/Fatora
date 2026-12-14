@@ -1,3 +1,4 @@
+import { commitAction } from '@/context/appCommands';
 import { describe, expect, it, vi } from 'vitest';
 import * as dbModule from '@/db';
 import { appReducer, applyWeightedAverageReceipt } from '@/context/AppContext';
@@ -78,10 +79,12 @@ describe('Fatora ERP QA v1.0.6 -> v1.0.7 Regression Suite', () => {
     try {
       const ctx = makeContext();
       const hydrated = { ...ctx.data, notes: undefined };
-      appReducer(ctx, { type: 'SET_STATE', payload: hydrated as AppState });
+      commitAction(ctx, { type: 'SET_STATE', payload: hydrated as AppState });
       expect(saveSpy).not.toHaveBeenCalled();
 
       appReducer(ctx, { type: 'COMMIT_STATE', payload: hydrated as AppState });
+      expect(saveSpy).not.toHaveBeenCalled();
+      commitAction(ctx, { type: 'COMMIT_STATE', payload: hydrated as AppState });
       expect(saveSpy).toHaveBeenCalledTimes(1);
     } finally {
       saveSpy.mockRestore();

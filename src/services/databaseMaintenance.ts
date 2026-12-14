@@ -8,6 +8,8 @@
 
 import type { AppState, CustomerTransaction, JournalEntry, Transaction } from '@/types';
 import { forceOverwriteTenantState, getDefaultState, saveState } from '@/db';
+import { getActiveTeamId } from '@/db/fileStore';
+import { isSuspendedKeyForTeam } from '@/components/pos/posSession';
 import { round2 } from '@/lib/money';
 import { toLocalDateKey } from '@/services/reporting';
 
@@ -21,7 +23,7 @@ function assertMaintenanceAuthorized(actor?: MaintenanceActorContext): void {
   if (actor?.readOnly) {
     throw new Error('التطبيق في وضع القراءة فقط — لا يمكن تنفيذ عمليات الصيانة.');
   }
-  if (actor && !actor.isOwner) {
+  if (!actor?.isOwner) {
     throw new Error('صلاحية مالك المتجر مطلوبة لتنفيذ عمليات الصيانة المدمرة.');
   }
 }
@@ -48,17 +50,14 @@ export function buildCleanCompanyState(
   return fresh;
 }
 
-function clearLocalOperationalDrafts(): void {
+function clearLocalOperationalDrafts(teamId: string | null): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
     const keysToRemove: string[] = [];
     for (let i = 0; i < window.localStorage.length; i += 1) {
       const k = window.localStorage.key(i);
       if (!k) continue;
-      if (
-        k.startsWith('fatora.pos.suspended-sales.') ||
-        k.startsWith('easy-store.pos.suspended-sales.')
-      ) {
+      if (isSuspendedKeyForTeam(k, teamId)) {
         keysToRemove.push(k);
       }
     }
@@ -91,8 +90,10 @@ export async function resetCompanyDatabaseAsync(
 ): Promise<{ state: AppState; cloudSynced: boolean; cloudError?: string }> {
   assertMaintenanceAuthorized(actor);
   const fresh = buildCleanCompanyState(currentState, options);
-  clearLocalOperationalDrafts();
-  const syncRes = await forceOverwriteTenantState(fresh);
+  const teamId = getActiveTeamId();
+  const syncRes = await forceOverwriteTenantState(fresh, teamId);
+  if (!syncRes.ok) throw new Error(syncRes.error || 'Unable to persist reset');
+  clearLocalOperationalDrafts(teamId);
   return {
     state: fresh,
     cloudSynced: syncRes.cloudSynced,
@@ -241,6 +242,6 @@ export function clearTransactionsOnly(
     ],
   };
 
-  saveState(cleanedState);
+  // The caller commits this candidate once, after confirmation.
   return cleanedState;
 }

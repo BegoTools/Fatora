@@ -1,6 +1,7 @@
 import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
 import LanguageDetector from 'i18next-browser-languagedetector';
+import { applyDocumentDirection } from './lib/bootstrapTheme';
 
 const resources = {
   en: {
@@ -8,7 +9,16 @@ const resources = {
       app: {
         name: 'Fatora ERP',
         tagline: 'Retail ERP System',
-        version: 'v1.0.7',
+        version: 'v1.0.12',
+        poweredBy: 'Powered by Fatora ERP',
+        branchCount: '{{count}} branches',
+        singleBranch: '1 branch',
+        mainBranch: 'Main Branch',
+        loading: 'Loading...',
+        lightMode: 'Light mode',
+        darkMode: 'Dark mode',
+        toggleSidebar: 'Toggle sidebar',
+        toggleTheme: 'Toggle theme',
       },
       nav: {
         dashboard: 'Dashboard',
@@ -649,6 +659,10 @@ const resources = {
         title: 'Invoice',
         view: 'Invoice',
         print: 'Print',
+        savePdf: 'Save PDF',
+        copyMode: 'Document Copy Mode',
+        originalCopy: 'Original Copy',
+        updatedStatement: 'Updated Statement',
         previousBalance: 'Previous Balance',
         totalDue: 'Grand Total Due',
         remaining: 'Remaining',
@@ -854,10 +868,10 @@ const resources = {
       closeBackup: {
         title: 'Save a Local Backup Before Closing?',
         subtitle: 'Keep a local copy of your Fatora ERP database on this computer in case of system or server issues.',
-        countdownLabel: 'Closing automatically in {{seconds}}s',
+        failed: 'Could not verify local storage. The app is still open. Check disk space and retry.',
         saveAndCloseBtn: 'Save Local Backup & Close',
         savingBtn: 'Saving backup...',
-        declineAndCloseBtn: 'Skip & Close Now',
+        declineAndCloseBtn: 'Close without an extra backup',
         stayBtn: 'Stay in Fatora ERP',
         savedToast: 'Local backup saved successfully.',
       },
@@ -906,7 +920,16 @@ const resources = {
       app: {
         name: 'Fatora ERP',
         tagline: 'نظام إدارة المخازن والحسابات',
-        version: 'v1.0.7',
+        version: 'v1.0.12',
+        poweredBy: 'مدعوم من فاتورة ERP',
+        branchCount: '{{count}} فروع',
+        singleBranch: 'فرع واحد',
+        mainBranch: 'الفرع الرئيسي',
+        loading: 'جاري التحميل...',
+        lightMode: 'الوضع الفاتح',
+        darkMode: 'الوضع الداكن',
+        toggleSidebar: 'تغيير عرض القائمة',
+        toggleTheme: 'تغيير المظهر',
       },
       nav: {
         dashboard: 'لوحة التحكم',
@@ -1547,6 +1570,10 @@ const resources = {
         title: 'فاتورة',
         view: 'الفاتورة',
         print: 'طباعة',
+        savePdf: 'حفظ PDF',
+        copyMode: 'وضع عرض المستند',
+        originalCopy: 'نسخة الإصدار الأصلية',
+        updatedStatement: 'بيان محدّث',
         previousBalance: 'الحساب السابق',
         totalDue: 'إجمالي المطلوب سداده',
         remaining: 'المتبقي',
@@ -1751,10 +1778,10 @@ const resources = {
       closeBackup: {
         title: 'حفظ نسخة احتياطية قبل الإغلاق؟',
         subtitle: 'يُنصح بحفظ نسخة احتياطية من قاعدة بيانات Fatora ERP محليًا على جهازك لحماية بياناتك في حال حدوث أي مشكلة في النظام أو الخوادم.',
-        countdownLabel: 'سيتم إغلاق التطبيق تلقائيًا خلال {{seconds}} ثانية',
+        failed: 'تعذر التأكد من حفظ البيانات على الجهاز. التطبيق ما زال مفتوحًا. راجع المساحة المتاحة وأعد المحاولة.',
         saveAndCloseBtn: 'حفظ نسخة احتياطية وإغلاق',
         savingBtn: 'جارٍ حفظ النسخة الاحتياطية...',
-        declineAndCloseBtn: 'رفض وإغلاق التطبيق مباشرة',
+        declineAndCloseBtn: 'إغلاق بدون نسخة إضافية',
         stayBtn: 'إلغاء والبقاء في التطبيق',
         savedToast: 'تم حفظ النسخة الاحتياطية محليًا بنجاح.',
       },
@@ -1834,5 +1861,10 @@ i18n
       }
     },
   });
+
+applyDocumentDirection(i18n.language);
+i18n.on('languageChanged', (lng) => {
+  applyDocumentDirection(lng);
+});
 
 export default i18n;

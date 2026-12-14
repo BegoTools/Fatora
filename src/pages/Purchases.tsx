@@ -1,7 +1,22 @@
 import { useState, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
-import { Plus, Search, Trash2, Edit2, X, ChevronLeft, ChevronRight, Download, DollarSign, Eye, FileText } from 'lucide-react';
+import {
+  Plus,
+  Search,
+  Trash2,
+  Edit2,
+  X,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  DollarSign,
+  Eye,
+  FileText,
+  ShoppingBag,
+  Wallet,
+  Building2,
+} from 'lucide-react';
 import { hasSupplierReferences, useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { generateId, generateInvoiceNumber } from '@/db';
@@ -12,12 +27,20 @@ import { getInvoiceEffectiveRemaining, isTreasuryAccountLocked } from '@/service
 import { computeInvoiceTax, round2 } from '@/services/tax';
 import { round6 } from '@/lib/money';
 import { buildSupplierStatement } from '@/services/supplierStatement';
+import { MAIN_WAREHOUSE_ID, getAuthorizedWarehouses, hasWarehouseAccess } from '@/services/warehouse';
 import { isValidEmail, isValidPhone } from '@/lib/validation';
+import { PageHeader } from '@/components/ui/PageHeader';
+import { StatCard } from '@/components/ui/StatCard';
+import { StatusBadge } from '@/components/ui/StatusBadge';
+import { StateFeedback } from '@/components/ui/StateFeedback';
+import { CodeToken } from '@/components/ui/CodeToken';
+import { Button } from '@/components/ui/button';
+import { ModalShell } from '@/components/ui/ModalShell';
 
 export function Purchases() {
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
-  const { state, dispatch } = useApp();
+  const { state, dispatch, tryCommit } = useApp();
   const { user, can } = useAuth();
   const { purchaseInvoices, suppliers, items, treasuryAccounts, activeBranchId } = state.data;
   const branchPurchaseInvoices = useMemo(() => purchaseInvoices.filter(invoice => !activeBranchId || !invoice.branchId || invoice.branchId === activeBranchId), [purchaseInvoices, activeBranchId]);
@@ -38,6 +61,18 @@ export function Purchases() {
   const [editingOrder, setEditingOrder] = useState<PurchaseInvoice | null>(null);
 
   const [selectedSupplier, setSelectedSupplier] = useState('');
+  const authorizedWarehouses = useMemo(
+    () => getAuthorizedWarehouses(state.data, user, activeBranchId),
+    [state.data, user, activeBranchId],
+  );
+  const defaultWarehouseId = authorizedWarehouses.find(w => w.id === MAIN_WAREHOUSE_ID)?.id || authorizedWarehouses[0]?.id || '';
+  const [selectedWarehouseId, setSelectedWarehouseId] = useState<string>(defaultWarehouseId);
+  const warehouseLabel = (whId?: string) => {
+    if (!whId) return '—';
+    const wh = (state.data.warehouses || []).find(w => w.id === whId);
+    if (!wh) return whId;
+    return isRTL ? (wh.nameAr || wh.name) : (wh.name || wh.nameAr);
+  };
   const [orderItems, setOrderItems] = useState<{ itemId: string; quantity: number; unitPrice: number; unitFactor?: number; batchNumber?: string; expiryDate?: string }[]>([]);
   const [shippingCost, setShippingCost] = useState(0);
   const [extraCharges, setExtraCharges] = useState<ExtraCharge[]>([]);
@@ -70,6 +105,11 @@ export function Purchases() {
   const handleAddOrder = () => {
     if (!selectedSupplier) {
       toast.error(isRTL ? 'اختر المورد أولاً.' : 'Please select a supplier.');
+      return;
+    }
+    const targetWarehouseId = selectedWarehouseId || defaultWarehouseId;
+    if (!targetWarehouseId || !hasWarehouseAccess(state.data, targetWarehouseId, user, activeBranchId)) {
+      toast.error(isRTL ? 'اختر مخزن استلام مصرحاً به لأمر الشراء.' : 'Select an authorized receiving warehouse for this purchase order.');
       return;
     }
     if (orderItems.length === 0) {
@@ -144,9 +184,10 @@ export function Purchases() {
         pricesIncludeVat,
         total,
         remaining: Math.max(0, round2(total - editingOrder.paid)),
+        warehouseId: targetWarehouseId,
         createdById: editingOrder.createdById || user?.id,
       };
-      dispatch({ type: 'UPDATE_PURCHASE', payload: updated });
+      if (!tryCommit({ type: 'UPDATE_PURCHASE', payload: updated })) return;
       toast.success(isRTL ? 'تم تحديث مسودة الشراء.' : 'Purchase draft updated.');
     } else {
       const newInvoice: PurchaseInvoice = {
@@ -169,13 +210,14 @@ export function Purchases() {
         paymentStatus: 'unpaid',
         tenders: [],
         branchId: activeBranchId,
+        warehouseId: targetWarehouseId,
         lifecycleStatus: 'draft',
         notes: '',
         createdAt: new Date().toISOString(),
         createdBy: user?.name || 'System',
         createdById: user?.id,
       };
-      dispatch({ type: 'ADD_PURCHASE', payload: newInvoice });
+      if (!tryCommit({ type: 'ADD_PURCHASE', payload: newInvoice })) return;
       toast.success(isRTL ? `تم إنشاء مسودة أمر الشراء #${newInvoice.invoiceNumber}.` : `Purchase order draft #${newInvoice.invoiceNumber} created.`);
     }
 
@@ -192,6 +234,7 @@ export function Purchases() {
   const startEditOrder = (invoice: PurchaseInvoice) => {
     setEditingOrder(invoice);
     setSelectedSupplier(invoice.supplierId);
+    setSelectedWarehouseId(invoice.warehouseId || defaultWarehouseId);
     setOrderItems(invoice.items.map(it => ({
       itemId: it.itemId,
       quantity: it.quantity,
@@ -209,7 +252,7 @@ export function Purchases() {
   const handleDeleteDraftOrder = (invoice: PurchaseInvoice) => {
     if ((invoice.lifecycleStatus || 'posted') !== 'draft') return;
     if (!confirm(t('notifications.confirmDelete'))) return;
-    dispatch({ type: 'DELETE_PURCHASE', payload: invoice.id });
+    if (!tryCommit({ type: 'DELETE_PURCHASE', payload: invoice.id })) return;
     toast.success(isRTL ? 'تم حذف مسودة الشراء.' : 'Purchase draft deleted.');
   };
 
@@ -248,7 +291,7 @@ export function Purchases() {
       const newPaid = round2(payingInvoice.paid + amount);
       const newRemaining = round2(payingInvoice.total - newPaid);
       const method = account.type === 'safe' ? 'cash' : account.type === 'bank' ? 'card' : 'wallet';
-      dispatch({ type: 'UPDATE_PURCHASE', payload: { ...payingInvoice, paid: newPaid, remaining: newRemaining, paymentStatus: (newRemaining <= 0 ? 'paid' : 'partial') as PurchaseInvoice['paymentStatus'], createdById: payingInvoice.createdById || user?.id, tenders: [...(payingInvoice.tenders || []), { id: generateId('tnd'), accountId: account.id, accountName: account.name, method, amount, createdAt: new Date().toISOString(), createdBy: user?.name || 'System', createdById: user?.id }] } });
+      if (!tryCommit({ type: 'UPDATE_PURCHASE', payload: { ...payingInvoice, paid: newPaid, remaining: newRemaining, paymentStatus: (newRemaining <= 0 ? 'paid' : 'partial') as PurchaseInvoice['paymentStatus'], createdById: payingInvoice.createdById || user?.id, tenders: [...(payingInvoice.tenders || []), { id: generateId('tnd'), accountId: account.id, accountName: account.name, method, amount, createdAt: new Date().toISOString(), createdBy: user?.name || 'System', createdById: user?.id }] } })) return;
       setPayingInvoice(null); setPaymentAmount(0); setPaymentAccountId(''); toast.success('Payment voucher posted.');
     } catch (error) { toast.error(error instanceof Error ? error.message : 'Payment voucher could not be posted.'); }
   };
@@ -264,7 +307,7 @@ export function Purchases() {
       );
       if (!ok) return;
     }
-    dispatch({
+    if (!tryCommit({
       type: 'UPDATE_PURCHASE',
       payload: {
         ...invoice,
@@ -272,7 +315,7 @@ export function Purchases() {
         lifecycleStatus: next,
         ...(next === 'approved' ? { approvedAt: new Date().toISOString(), approvedBy: user?.name || 'System' } : { postedAt: new Date().toISOString(), postedBy: user?.name || 'System' }),
       },
-    });
+    })) return;
     toast.success(
       next === 'approved'
         ? (isRTL ? `تم اعتماد أمر الشراء #${invoice.invoiceNumber}.` : `Purchase order #${invoice.invoiceNumber} approved.`)
@@ -384,456 +427,950 @@ export function Purchases() {
     return counts;
   }, [branchPurchaseInvoices, state.data]);
 
+  const totalPurchasesValue = useMemo(
+    () =>
+      round2(
+        branchPurchaseInvoices.reduce(
+          (sum, inv) => sum + ((inv.lifecycleStatus || 'posted') !== 'draft' ? inv.total || 0 : 0),
+          0,
+        ),
+      ),
+    [branchPurchaseInvoices],
+  );
+
+  const totalPayables = useMemo(
+    () =>
+      round2(
+        branchPurchaseInvoices.reduce(
+          (sum, inv) =>
+            sum + ((inv.lifecycleStatus || 'posted') === 'posted' ? getInvoiceEffectiveRemaining(state.data, inv) : 0),
+          0,
+        ),
+      ),
+    [branchPurchaseInvoices, state.data],
+  );
+
+  const filteredSuppliers = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return suppliers;
+    return suppliers.filter(
+      sup =>
+        sup.name.toLowerCase().includes(q) ||
+        (sup.nameAr || '').toLowerCase().includes(q) ||
+        (sup.phone || '').toLowerCase().includes(q) ||
+        (sup.email || '').toLowerCase().includes(q),
+    );
+  }, [suppliers, searchQuery]);
+
+  const inputClassName =
+    'w-full px-3 py-2 border border-border rounded-lg text-sm bg-card text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/30';
+
+  const openCreateModal = () => {
+    if (view === 'orders') {
+      setEditingOrder(null);
+      setSelectedSupplier('');
+      setSelectedWarehouseId(defaultWarehouseId);
+      setOrderItems([]);
+      setShippingCost(0);
+      setExtraCharges([]);
+      setShowAddModal(true);
+    } else {
+      setEditingSupplier(null);
+      setSupplierForm({ name: '', nameAr: '', phone: '', email: '', address: '', balance: 0, isActive: true });
+      setShowSupplierModal(true);
+    }
+  };
+
   return (
-    <div className="space-y-4">
-      <div className={`bg-card rounded-xl border border-border p-1 inline-flex ${isRTL ? 'flex-row-reverse' : ''}`}>
-        {(['orders', 'suppliers'] as const).map(v => (
-          <button
-            key={v}
-            onClick={() => setView(v)}
-            className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${view === v ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-accent'}`}
-          >{t(`purchases.${v}`)}</button>
-        ))}
+    <div className="space-y-6">
+      <PageHeader
+        title={t('nav.purchases')}
+        subtitle={
+          isRTL
+            ? 'إدارة فواتير الشراء، المستحقات، وسجلات وكشوف حساب الموردين'
+            : 'Manage purchase orders, supplier payables, and account statements'
+        }
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="outline" size="sm" onClick={handleExportPurchases} className="gap-1.5">
+              <Download size={15} />
+              <span>{t('common.export')}</span>
+            </Button>
+            {can('purchases', 'create') && (
+              <Button size="sm" onClick={openCreateModal} className="gap-1.5">
+                <Plus size={16} />
+                <span>{view === 'orders' ? t('purchases.newOrder') : t('purchases.newSupplier')}</span>
+              </Button>
+            )}
+          </div>
+        }
+      />
+
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <StatCard
+          title={t('purchases.orders')}
+          value={<bdi dir="ltr" className="bidi-isolate font-mono">{branchPurchaseInvoices.length}</bdi>}
+          icon={<ShoppingBag size={18} />}
+          iconTone="primary"
+          meta={<bdi dir="ltr" className="bidi-isolate font-mono">{formatCurrency(totalPurchasesValue)}</bdi>}
+        />
+        <StatCard
+          title={t('common.remaining')}
+          value={<bdi dir="ltr" className="bidi-isolate font-mono">{formatCurrency(totalPayables)}</bdi>}
+          icon={<Wallet size={18} />}
+          iconTone={totalPayables > 0 ? 'warning' : 'success'}
+          meta={isRTL ? 'مستحقات الموردين القائمة' : 'Open supplier payables'}
+        />
+        <StatCard
+          title={t('purchases.suppliers')}
+          value={<bdi dir="ltr" className="bidi-isolate font-mono">{suppliers.length}</bdi>}
+          icon={<Building2 size={18} />}
+          iconTone="neutral"
+          meta={
+            isRTL
+              ? `${Object.keys(supplierUnpaidCounts).length} مورد برصيد مفتوح`
+              : `${Object.keys(supplierUnpaidCounts).length} with open invoices`
+          }
+        />
       </div>
-      <div className={`bg-card rounded-xl border border-border p-4 flex flex-wrap items-center gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
-        <div className="relative flex-1 min-w-[200px]">
-          <Search className={`absolute top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground/60 ${isRTL ? 'right-3' : 'left-3'}`} />
-          <input type="text" value={searchQuery} onChange={e => setSearchQuery(e.target.value)} placeholder={t('common.search')} className={`w-full ${isRTL ? 'pr-9 pl-3' : 'pl-9 pr-3'} py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary`} />
+
+      <div className="bg-card rounded-xl border border-border p-4 flex flex-wrap items-center gap-3">
+        <div className="bg-surface-container-low rounded-xl border border-border/70 p-1 inline-flex gap-1">
+          {(['orders', 'suppliers'] as const).map(v => (
+            <button
+              key={v}
+              type="button"
+              onClick={() => {
+                setView(v);
+                setCurrentPage(1);
+              }}
+              className={`px-4 py-1.5 rounded-lg text-sm font-medium transition-colors ${
+                view === v
+                  ? 'bg-primary text-primary-foreground shadow-sm'
+                  : 'text-muted-foreground hover:text-foreground hover:bg-card'
+              }`}
+            >
+              {t(`purchases.${v}`)}
+            </button>
+          ))}
         </div>
-        <button onClick={handleExportPurchases} className="flex items-center gap-1.5 px-3 py-2 border border-border rounded-lg text-sm text-muted-foreground hover:bg-muted/50">
-          <Download size={14} /> <span className="hidden sm:inline">{t('common.export')}</span>
-        </button>
-        {can('purchases', 'create') && (
-          <button onClick={() => {
-            if (view === 'orders') {
-              setEditingOrder(null); setSelectedSupplier(''); setOrderItems([]); setShippingCost(0); setExtraCharges([]);
-              setShowAddModal(true);
-            } else {
-              setEditingSupplier(null); setSupplierForm({ name: '', nameAr: '', phone: '', email: '', address: '', balance: 0, isActive: true }); setShowSupplierModal(true);
-            }
-          }} className="flex items-center gap-1.5 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90">
-            <Plus size={16} /> {view === 'orders' ? t('purchases.newOrder') : t('purchases.newSupplier')}
-          </button>
-        )}
+        <div className="relative flex-1 min-w-[200px]">
+          <Search className="absolute start-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground pointer-events-none" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={e => {
+              setSearchQuery(e.target.value);
+              setCurrentPage(1);
+            }}
+            placeholder={t('common.search')}
+            className={`${inputClassName} ps-9`}
+          />
+        </div>
       </div>
+
       {view === 'orders' && (
         <div className="bg-card rounded-xl border border-border overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead><tr className="bg-muted/50">
-                <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{t('purchases.orderNumber')}</th>
-                <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.supplier')}</th>
-                <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.items')}</th>
-                <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.total')}</th>
-                <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.remaining')}</th>
-                <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.status')}</th>
-                <th className={`px-4 py-3 text-xs font-semibold text-muted-foreground uppercase ${isRTL ? 'text-right' : 'text-left'}`}></th>
-              </tr></thead>
-              <tbody className="divide-y divide-border">
-                {paginatedInvoices.map(inv => {
-                  const effectiveRemaining = getInvoiceEffectiveRemaining(state.data, inv);
-                  return (
-                  <tr key={inv.id} className="hover:bg-muted/50 transition-colors">
-                    <td className="px-4 py-3 font-mono text-primary font-medium">{inv.invoiceNumber}</td>
-                    <td className="px-4 py-3">{inv.supplierName}</td>
-                    <td className="px-4 py-3 text-muted-foreground">{inv.items.length}</td>
-                    <td className="px-4 py-3 font-mono font-medium">{formatCurrency(inv.total)}</td>
-                    <td className="px-4 py-3 font-mono font-medium">{effectiveRemaining > 0 ? <span className="text-amber-600 dark:text-amber-400">{formatCurrency(effectiveRemaining)}</span> : <span className="text-emerald-600 dark:text-emerald-400">{formatCurrency(0)}</span>}</td>
-                    <td className="px-4 py-3"><div className="flex flex-col gap-1"><span className={`text-xs px-2 py-0.5 rounded-full w-fit ${inv.paymentStatus === 'paid' ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400' : inv.paymentStatus === 'partial' ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400' : 'bg-red-50 dark:bg-red-950/50 text-red-600 dark:text-red-400'}`}>{t(`common.${inv.paymentStatus}`)}</span><span className="text-[11px] text-muted-foreground">{inv.lifecycleStatus || 'posted'}</span></div></td>
-                    <td className="px-4 py-3">
-                      <div className={`flex items-center gap-1 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                        <button onClick={() => setViewInvoice(inv)} className="p-1.5 rounded hover:bg-primary/10 text-primary"><Eye size={14} /></button>
-                        {(inv.lifecycleStatus || 'posted') === 'posted' && effectiveRemaining > 0 && can('purchases', 'edit') && (
-                          <button onClick={() => { setPayingInvoice(inv); setPaymentAmount(effectiveRemaining); setPaymentAccountId(branchTreasuryAccounts.find(account => account.isActive && !isTreasuryAccountLocked(state.data, account.id))?.id || ''); }} className="flex items-center gap-1 px-2 py-1 text-xs font-medium text-primary hover:bg-primary/10 rounded transition-colors">
-                            <DollarSign size={14} /> {t('common.pay')}
-                          </button>
-                        )}
-                        {inv.lifecycleStatus === 'draft' && can('purchases', 'edit') && (
-                          <button onClick={() => startEditOrder(inv)} title={t('common.edit')} className="p-1.5 rounded hover:bg-primary/10 text-primary"><Edit2 size={14} /></button>
-                        )}
-                        {inv.lifecycleStatus === 'draft' && can('purchases', 'delete') && (
-                          <button onClick={() => handleDeleteDraftOrder(inv)} title={t('common.delete')} className="p-1.5 rounded hover:bg-destructive/10 text-red-600 dark:text-red-400"><Trash2 size={14} /></button>
-                        )}
-                        {((inv.lifecycleStatus === 'draft') || (inv.lifecycleStatus === 'approved')) && can('purchases', 'edit') && (
-                          <button onClick={() => advanceLifecycle(inv)} className="px-2 py-1 text-xs font-medium text-primary hover:bg-primary/10 rounded">
-                            {inv.lifecycleStatus === 'draft' ? (isRTL ? 'اعتماد' : 'Approve') : (isRTL ? 'ترحيل' : 'Post')}
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-          {totalPages > 1 && (
-            <div className={`px-4 py-3 border-t border-border flex justify-center gap-1 ${isRTL ? 'flex-row-reverse' : ''}`}>
-              <button onClick={() => setCurrentPage(p => Math.max(1, p - 1))} disabled={currentPage === 1} className="p-1 rounded hover:bg-accent disabled:opacity-30">{isRTL ? <ChevronRight size={16} /> : <ChevronLeft size={16} />}</button>
-              <span className="text-xs text-muted-foreground px-2">{currentPage} / {totalPages}</span>
-              <button onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))} disabled={currentPage === totalPages} className="p-1 rounded hover:bg-accent disabled:opacity-30">{isRTL ? <ChevronLeft size={16} /> : <ChevronRight size={16} />}</button>
-            </div>
+          {paginatedInvoices.length === 0 ? (
+            <StateFeedback
+              state={searchQuery.trim() ? 'no-results' : 'empty'}
+              title={
+                searchQuery.trim()
+                  ? isRTL
+                    ? 'لا توجد فواتير شراء مطابقة'
+                    : 'No matching purchase orders'
+                  : isRTL
+                    ? 'لا توجد فواتير شراء مسجلة'
+                    : 'No purchase orders yet'
+              }
+              description={
+                searchQuery.trim()
+                  ? isRTL
+                    ? 'جرب البحث برقم الفاتورة أو اسم المورد.'
+                    : 'Try searching with another invoice number or supplier name.'
+                  : isRTL
+                    ? 'أنشئ أمر شراء جديداً لاستلام البضاعة وتحديث المخزون والمستحقات.'
+                    : 'Create a purchase order to receive stock and track supplier payables.'
+              }
+              actionLabel={
+                searchQuery.trim()
+                  ? isRTL
+                    ? 'مسح البحث'
+                    : 'Clear search'
+                  : can('purchases', 'create')
+                    ? t('purchases.newOrder')
+                    : undefined
+              }
+              onAction={
+                searchQuery.trim()
+                  ? () => setSearchQuery('')
+                  : can('purchases', 'create')
+                    ? openCreateModal
+                    : undefined
+              }
+            />
+          ) : (
+            <>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="bg-surface-container-low border-b border-border">
+                      <th className="px-4 py-3 text-xs font-semibold text-muted-foreground uppercase text-start">{t('purchases.orderNumber')}</th>
+                      <th className="px-4 py-3 text-xs font-semibold text-muted-foreground uppercase text-start">{t('common.supplier')}</th>
+                      <th className="px-4 py-3 text-xs font-semibold text-muted-foreground uppercase text-start">{isRTL ? 'المخزن' : 'Warehouse'}</th>
+                      <th className="px-4 py-3 text-xs font-semibold text-muted-foreground uppercase text-start">{t('common.items')}</th>
+                      <th className="px-4 py-3 text-xs font-semibold text-muted-foreground uppercase text-start">{t('common.total')}</th>
+                      <th className="px-4 py-3 text-xs font-semibold text-muted-foreground uppercase text-start">{t('common.remaining')}</th>
+                      <th className="px-4 py-3 text-xs font-semibold text-muted-foreground uppercase text-start">{t('common.status')}</th>
+                      <th className="px-4 py-3 text-xs font-semibold text-muted-foreground uppercase text-end"></th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {paginatedInvoices.map(inv => {
+                      const effectiveRemaining = getInvoiceEffectiveRemaining(state.data, inv);
+                      const lifecycle = inv.lifecycleStatus || 'posted';
+                      return (
+                        <tr key={inv.id} className="hover:bg-surface-container-low transition-colors">
+                          <td className="px-4 py-3">
+                            <CodeToken className="text-primary">{inv.invoiceNumber}</CodeToken>
+                          </td>
+                          <td className="px-4 py-3 font-medium text-foreground">{inv.supplierName}</td>
+                          <td className="px-4 py-3 text-xs text-muted-foreground">{warehouseLabel(inv.warehouseId)}</td>
+                          <td className="px-4 py-3 text-muted-foreground font-mono">
+                            <bdi dir="ltr" className="bidi-isolate">{inv.items.length}</bdi>
+                          </td>
+                          <td className="px-4 py-3 font-mono font-medium">
+                            <bdi dir="ltr" className="bidi-isolate">{formatCurrency(inv.total)}</bdi>
+                          </td>
+                          <td className="px-4 py-3 font-mono font-medium">
+                            <bdi
+                              dir="ltr"
+                              className={`bidi-isolate ${
+                                effectiveRemaining > 0
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : 'text-emerald-600 dark:text-emerald-400'
+                              }`}
+                            >
+                              {formatCurrency(effectiveRemaining)}
+                            </bdi>
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="flex flex-col gap-1 items-start">
+                              <StatusBadge
+                                tone={
+                                  inv.paymentStatus === 'paid'
+                                    ? 'success'
+                                    : inv.paymentStatus === 'partial'
+                                      ? 'warning'
+                                      : 'error'
+                                }
+                                label={t(`common.${inv.paymentStatus}`)}
+                              />
+                              <span className="text-[11px] font-mono text-muted-foreground">{lifecycle}</span>
+                            </div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="flex items-center justify-end gap-1">
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                className="h-8 w-8 text-primary hover:bg-primary/10"
+                                aria-label={isRTL ? 'عرض الفاتورة' : 'View invoice'}
+                                onClick={() => setViewInvoice(inv)}
+                              >
+                                <Eye size={14} />
+                              </Button>
+                              {lifecycle === 'posted' && effectiveRemaining > 0 && can('purchases', 'edit') && (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  className="h-7 px-2 text-xs text-primary hover:bg-primary/10 gap-1"
+                                  onClick={() => {
+                                    setPayingInvoice(inv);
+                                    setPaymentAmount(effectiveRemaining);
+                                    setPaymentAccountId(
+                                      branchTreasuryAccounts.find(
+                                        account => account.isActive && !isTreasuryAccountLocked(state.data, account.id),
+                                      )?.id || '',
+                                    );
+                                  }}
+                                >
+                                  <DollarSign size={14} /> {t('common.pay')}
+                                </Button>
+                              )}
+                              {inv.lifecycleStatus === 'draft' && can('purchases', 'edit') && (
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  className="h-8 w-8 text-primary hover:bg-primary/10"
+                                  onClick={() => startEditOrder(inv)}
+                                  title={t('common.edit')}
+                                  aria-label={t('common.edit')}
+                                >
+                                  <Edit2 size={14} />
+                                </Button>
+                              )}
+                              {inv.lifecycleStatus === 'draft' && can('purchases', 'delete') && (
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  className="h-8 w-8 text-destructive hover:bg-destructive/10"
+                                  onClick={() => handleDeleteDraftOrder(inv)}
+                                  title={t('common.delete')}
+                                  aria-label={t('common.delete')}
+                                >
+                                  <Trash2 size={14} />
+                                </Button>
+                              )}
+                              {(inv.lifecycleStatus === 'draft' || inv.lifecycleStatus === 'approved') &&
+                                can('purchases', 'edit') && (
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    className="h-7 px-2 text-xs text-primary hover:bg-primary/10"
+                                    onClick={() => advanceLifecycle(inv)}
+                                  >
+                                    {inv.lifecycleStatus === 'draft'
+                                      ? isRTL
+                                        ? 'اعتماد'
+                                        : 'Approve'
+                                      : isRTL
+                                        ? 'ترحيل'
+                                        : 'Post'}
+                                  </Button>
+                                )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              {totalPages > 1 && (
+                <div className="px-4 py-3 border-t border-border flex items-center justify-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="icon"
+                    className="h-8 w-8"
+                    onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
+                    disabled={currentPage === 1}
+                    aria-label={isRTL ? 'الصفحة السابقة' : 'Previous page'}
+                  >
+                    {isRTL ? <ChevronRight size={16} /> : <ChevronLeft size={16} />}
+                  </Button>
+                  <span className="text-xs font-mono text-muted-foreground px-2">
+                    <bdi dir="ltr" className="bidi-isolate">
+                      {currentPage} / {totalPages}
+                    </bdi>
+                  </span>
+                  <Button
+                    variant="outline"
+                    size="icon"
+                    className="h-8 w-8"
+                    onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
+                    disabled={currentPage === totalPages}
+                    aria-label={isRTL ? 'الصفحة التالية' : 'Next page'}
+                  >
+                    {isRTL ? <ChevronLeft size={16} /> : <ChevronRight size={16} />}
+                  </Button>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
+
       {payingInvoice && (() => {
         const payingEffectiveRemaining = getInvoiceEffectiveRemaining(state.data, payingInvoice);
         return (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
-          <div className="bg-card rounded-xl shadow-xl w-full max-w-sm">
-            <div className={`p-5 border-b border-border flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
-              <h3 className="text-lg font-semibold text-foreground">{t('common.recordPayment')}</h3>
-              <button onClick={() => setPayingInvoice(null)} className="p-1.5 rounded hover:bg-accent"><X size={18} /></button>
-            </div>
-            <div className="p-5 space-y-4">
-              <div className="space-y-2 text-sm">
-                <div className={`flex justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
+          <ModalShell
+            open
+            onClose={() => setPayingInvoice(null)}
+            size="sm"
+            title={t('common.recordPayment')}
+            icon={<DollarSign size={18} className="text-primary" />}
+            footer={
+              <div className="flex justify-end gap-2">
+                <Button variant="outline" onClick={() => setPayingInvoice(null)}>
+                  {t('common.cancel')}
+                </Button>
+                <Button
+                  onClick={handlePayInvoice}
+                  disabled={paymentAmount <= 0 || !paymentAccountId}
+                >
+                  {t('common.confirm')}
+                </Button>
+              </div>
+            }
+          >
+            <div className="space-y-4">
+              <div className="rounded-lg bg-surface-container-low border border-border/70 p-3 space-y-2 text-sm">
+                <div className="flex items-center justify-between gap-2">
                   <span className="text-muted-foreground">{t('purchases.orderNumber')}</span>
-                  <span className="font-mono font-medium text-primary">{payingInvoice.invoiceNumber}</span>
+                  <CodeToken className="text-primary">{payingInvoice.invoiceNumber}</CodeToken>
                 </div>
-                <div className={`flex justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
+                <div className="flex items-center justify-between gap-2">
                   <span className="text-muted-foreground">{t('common.total')}</span>
-                  <span className="font-mono font-medium">{formatCurrency(payingInvoice.total)}</span>
+                  <bdi dir="ltr" className="bidi-isolate font-mono font-medium">
+                    {formatCurrency(payingInvoice.total)}
+                  </bdi>
                 </div>
-                <div className={`flex justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
+                <div className="flex items-center justify-between gap-2">
                   <span className="text-muted-foreground">{t('common.paid')}</span>
-                  <span className="font-mono font-medium text-emerald-600 dark:text-emerald-400">{formatCurrency(payingInvoice.paid)}</span>
+                  <bdi dir="ltr" className="bidi-isolate font-mono font-medium text-emerald-600 dark:text-emerald-400">
+                    {formatCurrency(payingInvoice.paid)}
+                  </bdi>
                 </div>
-                <div className={`flex justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
+                <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-2">
                   <span className="text-muted-foreground">{t('common.remaining')}</span>
-                  <span className="font-mono font-medium text-amber-600 dark:text-amber-400">{formatCurrency(payingEffectiveRemaining)}</span>
+                  <bdi dir="ltr" className="bidi-isolate font-mono font-semibold text-amber-600 dark:text-amber-400">
+                    {formatCurrency(payingEffectiveRemaining)}
+                  </bdi>
                 </div>
               </div>
               <div>
                 <label className="block text-xs font-medium text-muted-foreground mb-1">{t('common.paymentAmount')}</label>
-                <input type="number" value={paymentAmount} onChange={e => setPaymentAmount(Math.min(Number(e.target.value), payingEffectiveRemaining))} min={0} max={payingEffectiveRemaining} step={0.01} className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary" />
+                <input
+                  type="number"
+                  value={paymentAmount}
+                  onChange={e => setPaymentAmount(Math.min(Number(e.target.value), payingEffectiveRemaining))}
+                  min={0}
+                  max={payingEffectiveRemaining}
+                  step={0.01}
+                  className={`${inputClassName} font-mono`}
+                />
               </div>
               <div>
-                <label className="block text-xs font-medium text-muted-foreground mb-1">Treasury account</label>
-                <select value={paymentAccountId} onChange={e => setPaymentAccountId(e.target.value)} className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-card"><option value="">{t('common.select')}...</option>{branchTreasuryAccounts.filter(account => account.isActive && !isTreasuryAccountLocked(state.data, account.id)).map(account => <option key={account.id} value={account.id}>{isRTL ? account.nameAr : account.name} ({formatCurrency(account.balance)})</option>)}</select>
-              </div>
-              <div className={`flex justify-end gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                <button onClick={() => setPayingInvoice(null)} className="px-4 py-2 border border-border rounded-lg text-sm text-muted-foreground">{t('common.cancel')}</button>
-                <button onClick={handlePayInvoice} disabled={paymentAmount <= 0 || !paymentAccountId} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50">{t('common.confirm')}</button>
+                <label className="block text-xs font-medium text-muted-foreground mb-1">
+                  {isRTL ? 'حساب الخزينة' : 'Treasury account'}
+                </label>
+                <select value={paymentAccountId} onChange={e => setPaymentAccountId(e.target.value)} className={inputClassName}>
+                  <option value="">{t('common.select')}...</option>
+                  {branchTreasuryAccounts
+                    .filter(account => account.isActive && !isTreasuryAccountLocked(state.data, account.id))
+                    .map(account => (
+                      <option key={account.id} value={account.id}>
+                        {isRTL ? account.nameAr : account.name} ({formatCurrency(account.balance)})
+                      </option>
+                    ))}
+                </select>
               </div>
             </div>
-          </div>
-        </div>
+          </ModalShell>
         );
       })()}
+
       {view === 'suppliers' && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          {suppliers.map(sup => {
-            const unpaidCount = supplierUnpaidCounts[sup.id] || 0;
-            return (
-              <div key={sup.id} className="bg-card rounded-xl border border-border p-4 hover:shadow-md transition-shadow">
-                <div className={`flex items-start justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
-                  <div>
-                    <h4 className="font-medium text-foreground">{isRTL ? sup.nameAr : sup.name}</h4>
-                    <p className="text-xs text-muted-foreground">{sup.phone}</p>
-                  </div>
-                  <div className={`flex gap-1 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                    <button
-                      onClick={() => { setStatementSupplier(sup); setStmtFrom(''); setStmtTo(''); }}
-                      title={isRTL ? 'كشف حساب المورد' : 'Supplier Statement'}
-                      className="p-1.5 rounded hover:bg-primary/10 text-primary"
-                    >
-                      <FileText size={14} />
-                    </button>
-                    {can('purchases', 'edit') && (
-                      <button onClick={() => { setEditingSupplier(sup); setSupplierForm({ ...sup }); setShowSupplierModal(true); }} className="p-1.5 rounded hover:bg-primary/10 text-primary"><Edit2 size={14} /></button>
-                    )}
-                    {can('purchases', 'delete') && (
-                      <button onClick={() => {
-                        if (hasSupplierReferences(state.data, sup.id)) {
-                          toast.warning(t('notifications.cannotDeleteLinkedRecord'));
-                          return;
-                        }
-                        if (confirm(t('notifications.confirmDelete'))) dispatch({ type: 'DELETE_SUPPLIER', payload: sup.id });
-                      }} className="p-1.5 rounded hover:bg-destructive/10 text-red-600 dark:text-red-400"><Trash2 size={14} /></button>
-                    )}
-                  </div>
-                </div>
-                <div className="mt-3 pt-3 border-t border-border space-y-1 text-xs">
-                  <div className={`flex justify-between ${isRTL ? 'flex-row-reverse' : ''}`}><span className="text-muted-foreground">{t('common.email')}</span><span>{sup.email}</span></div>
-                  <div className={`flex justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
-                    <span className="text-muted-foreground">{t('treasury.balance')}</span>
-                    <span className={`font-mono font-medium ${sup.balance > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>{formatCurrency(sup.balance)}</span>
-                  </div>
-                  {unpaidCount > 0 && (
-                    <div className={`flex justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
-                      <span className="text-muted-foreground">{t('common.unpaidInvoices')}</span>
-                      <span className="font-mono font-medium text-red-600 dark:text-red-400">{unpaidCount}</span>
+        filteredSuppliers.length === 0 ? (
+          <div className="bg-card rounded-xl border border-border">
+            <StateFeedback
+              state={searchQuery.trim() ? 'no-results' : 'empty'}
+              title={
+                searchQuery.trim()
+                  ? isRTL
+                    ? 'لا يوجد موردون مطابقون'
+                    : 'No matching suppliers'
+                  : isRTL
+                    ? 'لا يوجد موردون مسجلون'
+                    : 'No suppliers added yet'
+              }
+              description={
+                searchQuery.trim()
+                  ? isRTL
+                    ? 'عدّل كلمة البحث لعرض جميع الموردين.'
+                    : 'Adjust your search query to view all suppliers.'
+                  : isRTL
+                    ? 'أضف أول مورد لبدء تسجيل أوامر الشراء وكشوف الحساب.'
+                    : 'Add your first supplier to create purchase orders and track balances.'
+              }
+              actionLabel={
+                searchQuery.trim()
+                  ? isRTL
+                    ? 'مسح البحث'
+                    : 'Clear search'
+                  : can('purchases', 'create')
+                    ? t('purchases.newSupplier')
+                    : undefined
+              }
+              onAction={
+                searchQuery.trim()
+                  ? () => setSearchQuery('')
+                  : can('purchases', 'create')
+                    ? openCreateModal
+                    : undefined
+              }
+            />
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {filteredSuppliers.map(sup => {
+              const unpaidCount = supplierUnpaidCounts[sup.id] || 0;
+              return (
+                <div key={sup.id} className="bg-card rounded-xl border border-border p-4 hover:shadow-md transition-shadow">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <h4 className="font-semibold text-foreground truncate">{isRTL ? sup.nameAr : sup.name}</h4>
+                      <p className="text-xs font-mono text-muted-foreground mt-0.5">
+                        <bdi dir="ltr" className="bidi-isolate">{sup.phone || '—'}</bdi>
+                      </p>
                     </div>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
-      {showAddModal && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 overflow-y-auto">
-          <div className="bg-card rounded-xl shadow-xl w-full max-w-2xl my-8">
-            <div className={`p-5 border-b border-border flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
-              <h3 className="text-lg font-semibold text-foreground">{t('purchases.newOrder')}</h3>
-              <button onClick={() => { setShowAddModal(false); setExtraCharges([]); setNewExtraDesc(''); setNewExtraAmount(0); }} className="p-1.5 rounded hover:bg-accent"><X size={18} /></button>
-            </div>
-            <div className="p-5 space-y-4">
-              <div>
-                <label className="block text-xs font-medium text-muted-foreground mb-1">{t('common.supplier')}</label>
-                <div className={`flex gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                  <select value={selectedSupplier} onChange={e => setSelectedSupplier(e.target.value)} className="flex-1 px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary bg-card">
-                    <option value="">{t('common.select')}...</option>
-                    {suppliers.map(s => <option key={s.id} value={s.id}>{isRTL ? s.nameAr : s.name}</option>)}
-                  </select>
-                  <button onClick={() => { setEditingSupplier(null); setSupplierForm({ name: '', nameAr: '', phone: '', email: '', address: '', balance: 0, isActive: true }); setShowSupplierModal(true); }} className="flex items-center gap-1.5 px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90">
-                    <Plus size={16} />
-                  </button>
-                </div>
-              </div>
-              <div className="space-y-2">
-                <div className={`flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
-                  <label className="text-xs font-medium text-muted-foreground">{t('common.items')}</label>
-                  <button onClick={addOrderItem} className="text-xs text-primary hover:underline">+ {t('common.add')}</button>
-                </div>
-                {orderItems.map((oi, idx) => {
-                  const selectedItem = items.find(it => it.id === oi.itemId);
-                  return (
-                  <div key={idx} className="space-y-1.5 rounded-lg border border-border/60 p-2">
-                  <div className="grid grid-cols-12 gap-2 items-end">
-                    <div className={selectedItem?.subUnits?.length ? 'col-span-4' : 'col-span-5'}>
-                      <select value={oi.itemId} onChange={e => updateOrderItem(idx, 'itemId', e.target.value)} className="w-full px-2 py-2 border border-border rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-primary bg-card">
-                        {items.map(it => <option key={it.id} value={it.id}>{isRTL ? it.nameAr : it.name}</option>)}
-                      </select>
-                    </div>
-                    {selectedItem?.subUnits?.length ? (
-                      <div className="col-span-2">
-                        <select
-                          value={oi.unitFactor || 1}
-                          onChange={e => {
-                            const nextFactor = Math.max(1, Number(e.target.value) || 1);
-                            const prevFactor = oi.unitFactor || 1;
-                            const basePrice = prevFactor > 1 ? oi.unitPrice / prevFactor : oi.unitPrice;
-                            setOrderItems(orderItems.map((row, i) => i === idx ? { ...row, unitFactor: nextFactor, unitPrice: round2(basePrice * nextFactor) } : row));
+                    <div className="flex items-center gap-1 shrink-0">
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8 text-primary hover:bg-primary/10"
+                        onClick={() => {
+                          setStatementSupplier(sup);
+                          setStmtFrom('');
+                          setStmtTo('');
+                        }}
+                        title={isRTL ? 'كشف حساب المورد' : 'Supplier Statement'}
+                        aria-label={isRTL ? 'كشف حساب المورد' : 'Supplier Statement'}
+                      >
+                        <FileText size={14} />
+                      </Button>
+                      {can('purchases', 'edit') && (
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 text-primary hover:bg-primary/10"
+                          onClick={() => {
+                            setEditingSupplier(sup);
+                            setSupplierForm({ ...sup });
+                            setShowSupplierModal(true);
                           }}
-                          className="w-full px-1.5 py-2 border border-border rounded-lg text-xs bg-card"
+                          title={t('common.edit')}
+                          aria-label={t('common.edit')}
                         >
-                          <option value={1}>{selectedItem.unit}</option>
-                          {selectedItem.subUnits.map(su => <option key={su.name} value={su.factor}>{su.name} (×{su.factor})</option>)}
+                          <Edit2 size={14} />
+                        </Button>
+                      )}
+                      {can('purchases', 'delete') && (
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 text-destructive hover:bg-destructive/10"
+                          aria-label={isRTL ? 'حذف المورد' : 'Delete supplier'}
+                          onClick={() => {
+                            if (hasSupplierReferences(state.data, sup.id)) {
+                              toast.warning(t('notifications.cannotDeleteLinkedRecord'));
+                              return;
+                            }
+                            if (confirm(t('notifications.confirmDelete'))) {
+                              dispatch({ type: 'DELETE_SUPPLIER', payload: sup.id });
+                            }
+                          }}
+                        >
+                          <Trash2 size={14} />
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="mt-3 pt-3 border-t border-border space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-muted-foreground">{t('common.email')}</span>
+                      <span className="truncate">{sup.email || '—'}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-muted-foreground">{t('treasury.balance')}</span>
+                      <bdi
+                        dir="ltr"
+                        className={`bidi-isolate font-mono font-semibold ${
+                          sup.balance > 0
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-emerald-600 dark:text-emerald-400'
+                        }`}
+                      >
+                        {formatCurrency(sup.balance)}
+                      </bdi>
+                    </div>
+                    {unpaidCount > 0 && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-muted-foreground">{t('common.unpaidInvoices')}</span>
+                        <StatusBadge tone="error" label={String(unpaidCount)} />
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )
+      )}
+
+      {showAddModal && (
+        <ModalShell
+          open
+          onClose={() => {
+            setShowAddModal(false);
+            setExtraCharges([]);
+            setNewExtraDesc('');
+            setNewExtraAmount(0);
+          }}
+          size="2xl"
+          title={editingOrder ? t('common.edit') : t('purchases.newOrder')}
+          icon={<ShoppingBag size={18} className="text-primary" />}
+          footer={
+            <div className="flex justify-end gap-2">
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setShowAddModal(false);
+                  setExtraCharges([]);
+                  setNewExtraDesc('');
+                  setNewExtraAmount(0);
+                }}
+              >
+                {t('common.cancel')}
+              </Button>
+              <Button onClick={handleAddOrder} disabled={!selectedSupplier || orderItems.length === 0}>
+                {t('common.save')}
+              </Button>
+            </div>
+          }
+        >
+          <div className="space-y-4">
+            <div>
+              <label className="block text-xs font-medium text-muted-foreground mb-1">{t('common.supplier')}</label>
+              <div className="flex gap-2">
+                <select value={selectedSupplier} onChange={e => setSelectedSupplier(e.target.value)} className={`${inputClassName} flex-1`}>
+                  <option value="">{t('common.select')}...</option>
+                  {suppliers.map(s => <option key={s.id} value={s.id}>{isRTL ? s.nameAr : s.name}</option>)}
+                </select>
+                <Button
+                  type="button"
+                  size="icon"
+                  aria-label={isRTL ? 'إضافة مورد' : 'Add supplier'}
+                  onClick={() => {
+                    setEditingSupplier(null);
+                    setSupplierForm({ name: '', nameAr: '', phone: '', email: '', address: '', balance: 0, isActive: true });
+                    setShowSupplierModal(true);
+                  }}
+                >
+                  <Plus size={16} />
+                </Button>
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-muted-foreground mb-1">{isRTL ? 'مخزن الاستلام' : 'Receiving Warehouse'}</label>
+              {authorizedWarehouses.length === 0 ? (
+                <div className="px-3 py-2 rounded-lg border border-destructive/40 bg-destructive/10 text-destructive text-xs">
+                  {isRTL ? 'لا يوجد مخزن مصرح به لتسجيل الشراء.' : 'No authorized warehouse available for purchase receipt.'}
+                </div>
+              ) : (
+                <select
+                  value={selectedWarehouseId || defaultWarehouseId}
+                  onChange={e => setSelectedWarehouseId(e.target.value)}
+                  className={inputClassName}
+                >
+                  {authorizedWarehouses.map(wh => (
+                    <option key={wh.id} value={wh.id}>{isRTL ? (wh.nameAr || wh.name) : (wh.name || wh.nameAr)}</option>
+                  ))}
+                </select>
+              )}
+            </div>
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-medium text-muted-foreground">{t('common.items')}</label>
+                <Button type="button" variant="ghost" size="sm" onClick={addOrderItem} className="h-7 px-2 text-xs text-primary">
+                  + {t('common.add')}
+                </Button>
+              </div>
+              {orderItems.map((oi, idx) => {
+                const selectedItem = items.find(it => it.id === oi.itemId);
+                return (
+                  <div key={idx} className="space-y-1.5 rounded-lg border border-border/70 bg-surface-container-low p-2.5">
+                    <div className="grid grid-cols-12 gap-2 items-end">
+                      <div className={selectedItem?.subUnits?.length ? 'col-span-4' : 'col-span-5'}>
+                        <select value={oi.itemId} onChange={e => updateOrderItem(idx, 'itemId', e.target.value)} className="w-full px-2 py-2 border border-border rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-primary/30 bg-card text-foreground">
+                          {items.map(it => <option key={it.id} value={it.id}>{isRTL ? it.nameAr : it.name}</option>)}
                         </select>
                       </div>
-                    ) : null}
-                    <div className={selectedItem?.subUnits?.length ? 'col-span-2' : 'col-span-3'}><input type="number" value={oi.quantity} onChange={e => updateOrderItem(idx, 'quantity', Number(e.target.value))} min={1} className="w-full px-2 py-2 border border-border rounded-lg text-xs font-mono" /></div>
-                    <div className="col-span-3"><input type="number" value={oi.unitPrice} onChange={e => updateOrderItem(idx, 'unitPrice', Number(e.target.value))} min={0} step={0.01} className="w-full px-2 py-2 border border-border rounded-lg text-xs font-mono" /></div>
-                    <div className="col-span-1"><button onClick={() => setOrderItems(orderItems.filter((_, i) => i !== idx))} className="p-2 text-red-600 dark:text-red-400 hover:bg-destructive/10 rounded"><Trash2 size={14} /></button></div>
-                  </div>
-                  {(showExpiryDate || oi.batchNumber || oi.expiryDate) && (
-                    <div className="grid grid-cols-2 gap-2">
-                      <input
-                        type="text"
-                        value={oi.batchNumber || ''}
-                        onChange={e => updateOrderItem(idx, 'batchNumber', e.target.value)}
-                        placeholder={isRTL ? 'رقم التشغيلة (Batch #)' : 'Batch Number'}
-                        className="px-2 py-1.5 border border-border rounded text-xs bg-card"
-                      />
-                      <input
-                        type="date"
-                        value={oi.expiryDate || ''}
-                        onChange={e => updateOrderItem(idx, 'expiryDate', e.target.value)}
-                        aria-label={isRTL ? 'تاريخ الانتهاء' : 'Expiry Date'}
-                        className="px-2 py-1.5 border border-border rounded text-xs font-mono bg-card"
-                      />
+                      {selectedItem?.subUnits?.length ? (
+                        <div className="col-span-2">
+                          <select
+                            value={oi.unitFactor || 1}
+                            onChange={e => {
+                              const nextFactor = Math.max(1, Number(e.target.value) || 1);
+                              const prevFactor = oi.unitFactor || 1;
+                              const basePrice = prevFactor > 1 ? oi.unitPrice / prevFactor : oi.unitPrice;
+                              setOrderItems(orderItems.map((row, i) => i === idx ? { ...row, unitFactor: nextFactor, unitPrice: round2(basePrice * nextFactor) } : row));
+                            }}
+                            className="w-full px-1.5 py-2 border border-border rounded-lg text-xs bg-card text-foreground"
+                          >
+                            <option value={1}>{selectedItem.unit}</option>
+                            {selectedItem.subUnits.map(su => <option key={su.name} value={su.factor}>{su.name} (×{su.factor})</option>)}
+                          </select>
+                        </div>
+                      ) : null}
+                      <div className={selectedItem?.subUnits?.length ? 'col-span-2' : 'col-span-3'}>
+                        <input type="number" value={oi.quantity} onChange={e => updateOrderItem(idx, 'quantity', Number(e.target.value))} min={1} className="w-full px-2 py-2 border border-border rounded-lg text-xs font-mono bg-card text-foreground" />
+                      </div>
+                      <div className="col-span-3">
+                        <input type="number" value={oi.unitPrice} onChange={e => updateOrderItem(idx, 'unitPrice', Number(e.target.value))} min={0} step={0.01} className="w-full px-2 py-2 border border-border rounded-lg text-xs font-mono bg-card text-foreground" />
+                      </div>
+                      <div className="col-span-1 flex justify-end">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 text-destructive hover:bg-destructive/10"
+                          aria-label={isRTL ? 'إزالة بند الشراء' : 'Remove purchase line'}
+                          onClick={() => setOrderItems(orderItems.filter((_, i) => i !== idx))}
+                        >
+                          <Trash2 size={14} />
+                        </Button>
+                      </div>
                     </div>
-                  )}
+                    {(showExpiryDate || oi.batchNumber || oi.expiryDate) && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          value={oi.batchNumber || ''}
+                          onChange={e => updateOrderItem(idx, 'batchNumber', e.target.value)}
+                          placeholder={isRTL ? 'رقم التشغيلة (Batch #)' : 'Batch Number'}
+                          className="px-2 py-1.5 border border-border rounded text-xs bg-card text-foreground"
+                        />
+                        <input
+                          type="date"
+                          value={oi.expiryDate || ''}
+                          onChange={e => updateOrderItem(idx, 'expiryDate', e.target.value)}
+                          aria-label={isRTL ? 'تاريخ الانتهاء' : 'Expiry Date'}
+                          className="px-2 py-1.5 border border-border rounded text-xs font-mono bg-card text-foreground"
+                        />
+                      </div>
+                    )}
                   </div>
-                  );
-                })}
+                );
+              })}
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-muted-foreground mb-1">{t('purchases.shippingCost')}</label>
+              <input type="number" value={shippingCost} onChange={e => setShippingCost(Number(e.target.value))} min={0} step={0.01} className={`${inputClassName} font-mono`} />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-muted-foreground mb-1">{t('common.extraCharges')}</label>
+              <div className="flex gap-2 mb-2">
+                <input
+                  type="text"
+                  value={newExtraDesc}
+                  onChange={e => setNewExtraDesc(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter' && newExtraAmount > 0) {
+                      e.preventDefault();
+                      setExtraCharges([...extraCharges, { id: generateId('ec'), description: newExtraDesc.trim() || (isRTL ? 'رسوم إضافية' : 'Extra Charge'), amount: round2(newExtraAmount) }]);
+                      setNewExtraDesc('');
+                      setNewExtraAmount(0);
+                    }
+                  }}
+                  placeholder={t('common.description')}
+                  className={`${inputClassName} flex-1`}
+                />
+                <input
+                  type="number"
+                  value={newExtraAmount}
+                  onChange={e => setNewExtraAmount(Number(e.target.value))}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter' && newExtraAmount > 0) {
+                      e.preventDefault();
+                      setExtraCharges([...extraCharges, { id: generateId('ec'), description: newExtraDesc.trim() || (isRTL ? 'رسوم إضافية' : 'Extra Charge'), amount: round2(newExtraAmount) }]);
+                      setNewExtraDesc('');
+                      setNewExtraAmount(0);
+                    }
+                  }}
+                  min={0}
+                  step={0.01}
+                  className={`${inputClassName} w-24 font-mono`}
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => {
+                    if (newExtraAmount > 0) {
+                      setExtraCharges([...extraCharges, { id: generateId('ec'), description: newExtraDesc.trim() || (isRTL ? 'رسوم إضافية' : 'Extra Charge'), amount: round2(newExtraAmount) }]);
+                      setNewExtraDesc('');
+                      setNewExtraAmount(0);
+                    }
+                  }}
+                >
+                  {t('common.add')}
+                </Button>
               </div>
-              <div>
-                <label className="block text-xs font-medium text-muted-foreground mb-1">{t('purchases.shippingCost')}</label>
-                <input type="number" value={shippingCost} onChange={e => setShippingCost(Number(e.target.value))} min={0} step={0.01} className="w-full px-3 py-2 border border-border rounded-lg text-sm font-mono" />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-muted-foreground mb-1">{t('common.extraCharges')}</label>
-                <div className={`flex gap-2 mb-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                  <input
-                    type="text"
-                    value={newExtraDesc}
-                    onChange={e => setNewExtraDesc(e.target.value)}
-                    onKeyDown={e => {
-                      if (e.key === 'Enter' && newExtraAmount > 0) {
-                        e.preventDefault();
-                        setExtraCharges([...extraCharges, { id: generateId('ec'), description: newExtraDesc.trim() || (isRTL ? 'رسوم إضافية' : 'Extra Charge'), amount: round2(newExtraAmount) }]);
-                        setNewExtraDesc('');
-                        setNewExtraAmount(0);
-                      }
-                    }}
-                    placeholder={t('common.description')}
-                    className="flex-1 px-3 py-2 border border-border rounded-lg text-sm"
-                  />
-                  <input
-                    type="number"
-                    value={newExtraAmount}
-                    onChange={e => setNewExtraAmount(Number(e.target.value))}
-                    onKeyDown={e => {
-                      if (e.key === 'Enter' && newExtraAmount > 0) {
-                        e.preventDefault();
-                        setExtraCharges([...extraCharges, { id: generateId('ec'), description: newExtraDesc.trim() || (isRTL ? 'رسوم إضافية' : 'Extra Charge'), amount: round2(newExtraAmount) }]);
-                        setNewExtraDesc('');
-                        setNewExtraAmount(0);
-                      }
-                    }}
-                    min={0}
-                    step={0.01}
-                    className="w-24 px-3 py-2 border border-border rounded-lg text-sm font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (newExtraAmount > 0) {
-                        setExtraCharges([...extraCharges, { id: generateId('ec'), description: newExtraDesc.trim() || (isRTL ? 'رسوم إضافية' : 'Extra Charge'), amount: round2(newExtraAmount) }]);
-                        setNewExtraDesc('');
-                        setNewExtraAmount(0);
-                      }
-                    }}
-                    className="px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium"
-                  >
-                    {t('common.add')}
-                  </button>
+              {pendingExtraChargeSum > 0 && (
+                <p className="text-[11px] text-primary mb-1.5">
+                  {isRTL ? `سيُحتسب المبلغ (${formatCurrency(pendingExtraChargeSum)}) تلقائيًا مع الإجمالي عند الحفظ.` : `Entered charge (${formatCurrency(pendingExtraChargeSum)}) will be included automatically on save.`}
+                </p>
+              )}
+              {extraCharges.map((ec, idx) => (
+                <div key={idx} className="flex items-center justify-between bg-surface-container-low border border-border/60 rounded-lg px-2.5 py-1.5 mb-1">
+                  <span className="text-sm">{ec.description}</span>
+                  <div className="flex items-center gap-2">
+                    <bdi dir="ltr" className="bidi-isolate text-sm font-mono">{formatCurrency(ec.amount)}</bdi>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="h-6 w-6 text-destructive hover:bg-destructive/10"
+                      aria-label={isRTL ? 'إزالة الرسوم' : 'Remove extra charge'}
+                      onClick={() => setExtraCharges(extraCharges.filter((_, i) => i !== idx))}
+                    >
+                      <X size={14} />
+                    </Button>
+                  </div>
                 </div>
-                {pendingExtraChargeSum > 0 && (
-                  <p className="text-[11px] text-primary mb-1.5">
-                    {isRTL ? `سيُحتسب المبلغ (${formatCurrency(pendingExtraChargeSum)}) تلقائيًا مع الإجمالي عند الحفظ.` : `Entered charge (${formatCurrency(pendingExtraChargeSum)}) will be included automatically on save.`}
-                  </p>
-                )}
-                {extraCharges.map((ec, idx) => (
-                  <div key={idx} className={`flex items-center justify-between bg-muted/50 rounded px-2 py-1 mb-1 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                    <span className="text-sm">{ec.description}</span>
-                    <div className={`flex items-center gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                      <span className="text-sm font-mono">{formatCurrency(ec.amount)}</span>
-                      <button onClick={() => setExtraCharges(extraCharges.filter((_, i) => i !== idx))} className="p-1 text-red-600 hover:bg-destructive/10 rounded"><X size={14} /></button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-              <label className={`flex items-center gap-2 text-xs text-foreground cursor-pointer ${isRTL ? 'flex-row-reverse' : ''}`}>
-                <input type="checkbox" checked={applyVat} onChange={e => setApplyVat(e.target.checked)} className="rounded border-border" />
-                <span>{isRTL ? `تطبيق ضريبة القيمة المضافة (${Math.round((state.data.company?.vatRate ?? 0.14) * 100)}%) — مورد مسجل ضريبياً` : `Apply Input VAT (${Math.round((state.data.company?.vatRate ?? 0.14) * 100)}%)`}</span>
-              </label>
-              <div className="bg-muted/50 rounded-lg p-3 space-y-1 text-sm">
-                <div className={`flex justify-between ${isRTL ? 'flex-row-reverse' : ''}`}><span className="text-muted-foreground">{t('common.subtotal')}</span><span className="font-mono">{formatCurrency(orderTotal)}</span></div>
-                {orderTaxAmount > 0 && (
-                  <div className={`flex justify-between ${isRTL ? 'flex-row-reverse' : ''}`}><span className="text-muted-foreground">{isRTL ? 'ضريبة المدخلات (VAT)' : 'Input VAT'}</span><span className="font-mono">{formatCurrency(orderTaxAmount)}</span></div>
-                )}
-                <div className={`flex justify-between ${isRTL ? 'flex-row-reverse' : ''}`}><span className="text-muted-foreground">{t('purchases.shippingCost')}</span><span className="font-mono">{formatCurrency(shippingCost)}</span></div>
-                {effectiveExtraChargesSum > 0 && (
-                  <div className={`flex justify-between ${isRTL ? 'flex-row-reverse' : ''}`}><span className="text-muted-foreground">{t('common.extraCharges')}</span><span className="font-mono">{formatCurrency(effectiveExtraChargesSum)}</span></div>
-                )}
-                <div className={`flex justify-between font-bold text-base border-t border-border pt-1 ${isRTL ? 'flex-row-reverse' : ''}`}><span>{t('common.total')}</span><span className="font-mono text-primary">{formatCurrency(grandTotal)}</span></div>
-              </div>
-              <div className={`flex justify-end gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                <button onClick={() => { setShowAddModal(false); setExtraCharges([]); setNewExtraDesc(''); setNewExtraAmount(0); }} className="px-4 py-2 border border-border rounded-lg text-sm text-muted-foreground">{t('common.cancel')}</button>
-                <button onClick={handleAddOrder} disabled={!selectedSupplier || orderItems.length === 0} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 disabled:opacity-50">{t('common.save')}</button>
-              </div>
+              ))}
             </div>
-          </div>
-        </div>
-      )}
-      {showSupplierModal && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
-          <div className="bg-card rounded-xl shadow-xl w-full max-w-md">
-            <div className={`p-5 border-b border-border flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
-              <h3 className="text-lg font-semibold">{editingSupplier ? t('common.edit') : t('purchases.newSupplier')}</h3>
-              <button onClick={() => setShowSupplierModal(false)} className="p-1.5 rounded hover:bg-accent"><X size={18} /></button>
-            </div>
-            <div className="p-5 space-y-3">
-              {editingSupplier && (
-                <div className={`p-3 rounded-lg text-sm ${editingSupplier.balance > 0 ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400' : 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400'}`}>
-                  <div className={`flex justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
-                    <span>{t('treasury.balance')}</span>
-                    <span className="font-mono font-medium">{formatCurrency(editingSupplier.balance)}</span>
-                  </div>
+            <label className="flex items-center gap-2 text-xs text-foreground cursor-pointer">
+              <input type="checkbox" checked={applyVat} onChange={e => setApplyVat(e.target.checked)} className="rounded border-border" />
+              <span>{isRTL ? `تطبيق ضريبة القيمة المضافة (${Math.round((state.data.company?.vatRate ?? 0.14) * 100)}%) — مورد مسجل ضريبياً` : `Apply Input VAT (${Math.round((state.data.company?.vatRate ?? 0.14) * 100)}%)`}</span>
+            </label>
+            <div className="bg-surface-container-low border border-border/70 rounded-xl p-3 space-y-1.5 text-sm">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted-foreground">{t('common.subtotal')}</span>
+                <bdi dir="ltr" className="bidi-isolate font-mono">{formatCurrency(orderTotal)}</bdi>
+              </div>
+              {orderTaxAmount > 0 && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-muted-foreground">{isRTL ? 'ضريبة المدخلات (VAT)' : 'Input VAT'}</span>
+                  <bdi dir="ltr" className="bidi-isolate font-mono">{formatCurrency(orderTaxAmount)}</bdi>
                 </div>
               )}
-              <div className="grid grid-cols-2 gap-3">
-                <div><label className="block text-xs text-muted-foreground mb-1">{t('common.name')} EN</label><input value={supplierForm.name} onChange={e => setSupplierForm({ ...supplierForm, name: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary" /></div>
-                <div><label className="block text-xs text-muted-foreground mb-1">{t('common.name')} AR</label><input value={supplierForm.nameAr} onChange={e => setSupplierForm({ ...supplierForm, nameAr: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary" /></div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted-foreground">{t('purchases.shippingCost')}</span>
+                <bdi dir="ltr" className="bidi-isolate font-mono">{formatCurrency(shippingCost)}</bdi>
               </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div><label className="block text-xs text-muted-foreground mb-1">{t('common.phone')}</label><input value={supplierForm.phone} onChange={e => setSupplierForm({ ...supplierForm, phone: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary" /></div>
-                <div><label className="block text-xs text-muted-foreground mb-1">{t('common.email')}</label><input value={supplierForm.email} onChange={e => setSupplierForm({ ...supplierForm, email: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary" /></div>
-              </div>
-              <div><label className="block text-xs text-muted-foreground mb-1">{t('common.address')}</label><input value={supplierForm.address} onChange={e => setSupplierForm({ ...supplierForm, address: e.target.value })} className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:ring-2 focus:ring-primary" /></div>
-              <div className={`flex justify-end gap-3 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                <button onClick={() => setShowSupplierModal(false)} className="px-4 py-2 border border-border rounded-lg text-sm text-muted-foreground">{t('common.cancel')}</button>
-                <button onClick={handleAddSupplier} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90">{t('common.save')}</button>
+              {effectiveExtraChargesSum > 0 && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-muted-foreground">{t('common.extraCharges')}</span>
+                  <bdi dir="ltr" className="bidi-isolate font-mono">{formatCurrency(effectiveExtraChargesSum)}</bdi>
+                </div>
+              )}
+              <div className="flex items-center justify-between gap-2 font-bold text-base border-t border-border pt-2">
+                <span>{t('common.total')}</span>
+                <bdi dir="ltr" className="bidi-isolate font-mono text-primary">{formatCurrency(grandTotal)}</bdi>
               </div>
             </div>
           </div>
-        </div>
+        </ModalShell>
+      )}
+
+      {showSupplierModal && (
+        <ModalShell
+          open
+          onClose={() => setShowSupplierModal(false)}
+          size="md"
+          title={editingSupplier ? t('common.edit') : t('purchases.newSupplier')}
+          icon={<Building2 size={18} className="text-primary" />}
+          footer={
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" onClick={() => setShowSupplierModal(false)}>
+                {t('common.cancel')}
+              </Button>
+              <Button onClick={handleAddSupplier}>
+                {t('common.save')}
+              </Button>
+            </div>
+          }
+        >
+          <div className="space-y-3">
+            {editingSupplier && (
+              <div
+                className={`p-3 rounded-lg text-sm border ${
+                  editingSupplier.balance > 0
+                    ? 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300'
+                    : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span>{t('treasury.balance')}</span>
+                  <bdi dir="ltr" className="bidi-isolate font-mono font-semibold">
+                    {formatCurrency(editingSupplier.balance)}
+                  </bdi>
+                </div>
+              </div>
+            )}
+            <div className="grid grid-cols-2 gap-3">
+              <div><label className="block text-xs text-muted-foreground mb-1">{t('common.name')} EN</label><input value={supplierForm.name} onChange={e => setSupplierForm({ ...supplierForm, name: e.target.value })} className={inputClassName} /></div>
+              <div><label className="block text-xs text-muted-foreground mb-1">{t('common.name')} AR</label><input value={supplierForm.nameAr} onChange={e => setSupplierForm({ ...supplierForm, nameAr: e.target.value })} className={inputClassName} /></div>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div><label className="block text-xs text-muted-foreground mb-1">{t('common.phone')}</label><input value={supplierForm.phone} onChange={e => setSupplierForm({ ...supplierForm, phone: e.target.value })} className={`${inputClassName} font-mono`} /></div>
+              <div><label className="block text-xs text-muted-foreground mb-1">{t('common.email')}</label><input value={supplierForm.email} onChange={e => setSupplierForm({ ...supplierForm, email: e.target.value })} className={inputClassName} /></div>
+            </div>
+            <div><label className="block text-xs text-muted-foreground mb-1">{t('common.address')}</label><input value={supplierForm.address} onChange={e => setSupplierForm({ ...supplierForm, address: e.target.value })} className={inputClassName} /></div>
+          </div>
+        </ModalShell>
       )}
 
       {statementSupplier && supplierStatementData && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 overflow-y-auto">
-          <div className="bg-card rounded-xl shadow-xl w-full max-w-3xl my-8 overflow-hidden">
-            <div className={`p-5 border-b border-border flex items-center justify-between ${isRTL ? 'flex-row-reverse' : ''}`}>
+        <ModalShell
+          open
+          onClose={() => setStatementSupplier(null)}
+          size="3xl"
+          title={`${isRTL ? 'كشف حساب المورد' : 'Supplier Account Statement'}: ${isRTL ? statementSupplier.nameAr : statementSupplier.name}`}
+          subtitle={statementSupplier.phone ? <bdi dir="ltr" className="bidi-isolate font-mono">{statementSupplier.phone}</bdi> : undefined}
+          icon={<FileText size={18} className="text-primary" />}
+        >
+          <div className="space-y-4">
+            <div className="flex flex-wrap gap-3 items-end">
               <div>
-                <h3 className="text-lg font-semibold text-foreground">{isRTL ? 'كشف حساب المورد' : 'Supplier Account Statement'}: {isRTL ? statementSupplier.nameAr : statementSupplier.name}</h3>
-                <p className="text-xs text-muted-foreground">{statementSupplier.phone}</p>
+                <label className="block text-xs text-muted-foreground mb-1">{isRTL ? 'من تاريخ' : 'From'}</label>
+                <input type="date" value={stmtFrom} onChange={e => setStmtFrom(e.target.value)} className="px-3 py-1.5 border border-border rounded-lg text-xs bg-card text-foreground" />
               </div>
-              <button onClick={() => setStatementSupplier(null)} className="p-1.5 rounded hover:bg-accent"><X size={18} /></button>
+              <div>
+                <label className="block text-xs text-muted-foreground mb-1">{isRTL ? 'إلى تاريخ' : 'To'}</label>
+                <input type="date" value={stmtTo} onChange={e => setStmtTo(e.target.value)} className="px-3 py-1.5 border border-border rounded-lg text-xs bg-card text-foreground" />
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 flex-1 text-xs">
+                <div className="p-2.5 rounded-lg bg-surface-container-low border border-border/60"><span className="text-muted-foreground block">{isRTL ? 'أول المدة' : 'Opening'}</span><bdi dir="ltr" className="bidi-isolate font-mono font-bold">{formatCurrency(supplierStatementData.openingBalance)}</bdi></div>
+                <div className="p-2.5 rounded-lg bg-surface-container-low border border-border/60"><span className="text-muted-foreground block">{isRTL ? 'فواتير/دائن' : 'Credit'}</span><bdi dir="ltr" className="bidi-isolate font-mono font-bold">{formatCurrency(supplierStatementData.totalCredit)}</bdi></div>
+                <div className="p-2.5 rounded-lg bg-surface-container-low border border-border/60"><span className="text-muted-foreground block">{isRTL ? 'مدفوعات/مدين' : 'Debit'}</span><bdi dir="ltr" className="bidi-isolate font-mono font-bold text-emerald-600 dark:text-emerald-400">{formatCurrency(supplierStatementData.totalDebit)}</bdi></div>
+                <div className="p-2.5 rounded-lg bg-primary/10 border border-primary/20"><span className="text-muted-foreground block">{isRTL ? 'الرصيد المستحق' : 'Closing'}</span><bdi dir="ltr" className="bidi-isolate font-mono font-bold text-primary">{formatCurrency(supplierStatementData.closingBalance)}</bdi></div>
+              </div>
             </div>
-            <div className="p-5 space-y-4">
-              <div className={`flex flex-wrap gap-3 items-end ${isRTL ? 'flex-row-reverse' : ''}`}>
-                <div>
-                  <label className="block text-xs text-muted-foreground mb-1">{isRTL ? 'من تاريخ' : 'From'}</label>
-                  <input type="date" value={stmtFrom} onChange={e => setStmtFrom(e.target.value)} className="px-3 py-1.5 border border-border rounded-lg text-xs bg-background" />
-                </div>
-                <div>
-                  <label className="block text-xs text-muted-foreground mb-1">{isRTL ? 'إلى تاريخ' : 'To'}</label>
-                  <input type="date" value={stmtTo} onChange={e => setStmtTo(e.target.value)} className="px-3 py-1.5 border border-border rounded-lg text-xs bg-background" />
-                </div>
-                <div className={`grid grid-cols-2 sm:grid-cols-4 gap-2 flex-1 text-xs ${isRTL ? 'text-right' : 'text-left'}`}>
-                  <div className="p-2 rounded-lg bg-muted/50"><span className="text-muted-foreground block">{isRTL ? 'أول المدة' : 'Opening'}</span><strong className="font-mono">{formatCurrency(supplierStatementData.openingBalance)}</strong></div>
-                  <div className="p-2 rounded-lg bg-muted/50"><span className="text-muted-foreground block">{isRTL ? 'فواتير/دائن' : 'Credit'}</span><strong className="font-mono">{formatCurrency(supplierStatementData.totalCredit)}</strong></div>
-                  <div className="p-2 rounded-lg bg-muted/50"><span className="text-muted-foreground block">{isRTL ? 'مدفوعات/مدين' : 'Debit'}</span><strong className="font-mono text-emerald-600">{formatCurrency(supplierStatementData.totalDebit)}</strong></div>
-                  <div className="p-2 rounded-lg bg-primary/10"><span className="text-muted-foreground block">{isRTL ? 'الرصيد المستحق' : 'Closing'}</span><strong className="font-mono text-primary">{formatCurrency(supplierStatementData.closingBalance)}</strong></div>
-                </div>
-              </div>
-              <div className="max-h-80 overflow-y-auto border border-border rounded-lg">
-                <table className="w-full text-xs">
-                  <thead className="bg-muted/50 sticky top-0">
+            <div className="max-h-80 overflow-y-auto border border-border rounded-lg">
+              <table className="w-full text-xs">
+                <thead className="bg-surface-container-low sticky top-0 border-b border-border">
+                  <tr>
+                    <th className="px-3 py-2 text-start">{t('common.date')}</th>
+                    <th className="px-3 py-2 text-start">{t('treasury.reference')}</th>
+                    <th className="px-3 py-2 text-start">{t('common.description')}</th>
+                    <th className="px-3 py-2 text-center">{isRTL ? 'دائن (للمورد)' : 'Credit'}</th>
+                    <th className="px-3 py-2 text-center">{isRTL ? 'مدين (سداد)' : 'Debit'}</th>
+                    <th className="px-3 py-2 text-center">{t('treasury.balance')}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {supplierStatementData.entries.length === 0 ? (
                     <tr>
-                      <th className={`px-3 py-2 ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.date')}</th>
-                      <th className={`px-3 py-2 ${isRTL ? 'text-right' : 'text-left'}`}>{t('treasury.reference')}</th>
-                      <th className={`px-3 py-2 ${isRTL ? 'text-right' : 'text-left'}`}>{t('common.description')}</th>
-                      <th className="px-3 py-2 text-center">{isRTL ? 'دائن (للمورد)' : 'Credit'}</th>
-                      <th className="px-3 py-2 text-center">{isRTL ? 'مدين (سداد)' : 'Debit'}</th>
-                      <th className="px-3 py-2 text-center">{t('treasury.balance')}</th>
+                      <td colSpan={6} className="px-3 py-6 text-center text-muted-foreground">
+                        {isRTL ? 'لا توجد حركات في هذه الفترة' : 'No entries in range'}
+                      </td>
                     </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border">
-                    {supplierStatementData.entries.length === 0 ? (
-                      <tr><td colSpan={6} className="px-3 py-6 text-center text-muted-foreground">{isRTL ? 'لا توجد حركات في هذه الفترة' : 'No entries in range'}</td></tr>
-                    ) : (
-                      supplierStatementData.entries.map(row => (
-                        <tr key={row.id}>
-                          <td className="px-3 py-2 text-muted-foreground">{row.date}</td>
-                          <td className="px-3 py-2 font-mono">{row.reference}</td>
-                          <td className="px-3 py-2">{row.description}</td>
-                          <td className="px-3 py-2 text-center font-mono text-amber-600">{row.credit > 0 ? formatCurrency(row.credit) : '—'}</td>
-                          <td className="px-3 py-2 text-center font-mono text-emerald-600">{row.debit > 0 ? formatCurrency(row.debit) : '—'}</td>
-                          <td className="px-3 py-2 text-center font-mono font-semibold">{formatCurrency(row.runningBalance)}</td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
+                  ) : (
+                    supplierStatementData.entries.map(row => (
+                      <tr key={row.id} className="hover:bg-surface-container-low">
+                        <td className="px-3 py-2 text-muted-foreground font-mono"><bdi dir="ltr" className="bidi-isolate">{row.date}</bdi></td>
+                        <td className="px-3 py-2"><CodeToken>{row.reference}</CodeToken></td>
+                        <td className="px-3 py-2">{row.description}</td>
+                        <td className="px-3 py-2 text-center font-mono text-amber-600 dark:text-amber-400">
+                          {row.credit > 0 ? <bdi dir="ltr" className="bidi-isolate">{formatCurrency(row.credit)}</bdi> : '—'}
+                        </td>
+                        <td className="px-3 py-2 text-center font-mono text-emerald-600 dark:text-emerald-400">
+                          {row.debit > 0 ? <bdi dir="ltr" className="bidi-isolate">{formatCurrency(row.debit)}</bdi> : '—'}
+                        </td>
+                        <td className="px-3 py-2 text-center font-mono font-semibold">
+                          <bdi dir="ltr" className="bidi-isolate">{formatCurrency(row.runningBalance)}</bdi>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
             </div>
           </div>
-        </div>
+        </ModalShell>
       )}
 
       {viewInvoice && (

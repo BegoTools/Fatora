@@ -39,6 +39,7 @@ export function buildSupplierStatement(
   startDate?: string,
   endDate?: string,
 ): SupplierStatementResult {
+  const tenderDays = new Map((state.transactions || []).filter(t => t.tenderId && !t.category?.endsWith('reversal')).map(t => [t.tenderId, t.date]));
   const supplier = state.suppliers.find(s => s.id === supplierId);
   const rawEntries: Array<Omit<SupplierStatementEntry, 'runningBalance'> & { sortStamp: string }> = [];
 
@@ -61,11 +62,11 @@ export function buildSupplierStatement(
       });
       if (inv.paid > 0) {
         if (inv.tenders?.length) {
-          const postDay = (stamp || date).slice(0, 10);
+          const postDay = date;
           const initialPaid = inv.tenders
-            .filter(t => !t.reversesTenderId && t.createdAt.slice(0, 10) <= postDay)
+            .filter(t => !t.reversesTenderId && (tenderDays.get(t.id) || t.createdAt.slice(0, 10)) <= postDay)
             .reduce((sum, t) => sum + t.amount, 0);
-          const laterPayments = inv.tenders.filter(t => !t.reversesTenderId && t.createdAt.slice(0, 10) > postDay);
+          const laterPayments = inv.tenders.filter(t => !t.reversesTenderId && (tenderDays.get(t.id) || t.createdAt.slice(0, 10)) > postDay);
           const laterSum = laterPayments.reduce((sum, t) => sum + t.amount, 0);
           const paidAtPosting = round2(Math.max(0, Math.min(inv.paid || 0, Math.max(initialPaid, (inv.paid || 0) - laterSum))));
           if (paidAtPosting > 0) {
@@ -83,7 +84,7 @@ export function buildSupplierStatement(
           laterPayments.forEach((t, idx) => {
             rawEntries.push({
               id: `pur-tnd-${inv.id}-${t.id || idx}`,
-              date: t.createdAt.slice(0, 10),
+              date: (tenderDays.get(t.id) || t.createdAt.slice(0, 10)),
               sortStamp: t.createdAt,
               reference: inv.invoiceNumber,
               type: 'payment',
@@ -128,7 +129,7 @@ export function buildSupplierStatement(
           debit: round2(inv.paid),
         });
       }
-      const revDate = inv.reversedAt.slice(0, 10);
+      const revDate = inv.reversalDate || inv.reversedAt.slice(0, 10);
       rawEntries.push({
         id: `pur-rev-${inv.id}`,
         date: revDate,

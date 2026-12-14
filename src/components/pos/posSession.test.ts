@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { beginCheckout, endCheckout, readSuspendedSales, removeSuspendedSale, validateSplitTender, writeSuspendedSales } from './posSession';
+import { restoredPayment, validCartSnapshot, isSuspendedKeyForTeam, getSuspendedSalesKey, beginCheckout, endCheckout, readSuspendedSales, removeSuspendedSale, validateSplitTender, writeSuspendedSales } from './posSession';
 
 class MemoryStorage {
   private values = new Map<string, string>();
@@ -20,6 +20,18 @@ describe('POS split-tender guardrails', () => {
 });
 
 describe('suspended local sales', () => {
+  it('preserves old mixed payments and respects an explicit automatic mode', () => {
+    const saved = {
+      id: 'split', savedAt: '2026-12-13', customerId: '', lines: [], extraCharges: [],
+      paymentMethod: 'cash', amountPaid: '100', splitTenders: [{ method: 'cash', amount: 60 }, { method: 'card', amount: 40 }],
+    } satisfies import('./posSession').SuspendedSale;
+    expect(validCartSnapshot(saved)).toBe(true);
+    expect(restoredPayment(saved).manual).toBe(true);
+    expect(restoredPayment(saved).tenders.map(row => row.amount)).toEqual([60, 40, 0, 0]);
+    expect(restoredPayment({ ...saved, manualPayment: false }).manual).toBe(false);
+    expect(validCartSnapshot({ ...saved, splitTenders: [...saved.splitTenders, saved.splitTenders[0]] })).toBe(false);
+  });
+
   it('persists and removes only the selected local session', () => {
     const storage = new MemoryStorage();
     writeSuspendedSales(storage, [
@@ -62,5 +74,15 @@ describe('checkout duplicate protection', () => {
     expect(beginCheckout(guard)).toBe(false);
     endCheckout(guard);
     expect(beginCheckout(guard)).toBe(true);
+  });
+});
+
+describe('company-specific cleanup', () => {
+  it('never removes another company’s suspended sales or unassigned carts', () => {
+    const key = getSuspendedSalesKey({ teamId: 'store-10', userId: 'cashier' });
+    expect(isSuspendedKeyForTeam(key, 'store-10')).toBe(true);
+    expect(isSuspendedKeyForTeam(key, 'store-1')).toBe(false);
+    expect(isSuspendedKeyForTeam(getSuspendedSalesKey(), 'store-10')).toBe(false);
+    expect(isSuspendedKeyForTeam(getSuspendedSalesKey(), null)).toBe(true);
   });
 });

@@ -114,7 +114,7 @@ function loadSyncConfig(): SyncConfig {
 }
 
 export function SyncProvider({ children }: { children: React.ReactNode }) {
-  const { state, dispatch } = useApp();
+  const { state, replaceState } = useApp();
   const { user } = useAuth();
   const teamId = user?.teamId || 'local';
   const [config, setConfig] = useState<SyncConfig>(loadSyncConfig);
@@ -216,7 +216,10 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         const migrated = migrate(remote.envelope.state as Partial<AppState>);
-        dispatch({ type: 'SET_STATE', payload: migrated });
+        if (!replaceState(migrated, 'sync_hydrate')) {
+          toast.error('ليست لديك صلاحية اعتماد النسخة السحابية.');
+          return;
+        }
         saveState(migrated);
         entry.engine.resolveConflict('accept_remote', migrated);
         setDiagnostics(entry.engine.getState());
@@ -232,7 +235,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     entry.engine.resolveConflict('keep_local');
     setDiagnostics(entry.engine.getState());
     await syncNow();
-  }, [dispatch, getEngineEntry, syncNow]);
+  }, [replaceState, getEngineEntry, syncNow]);
 
   useEffect(() => {
     if (config.provider !== 'github_gist' || !config.githubToken || !config.gistId) return;

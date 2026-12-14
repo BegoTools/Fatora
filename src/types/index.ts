@@ -48,6 +48,7 @@ export interface TenderAllocation {
 /** Local-first branch identity.  Membership is deliberately explicit so the
  * same model can be persisted through the existing Supabase branch RLS later. */
 export interface Branch {
+  timeZone?: string;
   id: string;
   name: string;
   nameAr: string;
@@ -77,6 +78,7 @@ export interface ItemSubUnit {
 }
 
 export interface Item {
+  costRedacted?: boolean;
   id: string;
   barcode: string;
   barcodes: string[]; // additional/scanned barcodes mapped to the same item
@@ -116,11 +118,13 @@ export interface Item {
 
 export interface Supplier {
   id: string;
+  code?: string;
   name: string;
   nameAr: string;
   phone: string;
   email: string;
   address: string;
+  taxId?: string;
   balance: number;
   isActive: boolean;
   createdAt: string;
@@ -128,11 +132,13 @@ export interface Supplier {
 
 export interface Customer {
   id: string;
+  code?: string;
   name: string;
   nameAr: string;
   phone: string;
   email: string;
   address: string;
+  taxId?: string;
   creditLimit: number;
   balance: number;
   notes?: string;
@@ -149,7 +155,106 @@ export interface Customer {
   segmentIds?: string[];
 }
 
+/**
+ * Immutable historical snapshot captured when a financial document is posted.
+ * Guarantees original-copy reprints remain identical even if company, party,
+ * catalog, or design settings change later. Never stores internal unit costs or profits.
+ */
+export interface InvoiceIssueSnapshot {
+  version: number;
+  issuedAt: string;
+  businessDate: string;
+  language?: 'ar' | 'en';
+  templateVersion?: number;
+  templateRenderer?: 'universal' | 'spreadsheet';
+  currency: string;
+  currencySymbol: string;
+  company: {
+    name: string;
+    nameAr: string;
+    address: string;
+    phone: string;
+    email: string;
+    commercialRegistration?: string;
+    taxId?: string;
+    logoRef?: string;
+    ownerName1?: string;
+    ownerName2?: string;
+  };
+  branch?: { id: string; name: string; nameAr: string };
+  warehouse?: { id: string; name: string; nameAr: string };
+  party: {
+    kind: 'customer' | 'supplier' | 'walk_in';
+    id: string | null;
+    code?: string;
+    name: string;
+    nameAr?: string;
+    phone?: string;
+    address?: string;
+    email?: string;
+    taxId?: string;
+  };
+  items: Array<{
+    itemId: string;
+    code: string;
+    itemName: string;
+    itemNameAr?: string;
+    unit?: string;
+    unitDetail?: string;
+    quantity: number;
+    unitPrice: number;
+    discount: number;
+    taxRate?: number;
+    taxAmount?: number;
+    total: number;
+    totalInclTax?: number;
+    batchNumber?: string;
+    expiryDate?: string;
+  }>;
+  totals: {
+    grossSubtotal: number;
+    lineDiscount: number;
+    invoiceDiscount: number;
+    totalDiscount: number;
+    taxableAmount: number;
+    taxRate: number;
+    taxAmount: number;
+    pricesIncludeVat: boolean;
+    extraCharges: Array<{ description: string; amount: number }>;
+    shippingCost?: number;
+    netInvoiceTotal: number;
+  };
+  paymentAtIssue: {
+    paymentMethod: PaymentMethod;
+    paymentStatus: PaymentStatus;
+    tenderedAmount: number;
+    changeAmount: number;
+    paidAtIssue: number;
+    advanceApplied: number;
+    advanceIncludedInPreviousBalance?: boolean;
+    tenders: Array<{
+      id: string;
+      method: PaymentMethod;
+      accountName: string;
+      amount: number;
+      createdAt: string;
+    }>;
+    invoiceRemainingAtIssue: number;
+    previousBalance: number | null;
+    previousBalanceKnown: boolean;
+    previousBalanceInvoiceRef?: string;
+    totalBalanceDueAtIssue: number;
+  };
+  issuedBy: string;
+  dueDate?: string;
+  notes?: string;
+}
+
 export interface SaleInvoice {
+  businessDate?: string;
+  reversalDate?: string;
+  costPending?: boolean;
+  warehouseId?: string;
   id: string;
   invoiceNumber: string;
   customerId: string | null;
@@ -160,6 +265,18 @@ export interface SaleInvoice {
   total: number;
   paid: number;
   remaining: number;
+  /** Exact payment collected upon initial issue (frozen across later collections). */
+  paidAtIssue?: number;
+  /** Gross amount handed over by the customer at issue (may exceed paid when cash change is returned). */
+  tenderedAmount?: number;
+  /** Cash change returned to the customer at issue (never counted as paid). */
+  changeAmount?: number;
+  /** Independent advance/on-account deposit applied to this invoice (distinct from paidAtIssue). */
+  advanceApplied?: number;
+  /** True when advanceApplied was already deducted from previousBalance to prevent double deduction. */
+  advanceIncludedInPreviousBalance?: boolean;
+  /** Optional explicit due date (never fabricated from unrelated installments). */
+  dueDate?: string;
   previousBalance?: number;
   previousBalanceInvoiceRef?: string; // رقم آخر فاتورة مرتبطة بالرصيد السابق
   downPayment?: number;               // تحت الحساب (مبلغ مقدّم)
@@ -205,11 +322,16 @@ export interface SaleInvoice {
   managerApprovedBy?: string;
   managerApprovalReason?: string;
   managerApprovedAt?: string;
+  /** Frozen historical snapshot captured when this sale is posted for immutable original reprints. */
+  issueSnapshot?: InvoiceIssueSnapshot;
 }
 
 export interface SaleItem {
   itemId: string;
   itemName: string;
+  barcode?: string;
+  unit?: string;
+  unitDetail?: string;
   quantity: number;
   unitPrice: number;
   /** Cost per unit frozen when the sale is posted; used for auditable COGS. */
@@ -223,7 +345,12 @@ export interface SaleItem {
   totalInclTax?: number;        // إجمالي السطر شامل الضريبة
 }
 
+export type { WarehouseMembership } from '../services/warehouse';
+
 export interface PurchaseInvoice {
+  businessDate?: string;
+  reversalDate?: string;
+  warehouseId?: string;
   id: string;
   invoiceNumber: string;
   supplierId: string;
@@ -235,6 +362,9 @@ export interface PurchaseInvoice {
   total: number;
   paid: number;
   remaining: number;
+  paidAtIssue?: number;
+  previousBalance?: number;
+  dueDate?: string;
   paymentStatus: PaymentStatus;
   tenders?: TenderAllocation[];
   branchId?: string;
@@ -262,6 +392,7 @@ export interface PurchaseInvoice {
   taxableAmount?: number;
   taxAmount?: number;
   totalInclTax?: number;
+  issueSnapshot?: InvoiceIssueSnapshot;
 }
 
 export type FinancialDocumentStatus = 'draft' | 'approved' | 'posted' | 'reversed';
@@ -269,6 +400,8 @@ export type FinancialDocumentStatus = 'draft' | 'approved' | 'posted' | 'reverse
 export interface PurchaseItem {
   itemId: string;
   itemName: string;
+  barcode?: string;
+  unit?: string;
   quantity: number;
   unitPrice: number;
   discount: number;
@@ -283,6 +416,9 @@ export interface PurchaseItem {
 }
 
 export interface ReturnInvoice {
+  businessDate?: string;
+  costPending?: boolean;
+  warehouseId?: string;
   id: string;
   returnNumber: string;
   originalInvoiceId: string | null;
@@ -300,9 +436,17 @@ export interface ReturnInvoice {
   branchId?: string;
   /** Exact account mapping for cash refunded to the customer. */
   refundTenders?: TenderAllocation[];
+  issueSnapshot?: InvoiceIssueSnapshot;
 }
 
 export interface ExchangeInvoice {
+  businessDate?: string;
+  costPending?: boolean;
+  warehouseId?: string;
+  /** Warehouse receiving the returned items (source sale warehouse). */
+  returnWarehouseId?: string;
+  /** Warehouse issuing the replacement items. */
+  replacementWarehouseId?: string;
   id: string;
   exchangeNumber: string;
   originalInvoiceId: string | null;
@@ -324,9 +468,11 @@ export interface ExchangeInvoice {
   createdById?: string;
   branchId?: string;
   tenders?: TenderAllocation[];
+  issueSnapshot?: InvoiceIssueSnapshot;
 }
 
 export interface CustomerAdjustment {
+  businessDate?: string;
   id: string;
   customerId: string;
   amount: number;
@@ -345,6 +491,7 @@ export type NotePartyType = 'customer' | 'supplier';
 export type NoteDirection = 'credit' | 'debit';
 
 export interface CreditDebitNote {
+  businessDate?: string;
   id: string;
   number: string;            // رقم الإشعار
   direction: NoteDirection;  // credit (دائن) | debit (مدين)
@@ -560,7 +707,7 @@ export interface ExtraCharge {
 // تصميم الفواتير (Invoice Designer)
 // إعدادات تُطبَّق تلقائيًا على جميع الفواتير عند الحفظ.
 // ============================================================
-export type InvoiceType = 'sale' | 'purchase' | 'return';
+export type InvoiceType = 'sale' | 'purchase' | 'return' | 'exchange';
 
 export interface InvoiceCustomField {
   labelEn: string;
@@ -611,6 +758,8 @@ export interface InvoiceLabelOverrides {
   purchaseTitleAr?: string;
   returnTitleEn?: string;
   returnTitleAr?: string;
+  exchangeTitleEn?: string;
+  exchangeTitleAr?: string;
   dateTimeEn?: string;
   dateTimeAr?: string;
   dateEn?: string;
@@ -659,6 +808,206 @@ export interface InvoiceLabelOverrides {
 
 export type InvoiceSectionId = 'header' | 'details' | 'items' | 'totals' | 'footer';
 
+export type UniversalTableColumnField =
+  | 'index'
+  | 'code'
+  | 'description'
+  | 'unit'
+  | 'qty'
+  | 'unitPrice'
+  | 'discount'
+  | 'taxRate'
+  | 'taxAmount'
+  | 'total'
+  | 'batchExpiry';
+
+export type UniversalBlockZone =
+  | 'header'
+  | 'details'
+  | 'before_items'
+  | 'side_column'
+  | 'after_summary'
+  | 'footer';
+
+export type UniversalBlockKind =
+  | 'text'
+  | 'field'
+  | 'image'
+  | 'divider'
+  | 'notice'
+  | 'static_qr';
+
+export type UniversalPageVisibility = 'first' | 'last' | 'every';
+export type UniversalLanguageRule = 'all' | 'ar' | 'en';
+
+export type UniversalFieldId =
+  | 'storeLogo'
+  | 'storeName'
+  | 'storeAddressPhone'
+  | 'storeCr'
+  | 'storeTaxId'
+  | 'docBadge'
+  | 'docNumber'
+  | 'paymentSummary'
+  | 'qrCode'
+  | 'partyBox'
+  | 'partyCode'
+  | 'partyAddressPhone'
+  | 'partyTaxId'
+  | 'issueBox'
+  | 'branch'
+  | 'dateTime'
+  | 'dueDate'
+  | 'originalInvoice'
+  | 'warehouse'
+  | 'salesPerson'
+  | 'management'
+  | 'subtotal'
+  | 'discount'
+  | 'shipping'
+  | 'extraCharges'
+  | 'vat'
+  | 'netInvoice'
+  | 'paidAtIssue'
+  | 'advanceApplied'
+  | 'invoiceRemaining'
+  | 'previousBalance'
+  | 'finalBar'
+  | 'tendersCard'
+  | 'notesCard'
+  | 'thankYou'
+  | 'pageNumbers'
+  | 'fatoraBrand';
+
+export interface UniversalDisplayRule {
+  hideWhenEmpty?: boolean;
+  documentTypes?: InvoiceType[];
+  languages?: UniversalLanguageRule;
+  pageVisibility?: UniversalPageVisibility;
+}
+
+export interface UniversalStyleProps {
+  align?: 'start' | 'center' | 'end';
+  verticalAlign?: 'top' | 'middle' | 'bottom';
+  fontFamily?: string;
+  fontSize?: number;
+  fontWeight?: 400 | 500 | 600 | 700;
+  color?: string;
+  backgroundColor?: string;
+  borderColor?: string;
+  borderWidth?: number;
+  borderStyle?: 'solid' | 'dashed' | 'dotted' | 'none';
+  paddingPx?: number;
+  marginTopPx?: number;
+}
+
+export interface UniversalSectionConfig {
+  visible: boolean;
+  backgroundColor?: string;
+  textColor?: string;
+  borderColor?: string;
+  paddingPx?: number;
+  align?: 'start' | 'center' | 'end';
+  pageVisibility?: UniversalPageVisibility;
+}
+
+export interface UniversalFieldConfig {
+  visible: boolean;
+  labelAr?: string;
+  labelEn?: string;
+  rules?: UniversalDisplayRule;
+  style?: UniversalStyleProps;
+}
+
+export interface UniversalTableColumnConfig {
+  id: string;
+  field: UniversalTableColumnField;
+  visible: boolean;
+  labelAr: string;
+  labelEn: string;
+  widthPct: number;
+  align: 'start' | 'center' | 'end';
+  bold?: boolean;
+}
+
+export interface UniversalTableConfig {
+  wrapDescription: boolean;
+  showUnitInSubline: boolean;
+  repeatHeaderOnPages: boolean;
+  stripedRows: boolean;
+  headerBg: string;
+  headerText: string;
+  borderColor: string;
+  columns: UniversalTableColumnConfig[];
+}
+
+export interface UniversalCustomBlock {
+  id: string;
+  kind: UniversalBlockKind;
+  zone: UniversalBlockZone;
+  visible: boolean;
+  width: 'full' | 'half';
+  labelAr: string;
+  labelEn: string;
+  textAr?: string;
+  textEn?: string;
+  fieldKey?: string;
+  imageData?: string;
+  imageRef?: string;
+  imageAlt?: string;
+  imageWidthPx?: number;
+  imageHeightPx?: number;
+  qrValue?: string;
+  qrImageData?: string;
+  style?: UniversalStyleProps;
+  rules?: UniversalDisplayRule;
+}
+
+export interface UniversalInvoiceTemplateConfig {
+  typography: {
+    headingFont: string;
+    bodyFont: string;
+    monoFont: string;
+    baseFontSize: number;
+    tableFontSize: number;
+  };
+  colors: {
+    accentColor: string;
+    partyBoxBg: string;
+    summaryMidBg: string;
+    borderColor: string;
+    textColor: string;
+    mutedColor: string;
+  };
+  page: {
+    paddingPx: number;
+    sectionGapPx: number;
+    logoSizePx: number;
+    qrSizePx: number;
+  };
+  sectionOrder: InvoiceSectionId[];
+  sections: Record<InvoiceSectionId, UniversalSectionConfig>;
+  fields: Partial<Record<UniversalFieldId, UniversalFieldConfig>>;
+  table: UniversalTableConfig;
+  blocks: UniversalCustomBlock[];
+}
+
+export interface InvoiceDesignRevision {
+  version: number;
+  savedAt: string;
+  savedBy?: string;
+  renderer: 'universal' | 'spreadsheet';
+  note?: string;
+  snapshot: Omit<InvoiceDesign, 'history' | 'logoAssets' | 'legacyBackup'>;
+}
+
+export interface InvoiceDesignLegacyBackup {
+  capturedAt: string;
+  reason: string;
+  renderer: 'spreadsheet';
+  spreadsheet: InvoiceSpreadsheetLayout;
+}
+
 export interface InvoiceLayoutSettings {
   sectionOrder: InvoiceSectionId[];
   fontFamily: string;
@@ -683,9 +1032,21 @@ export interface InvoiceLayoutSettings {
 
 export interface InvoiceDesign {
   templateId: 'standard';
+  /** Schema version (2 = Universal Click Designer + Rollback History). */
+  schemaVersion?: number;
+  /** Active invoice layout engine: 'universal' (A4 Fatora ERP design) or legacy 'spreadsheet'. */
+  renderer?: 'universal' | 'spreadsheet';
+  /** Monotonic version incremented on saved customizations so historical snapshots record template version. */
+  version?: number;
+  /** Timestamp & actor of last confirmed template save. */
+  updatedAt?: string;
+  updatedBy?: string;
   accentColor: string;
   logo?: string;
+  /** Deduplicated historical logo & designer image asset store keyed by short hash. */
+  logoAssets?: Record<string, string>;
   showLogo: boolean;
+  showQr?: boolean;
   showManagement: boolean;
   managementName: string;
   showSalesPerson: boolean;
@@ -695,6 +1056,12 @@ export interface InvoiceDesign {
   /** User-defined fields; kept separate from the original two fields for backwards compatibility. */
   customFields?: InvoiceCustomField[];
   spreadsheet?: InvoiceSpreadsheetLayout;
+  /** Structured configuration for the Universal A4 click-based designer. */
+  universal?: UniversalInvoiceTemplateConfig;
+  /** Internal rollback history for this single company template (never a multi-template picker). */
+  history?: InvoiceDesignRevision[];
+  /** Preserved raw legacy spreadsheet template captured before any conversion or upgrade. */
+  legacyBackup?: InvoiceDesignLegacyBackup;
   footerTextEn: string;
   footerTextAr: string;
   thankYouEn: string;
@@ -709,6 +1076,7 @@ export interface InvoiceDesign {
 export type CustomerTransactionType = 'invoice' | 'payment' | 'adjustment' | 'return' | 'exchange' | 'credit_note' | 'debit_note';
 
 export interface CustomerTransaction {
+  businessDate?: string;
   id: string;
   customerId: string;
   type: CustomerTransactionType;
@@ -733,6 +1101,7 @@ export interface PaymentAllocation {
 }
 
 export interface TreasuryShiftLock {
+  businessDate?: string;
   closedAt: string;
   referenceNumber: string;
   closedBy: string;
@@ -779,6 +1148,7 @@ export interface AppState {
   
   // Warehouse State
   warehouses?: import('../services/warehouse').Warehouse[];
+  warehouseMemberships?: import('../services/warehouse').WarehouseMembership[];
   stockTransfers?: import('../services/warehouse').StockTransfer[];
   stockCounts?: import('../services/warehouse').StockCount[];
   bundleAssemblies?: import('../services/warehouse').BundleAssembly[];
@@ -801,6 +1171,10 @@ export interface JournalLine {
 }
 
 export interface JournalEntry {
+  branchId?: string;
+  postingKey?: string;
+  tenderIds?: string[];
+  costPending?: boolean;
   id: string;
   entryNumber: string;
   sourceType: 'sale' | 'purchase' | 'return' | 'payment' | 'payroll' | 'cash_audit' | 'manual' | 'maintenance' | 'opening' | 'adjustment';

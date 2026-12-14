@@ -224,6 +224,7 @@ jobs:
           npm run typecheck
           npm test
           npm run verify:supabase:security
+          npm run test:e2e:postgres
 
       - name: Build signed Windows NSIS installer and updater signature
         if: steps.params.outputs.action == 'publish'

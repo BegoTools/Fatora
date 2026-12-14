@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { FocusTrap } from '@/components/ui/FocusTrap';
 import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { awaitLatestCloudSync } from '@/db';
@@ -8,10 +7,13 @@ import { round2 } from '@/services/tax';
 import { performCashAudit } from '@/services/cashAudit';
 import { isTreasuryAccountLocked } from '@/services/treasuryControls';
 import { DollarSign, CheckCircle2, AlertTriangle, ShieldAlert } from 'lucide-react';
+import { ModalShell } from '@/components/ui/ModalShell';
+import { Button } from '@/components/ui/button';
+import { StatusBadge } from '@/components/ui/StatusBadge';
 
 export function CashAuditModal({ isOpen, onClose }: { isOpen: boolean; onClose: () => void }) {
-  const { state, dispatch, showToast, readOnly } = useApp();
-  const { user } = useAuth();
+  const { state, tryCommit, showToast, readOnly } = useApp();
+  const { user, can } = useAuth();
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
   const treasuries = state.data.treasuryAccounts || [];
@@ -61,18 +63,25 @@ export function CashAuditModal({ isOpen, onClose }: { isOpen: boolean; onClose: 
       return;
     }
 
+    if (!can('treasury', 'create')) {
+      showToast(isRTL ? 'ليست لديك صلاحية تنفيذ جرد الخزينة.' : 'You do not have permission to run cash audits.', 'error');
+      return;
+    }
     try {
-      const { updatedState, auditRecord } = performCashAudit(state.data, {
+      const payload = {
         treasuryAccount: currentTreasury,
         actualCashBalance,
         notes,
         createdBy: user?.name || 'System',
-      });
+      };
+      const { auditRecord } = performCashAudit(state.data, payload);
 
-      dispatch({ type: 'COMMIT_STATE', payload: updatedState });
+      if (!tryCommit({ type: 'CASH_AUDIT', payload })) return;
       const persist = await awaitLatestCloudSync();
 
-      if (persist.conflict) {
+      if (!persist.localOk) {
+        showToast(isRTL ? 'تعذر تأكيد حفظ الجرد. استخدم إعادة الحفظ.' : 'Audit save unverified. Use Retry save.', 'error');
+      } else if (persist.conflict) {
         showToast(isRTL ? 'تعارض في المزامنة — تم حفظ الجرد محليًا فقط.' : 'Sync conflict — cash audit saved locally only.', 'error');
       } else if (!persist.cloudOk) {
         showToast(isRTL ? 'تم حفظ الجرد محليًا وفي انتظار المزامنة السحابية.' : 'Cash audit saved locally; pending cloud sync.', 'warning');
@@ -91,103 +100,114 @@ export function CashAuditModal({ isOpen, onClose }: { isOpen: boolean; onClose: 
   };
 
   return (
-    <FocusTrap>
-    <div role="dialog" aria-modal="true" className={`fixed inset-0 bg-black/40 backdrop-blur-sm z-50 flex items-center justify-center p-4 ${isRTL ? 'dir-rtl text-right' : 'dir-ltr text-left'}`}>
-      <div className="bg-card text-foreground border border-border rounded-2xl max-w-md w-full p-6 shadow-xl space-y-4">
-        <div className="flex items-center gap-3 border-b border-border pb-3">
-          <div className="p-2 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 rounded-xl">
-            <DollarSign className="w-6 h-6" />
-          </div>
-          <div>
-            <h3 className="text-lg font-bold">{t('cashAudit.title')}</h3>
-            <p className="text-xs text-muted-foreground">{t('cashAudit.subtitle')}</p>
-          </div>
+    <ModalShell
+      open
+      onClose={onClose}
+      size="md"
+      title={t('cashAudit.title')}
+      subtitle={t('cashAudit.subtitle')}
+      icon={<DollarSign className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />}
+      headerActions={
+        isLocked ? (
+          <StatusBadge tone="error" label={isRTL ? 'الخزينة مغلقة' : 'Account Locked'} />
+        ) : undefined
+      }
+      footer={
+        <div className="flex justify-end gap-2">
+          <Button variant="outline" onClick={onClose}>
+            {t('common.cancel')}
+          </Button>
+          <Button
+            onClick={() => void handleAudit()}
+            disabled={isLocked || !isValidActual}
+            className="bg-emerald-600 hover:bg-emerald-700 text-white gap-1.5"
+          >
+            <CheckCircle2 className="w-4 h-4" />
+            <span>{isLocked ? (isRTL ? 'الخزينة مغلقة' : 'Account Locked') : t('cashAudit.confirmAudit')}</span>
+          </Button>
+        </div>
+      }
+    >
+      <div className="space-y-4 text-sm">
+        <div>
+          <label className="block text-xs font-medium text-muted-foreground mb-1">{t('cashAudit.selectTreasury')}</label>
+          <select
+            value={selectedTreasuryId}
+            onChange={e => {
+              setSelectedTreasuryId(e.target.value);
+              setActualCashInput('');
+            }}
+            className="w-full border border-border rounded-lg p-2.5 bg-card text-foreground text-sm focus:outline-none focus:ring-2 focus:ring-primary/30"
+          >
+            {treasuries.map(treasury => (
+              <option key={treasury.id} value={treasury.id}>
+                {isRTL ? (treasury.nameAr || treasury.name) : treasury.name} ({t('cashAudit.bookBalance')}: {treasury.balance.toFixed(2)} {currencyLabel})
+              </option>
+            ))}
+          </select>
         </div>
 
-        <div className="space-y-3 text-sm">
-          <div>
-            <label className="block font-medium mb-1">{t('cashAudit.selectTreasury')}</label>
-            <select
-              value={selectedTreasuryId}
-              onChange={e => {
-                setSelectedTreasuryId(e.target.value);
-                setActualCashInput('');
-              }}
-              className="w-full border border-border rounded-xl p-2.5 bg-background text-sm outline-none"
-            >
-              {treasuries.map(treasury => (
-                <option key={treasury.id} value={treasury.id}>
-                  {isRTL ? (treasury.nameAr || treasury.name) : treasury.name} ({t('cashAudit.bookBalance')}: {treasury.balance.toFixed(2)} {currencyLabel})
-                </option>
-              ))}
-            </select>
+        <div className="bg-surface-container-low p-4 rounded-xl space-y-3 border border-border/70">
+          <div className="flex items-center justify-between text-sm">
+            <span className="text-muted-foreground">{t('cashAudit.currentBookBalance')}:</span>
+            <bdi dir="ltr" className="bidi-isolate font-bold font-mono text-foreground">
+              {bookBalance.toFixed(2)} {currencyLabel}
+            </bdi>
           </div>
 
-          <div className="bg-muted/40 p-4 rounded-xl space-y-2 border border-border">
-            <div className="flex justify-between text-sm">
-              <span className="text-muted-foreground">{t('cashAudit.currentBookBalance')}:</span>
-              <span className="font-bold font-mono">{bookBalance.toFixed(2)} {currencyLabel}</span>
-            </div>
-
-            <div>
-              <label className="block font-medium mb-1 mt-2">{t('cashAudit.actualCashBalance')}</label>
-              <input
-                type="number"
-                min={0}
-                step="0.01"
-                placeholder={isRTL ? 'أدخل المبلغ الفعلي في الخزينة' : 'Enter actual counted balance'}
-                value={actualCashInput}
-                onChange={e => setActualCashInput(e.target.value)}
-                className="w-full border border-border rounded-xl p-2.5 font-bold text-lg font-mono text-emerald-700 dark:text-emerald-400 bg-background"
-              />
-            </div>
-          </div>
-
-          {/* Result Banner */}
-          {isValidActual && (difference === 0 ? (
-            <div className="p-3 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 rounded-xl flex items-center gap-2 text-xs font-semibold">
-              <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-              <span>{t('cashAudit.balanceMatched')}</span>
-            </div>
-          ) : difference < 0 ? (
-            <div className="p-3 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200 rounded-xl flex items-center gap-2 text-xs font-semibold">
-              <AlertTriangle className="w-4 h-4 text-rose-600" />
-              <span>{t('cashAudit.deficitAmount')}: {Math.abs(difference).toFixed(2)} {currencyLabel}</span>
-            </div>
-          ) : (
-            <div className="p-3 bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-blue-200 rounded-xl flex items-center gap-2 text-xs font-semibold">
-              <ShieldAlert className="w-4 h-4 text-blue-600" />
-              <span>{t('cashAudit.surplusAmount')}: {difference.toFixed(2)} {currencyLabel}</span>
-            </div>
-          ))}
-
           <div>
-            <label className="block font-medium mb-1">{t('cashAudit.auditNotes')}</label>
+            <label className="block text-xs font-medium text-muted-foreground mb-1">{t('cashAudit.actualCashBalance')}</label>
             <input
-              type="text"
-              placeholder={t('cashAudit.notesPlaceholder')}
-              value={notes}
-              onChange={e => setNotes(e.target.value)}
-              className="w-full border border-border rounded-xl p-2.5 text-sm bg-background"
+              type="number"
+              min={0}
+              step="0.01"
+              placeholder={isRTL ? 'أدخل المبلغ الفعلي في الخزينة' : 'Enter actual counted balance'}
+              value={actualCashInput}
+              onChange={e => setActualCashInput(e.target.value)}
+              className="w-full border border-border rounded-lg p-2.5 font-bold text-lg font-numeric placeholder:font-sans placeholder:font-normal placeholder:text-sm text-emerald-700 dark:text-emerald-400 bg-card focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
             />
           </div>
         </div>
 
-        <div className="flex justify-end gap-2 pt-3 border-t border-border">
-          <button onClick={onClose} className="px-4 py-2 text-muted-foreground bg-muted rounded-xl text-sm font-medium hover:bg-accent">
-            {t('common.cancel')}
-          </button>
-          <button
-            onClick={() => void handleAudit()}
-            disabled={isLocked || !isValidActual}
-            className="px-5 py-2 text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 rounded-xl text-sm font-bold transition flex items-center gap-2"
-          >
-            <CheckCircle2 className="w-4 h-4" />
-            <span>{isLocked ? (isRTL ? 'الخزينة مغلقة' : 'Account Locked') : t('cashAudit.confirmAudit')}</span>
-          </button>
+        {isValidActual &&
+          (difference === 0 ? (
+            <div className="p-3 border border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 rounded-xl flex items-center gap-2 text-xs font-semibold">
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+              <span>{t('cashAudit.balanceMatched')}</span>
+            </div>
+          ) : difference < 0 ? (
+            <div className="p-3 border border-destructive/30 bg-destructive/10 text-destructive rounded-xl flex items-center gap-2 text-xs font-semibold">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>
+                {t('cashAudit.deficitAmount')}:{' '}
+                <bdi dir="ltr" className="bidi-isolate font-mono">
+                  {Math.abs(difference).toFixed(2)} {currencyLabel}
+                </bdi>
+              </span>
+            </div>
+          ) : (
+            <div className="p-3 border border-primary/30 bg-primary/10 text-primary rounded-xl flex items-center gap-2 text-xs font-semibold">
+              <ShieldAlert className="w-4 h-4 shrink-0" />
+              <span>
+                {t('cashAudit.surplusAmount')}:{' '}
+                <bdi dir="ltr" className="bidi-isolate font-mono">
+                  {difference.toFixed(2)} {currencyLabel}
+                </bdi>
+              </span>
+            </div>
+          ))}
+
+        <div>
+          <label className="block text-xs font-medium text-muted-foreground mb-1">{t('cashAudit.auditNotes')}</label>
+          <input
+            type="text"
+            placeholder={t('cashAudit.notesPlaceholder')}
+            value={notes}
+            onChange={e => setNotes(e.target.value)}
+            className="w-full border border-border rounded-lg p-2.5 text-sm bg-card text-foreground focus:outline-none focus:ring-2 focus:ring-primary/30"
+          />
         </div>
       </div>
-    </div>
-    </FocusTrap>
+    </ModalShell>
   );
 }

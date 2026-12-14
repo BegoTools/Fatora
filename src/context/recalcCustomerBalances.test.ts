@@ -320,7 +320,10 @@ describe('sale payment ledger synchronization', () => {
       notes: '', extraCharges: [{ id: 'good', description: 'Delivery', amount: 5 }, { id: 'bad', description: 'bad', amount: -5 }],
       createdAt: '2026-01-01T00:00:00.000Z', createdBy: 'test',
     };
-    const added = appReducer(initial, { type: 'ADD_SALE', payload: invoice });
+    // Reject the full order rather than silently selling two of eight.
+    expect(appReducer(initial, { type: 'ADD_SALE', payload: invoice })).toBe(initial);
+    const valid = { ...invoice, items: [{ ...invoice.items[0], quantity: 2 }] };
+    const added = appReducer(initial, { type: 'ADD_SALE', payload: valid });
     expect(added.data.salesInvoices[0]).toMatchObject({ customerName: 'customer-sale', subtotal: 40, discount: 40, total: 5 });
     expect(added.data.salesInvoices[0].items).toMatchObject([{ itemId: 'item-sale', itemName: 'item-sale', quantity: 2, unitPrice: 20, discount: 40, total: 0 }]);
     expect(added.data.items[0].stockQuantity).toBe(0);

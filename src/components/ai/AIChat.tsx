@@ -7,7 +7,7 @@ import {
   Send,
   Loader2,
   AlertCircle,
-  CheckCircle,
+  CheckCircle2,
   ChevronDown,
   Pencil,
   Trash2,
@@ -16,6 +16,8 @@ import {
   FileSpreadsheet,
   File as FileIcon,
 } from 'lucide-react';
+import { getOpenModalCount } from '@/components/ui/modalStack';
+import { Button } from '@/components/ui/button';
 import { aiManager } from '@/services/ai';
 import { buildAIContext } from '@/services/ai/context';
 import { executeActionPlan } from '@/services/ai/actions';
@@ -66,6 +68,8 @@ export function AIChat() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const fabRef = useRef<HTMLButtonElement>(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
     aiManager.clearHistory();
@@ -82,8 +86,24 @@ export function AIChat() {
 
   useEffect(() => {
     if (isOpen) {
+      wasOpenRef.current = true;
       inputRef.current?.focus();
+    } else if (wasOpenRef.current) {
+      wasOpenRef.current = false;
+      requestAnimationFrame(() => fabRef.current?.focus());
     }
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (getOpenModalCount() > 0) return;
+      e.preventDefault();
+      setIsOpen(false);
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen]);
 
   useEffect(() => {
@@ -384,48 +404,55 @@ export function AIChat() {
   if (!isOpen) {
     return (
       <button
+        ref={fabRef}
+        type="button"
+        data-testid="ai-chat-fab"
         onClick={() => setIsOpen(true)}
-        className="fixed bottom-6 left-6 z-50 w-14 h-14 rounded-full bg-gradient-to-br from-primary to-[#00355f] text-white shadow-2xl hover:shadow-primary/30 hover:scale-105 transition-all duration-300 flex items-center justify-center group"
+        className="fixed bottom-3 end-3 z-40 w-11 h-11 rounded-full bg-primary text-primary-foreground shadow-lg hover:shadow-xl hover:scale-105 transition-all duration-200 flex items-center justify-center group"
         title={isRTL ? 'المساعد الذكي' : 'AI Assistant'}
+        aria-label={isRTL ? 'المساعد الذكي' : 'AI Assistant'}
       >
-        <Bot size={28} className="group-hover:animate-pulse" />
+        <Bot size={21} className="group-hover:animate-pulse" />
       </button>
     );
   }
 
   return (
     <div
+      role="region"
+      aria-label={isRTL ? 'المساعد الذكي' : 'AI Assistant'}
       onDragOver={(e) => {
         e.preventDefault();
         setDraggingOver(true);
       }}
       onDragLeave={() => setDraggingOver(false)}
       onDrop={(e) => void handleDrop(e)}
-      className={`fixed bottom-6 left-6 z-50 w-[405px] max-w-[calc(100vw-2rem)] bg-card rounded-2xl shadow-2xl border ${
+      className={`fixed bottom-4 end-4 z-50 w-[405px] max-w-[calc(100vw-2rem)] bg-card rounded-2xl shadow-2xl border ${
         draggingOver ? 'border-primary ring-2 ring-primary/40' : 'border-border'
-      } flex flex-col overflow-hidden transition-all duration-300 animate-in slide-in-from-bottom-4`}
+      } flex flex-col overflow-hidden transition-all duration-200 animate-in slide-in-from-bottom-4`}
     >
       {/* Header */}
-      <div className="bg-gradient-to-r from-primary to-[#00355f] text-primary-foreground px-4 py-3 flex items-center justify-between">
-        <div className={`flex items-center gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+      <div className="bg-primary text-primary-foreground px-4 py-3 flex items-center justify-between">
+        <div className="flex items-center gap-2">
           <Bot size={20} />
-          <div>
-            <h3 className="text-sm font-semibold">
-              {isRTL ? 'المساعد الذكي' : 'AI Assistant'}
-            </h3>
-          </div>
+          <h3 className="text-sm font-semibold">
+            {isRTL ? 'المساعد الذكي' : 'AI Assistant'}
+          </h3>
         </div>
-        <div className={`flex items-center gap-1 ${isRTL ? 'flex-row-reverse' : ''}`}>
+        <div className="flex items-center gap-1">
           <button
+            type="button"
             onClick={clearChat}
-            className="p-1.5 rounded-lg hover:bg-white/20 transition-colors"
+            className="p-1.5 rounded-lg hover:bg-white/15 transition-colors"
             aria-label={isRTL ? 'مسح المحادثة' : 'Clear chat'}
           >
             <ChevronDown size={16} />
           </button>
           <button
+            type="button"
+            aria-label={isRTL ? 'إغلاق' : 'Close'}
             onClick={() => setIsOpen(false)}
-            className="p-1.5 rounded-lg hover:bg-white/20 transition-colors"
+            className="p-1.5 rounded-lg hover:bg-white/15 transition-colors"
           >
             <X size={18} />
           </button>
@@ -451,13 +478,13 @@ export function AIChat() {
         {messages.map((msg, idx) => (
           <div
             key={idx}
-            className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'} ${isRTL ? 'flex-row-reverse' : ''}`}
+            className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
           >
             <div
               className={`max-w-[85%] rounded-2xl px-4 py-2.5 text-sm ${
                 msg.role === 'user'
-                  ? 'bg-primary text-primary-foreground rounded-br-md'
-                  : 'bg-muted text-foreground rounded-bl-md'
+                  ? 'bg-primary text-primary-foreground rounded-ee-md'
+                  : 'bg-surface-container-low border border-border/60 text-foreground rounded-es-md'
               }`}
             >
               {msg.attachments && msg.attachments.length > 0 && (
@@ -468,12 +495,12 @@ export function AIChat() {
                         key={aIdx}
                         src={att.previewUrl}
                         alt={att.name}
-                        className="max-h-40 rounded-lg border border-white/20 object-contain"
+                        className="max-h-40 rounded-lg border border-border/40 object-contain"
                       />
                     ) : (
                       <div
                         key={aIdx}
-                        className="flex items-center gap-2 rounded-lg bg-black/15 px-2.5 py-1.5 text-xs"
+                        className="flex items-center gap-2 rounded-lg bg-black/10 dark:bg-white/10 px-2.5 py-1.5 text-xs"
                       >
                         {renderFileBadgeIcon(att.kind)}
                         <span className="truncate font-medium">{att.name}</span>
@@ -486,10 +513,10 @@ export function AIChat() {
               <p className="whitespace-pre-wrap">{msg.content}</p>
 
               {msg.plan && (
-                <ol className={`mt-3 pt-2 border-t border-border/50 space-y-1.5 ${isRTL ? 'text-right' : 'text-left'}`}>
+                <ol className="mt-3 pt-2 border-t border-border/50 space-y-1.5 text-start">
                   {msg.plan.actions.map((a, i) => (
                     <li key={i} className="flex items-start gap-2 text-xs">
-                      <span className="flex-shrink-0 w-5 h-5 rounded-full bg-primary/15 text-primary flex items-center justify-center font-semibold">
+                      <span className="shrink-0 w-5 h-5 rounded-full bg-primary/15 text-primary flex items-center justify-center font-semibold">
                         {i + 1}
                       </span>
                       <span className="flex-1">
@@ -508,7 +535,7 @@ export function AIChat() {
 
         {loading && (
           <div className="flex justify-start">
-            <div className="bg-muted rounded-2xl rounded-bl-md px-4 py-3">
+            <div className="bg-surface-container-low border border-border/60 rounded-2xl rounded-es-md px-4 py-3">
               <Loader2 size={18} className="animate-spin text-primary" />
             </div>
           </div>
@@ -516,9 +543,9 @@ export function AIChat() {
 
         {/* Plan Confirmation */}
         {pendingPlan && (
-          <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-xl p-3">
-            <div className={`flex items-start gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
-              <AlertCircle size={18} className="text-amber-500 mt-0.5 flex-shrink-0" />
+          <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-3">
+            <div className="flex items-start gap-2">
+              <AlertCircle size={18} className="text-amber-600 dark:text-amber-400 mt-0.5 shrink-0" />
               <div className="flex-1 min-w-0">
                 <p className="text-sm font-medium text-amber-800 dark:text-amber-200">
                   {isRTL ? 'مراجعة قبل التنفيذ' : 'Review before executing'}
@@ -528,28 +555,35 @@ export function AIChat() {
                     ? `سيتم تنفيذ ${pendingPlan.actions.length} خطوة. اختر الإجراء:`
                     : `${pendingPlan.actions.length} step(s) will be executed. Choose an action:`}
                 </p>
-                <div className={`flex flex-wrap gap-2 mt-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
-                  <button
+                <div className="flex flex-wrap gap-2 mt-2">
+                  <Button
+                    type="button"
+                    size="sm"
                     onClick={() => void confirmPlan()}
-                    className="flex items-center gap-1 px-3 py-1.5 bg-green-600 text-white rounded-lg text-xs font-medium hover:bg-green-700 transition-colors"
+                    className="h-7 px-2.5 text-xs bg-emerald-600 hover:bg-emerald-700 text-white gap-1"
                   >
-                    <CheckCircle size={14} />
-                    {isRTL ? 'قبول' : 'Accept'}
-                  </button>
-                  <button
+                    <CheckCircle2 size={13} />
+                    <span>{isRTL ? 'قبول' : 'Accept'}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
                     onClick={editPlan}
-                    className="flex items-center gap-1 px-3 py-1.5 bg-blue-600 text-white rounded-lg text-xs font-medium hover:bg-blue-700 transition-colors"
+                    className="h-7 px-2.5 text-xs gap-1"
                   >
-                    <Pencil size={14} />
-                    {isRTL ? 'تعديل' : 'Edit'}
-                  </button>
-                  <button
+                    <Pencil size={13} />
+                    <span>{isRTL ? 'تعديل' : 'Edit'}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    size="sm"
                     onClick={deletePlan}
-                    className="flex items-center gap-1 px-3 py-1.5 bg-red-600 text-white rounded-lg text-xs font-medium hover:bg-red-700 transition-colors"
+                    className="h-7 px-2.5 text-xs gap-1"
                   >
-                    <Trash2 size={14} />
-                    {isRTL ? 'حذف' : 'Delete'}
-                  </button>
+                    <Trash2 size={13} />
+                    <span>{isRTL ? 'حذف' : 'Delete'}</span>
+                  </Button>
                 </div>
               </div>
             </div>
@@ -566,7 +600,7 @@ export function AIChat() {
             {attachments.map((att) => (
               <div
                 key={att.id}
-                className="flex items-center justify-between gap-2 p-2 rounded-xl bg-muted/40 border border-border"
+                className="flex items-center justify-between gap-2 p-2 rounded-xl bg-surface-container-low border border-border"
               >
                 <div className="flex items-center gap-2 min-w-0">
                   {att.image?.previewUrl ? (
@@ -576,7 +610,7 @@ export function AIChat() {
                       className="w-9 h-9 rounded-lg object-cover border border-border shrink-0"
                     />
                   ) : (
-                    <div className="w-9 h-9 rounded-lg bg-background border border-border flex items-center justify-center shrink-0">
+                    <div className="w-9 h-9 rounded-lg bg-card border border-border flex items-center justify-center shrink-0">
                       {renderFileBadgeIcon(att.kind)}
                     </div>
                   )}
@@ -590,7 +624,7 @@ export function AIChat() {
                 <button
                   type="button"
                   onClick={() => removeAttachment(att.id)}
-                  className="p-1 rounded-lg hover:bg-accent text-muted-foreground shrink-0"
+                  className="p-1 rounded-lg hover:bg-surface-container text-muted-foreground shrink-0"
                   aria-label={isRTL ? 'إزالة الملف' : 'Remove file'}
                 >
                   <X size={14} />
@@ -600,7 +634,7 @@ export function AIChat() {
           </div>
         )}
 
-        <div className={`flex gap-2 ${isRTL ? 'flex-row-reverse' : ''}`}>
+        <div className="flex gap-2">
           <input
             ref={fileInputRef}
             type="file"
@@ -608,15 +642,17 @@ export function AIChat() {
             onChange={(e) => void handleFileChange(e)}
             className="hidden"
           />
-          <button
+          <Button
             type="button"
+            variant="outline"
+            size="icon"
             onClick={() => fileInputRef.current?.click()}
             disabled={loading || preparingFiles}
             title={isRTL ? 'إرفاق أي ملف (PDF, Excel, Word, صورة...)' : 'Attach any file (PDF, Excel, Word, image...)'}
-            className="p-2.5 border border-border bg-muted/40 text-foreground rounded-xl hover:bg-accent disabled:opacity-50 transition-colors flex items-center justify-center"
+            aria-label={isRTL ? 'إرفاق ملف' : 'Attach file'}
           >
             {preparingFiles ? <Loader2 size={18} className="animate-spin" /> : <Paperclip size={18} />}
-          </button>
+          </Button>
           <input
             ref={inputRef}
             type="text"
@@ -627,16 +663,18 @@ export function AIChat() {
               if (e.key === 'Enter') void sendMessage();
             }}
             placeholder={isRTL ? 'اسأل، اطلب إجراءً، أو اسحب أي ملف...' : 'Ask, command, or drop any file...'}
-            className="flex-1 px-4 py-2.5 bg-muted/50 border border-border rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent"
+            className="flex-1 px-3.5 py-2 bg-surface-container-low border border-border rounded-xl text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/30"
             disabled={loading}
           />
-          <button
+          <Button
+            type="button"
+            size="icon"
+            aria-label={isRTL ? 'إرسال الرسالة' : 'Send message'}
             onClick={() => void sendMessage()}
             disabled={loading || preparingFiles || (!input.trim() && attachments.length === 0)}
-            className="p-2.5 bg-primary text-primary-foreground rounded-xl hover:bg-primary/90 disabled:opacity-50 disabled:cursor-not-allowed transition-colors flex items-center justify-center"
           >
             <Send size={18} />
-          </button>
+          </Button>
         </div>
         <p className="text-[10px] text-muted-foreground text-center">
           {isRTL

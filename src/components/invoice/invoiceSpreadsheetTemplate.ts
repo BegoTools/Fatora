@@ -1,4 +1,5 @@
 import * as XLSX from 'xlsx';
+import JSZip from 'jszip';
 import type { InvoiceSheetCell, InvoiceSheetCellStyle, InvoiceSpreadsheetLayout } from '@/types';
 
 const id = (row: number, column: number) => `${row}:${column}`;
@@ -214,6 +215,172 @@ export function importInvoiceSpreadsheetTemplate(data: ArrayBuffer): InvoiceSpre
   return { columnWidths, rowHeights, cells };
 }
 
+export interface ImportedExcelResult {
+  layout: InvoiceSpreadsheetLayout;
+  mergedCellsCount: number;
+  extractedImagesCount: number;
+  warnings: string[];
+}
+
+const MAX_EMBEDDED_EXCEL_IMAGES = 8;
+const MAX_EMBEDDED_IMAGE_BYTES = 1024 * 1024;
+
+function detectImageMime(bytes: Uint8Array, fileName: string): 'image/png' | 'image/jpeg' | 'image/webp' | null {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47) {
+    return 'image/png';
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) {
+    return 'image/jpeg';
+  }
+  if (bytes.length >= 12
+    && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) {
+    return 'image/webp';
+  }
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  return null;
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+/**
+ * Imports an Excel workbook including merged cells AND embedded PNG/JPEG/WebP images
+ * anchored in `xl/drawings/*.xml` + `xl/media/*` (for .xlsx ZIP packages).
+ * Never executes formulae and enforces strict image MIME & byte limits.
+ */
+export async function importInvoiceSpreadsheetTemplateWithImages(data: ArrayBuffer): Promise<ImportedExcelResult> {
+  if (data.byteLength === 0) throw new Error('ملف Excel فارغ.');
+  if (data.byteLength > MAX_EXCEL_TEMPLATE_BYTES) throw new Error('ملف Excel كبير جدًا. الحد الأقصى 10 ميجابايت.');
+
+  const workbook = XLSX.read(data, { type: 'array', cellStyles: true, cellNF: true, cellFormula: false, cellHTML: false, bookVBA: false, WTF: false });
+  const sheetName = workbook.SheetNames[0];
+  if (!sheetName) throw new Error('لا توجد ورقة عمل في ملف Excel.');
+  const worksheet = workbook.Sheets[sheetName];
+  const ref = worksheet['!ref'];
+  const range = ref ? XLSX.utils.decode_range(ref) : { s: { r: 0, c: 0 }, e: { r: 0, c: 0 } };
+  const layout = importInvoiceSpreadsheetTemplate(data);
+  const mergedCellsCount = (worksheet['!merges'] || []).length;
+  const warnings: string[] = [];
+  let extractedImagesCount = 0;
+
+  // Attempt safe extraction of embedded images from OOXML (.xlsx) archives
+  try {
+    const zip = await JSZip.loadAsync(data);
+    const drawingFiles = Object.keys(zip.files).filter(name => /^xl\/drawings\/drawing\d+\.xml$/i.test(name)).sort();
+    const mediaFiles = Object.keys(zip.files).filter(name => /^xl\/media\//i.test(name) && !zip.files[name].dir);
+
+    if (drawingFiles.length > 0 && mediaFiles.length > 0) {
+      const drawingPath = drawingFiles[0];
+      const drawingXml = await zip.files[drawingPath].async('string');
+      const relsPath = drawingPath.replace('xl/drawings/', 'xl/drawings/_rels/') + '.rels';
+      const relsXml = zip.files[relsPath] ? await zip.files[relsPath].async('string') : '';
+
+      const relMap = new Map<string, string>();
+      const relRegex = /<Relationship\b[^>]*\bId="([^"]+)"[^>]*\bTarget="([^"]+)"/gi;
+      let relMatch: RegExpExecArray | null;
+      while ((relMatch = relRegex.exec(relsXml)) !== null) {
+        const target = relMatch[2].replace(/^\.\.\//, 'xl/').replace(/^\/+/, '');
+        relMap.set(relMatch[1], target.startsWith('xl/') ? target : `xl/drawings/${target}`);
+      }
+
+      const anchorRegex = /<(?:xdr:)?(?:twoCellAnchor|oneCellAnchor)\b[\s\S]*?<\/(?:xdr:)?(?:twoCellAnchor|oneCellAnchor)>/gi;
+      let anchorMatch: RegExpExecArray | null;
+      const cells = [...layout.cells];
+      const columnWidths = [...layout.columnWidths];
+      const rowHeights = [...layout.rowHeights];
+
+      while ((anchorMatch = anchorRegex.exec(drawingXml)) !== null) {
+        if (extractedImagesCount >= MAX_EMBEDDED_EXCEL_IMAGES) {
+          warnings.push(`تم استيراد أول ${MAX_EMBEDDED_EXCEL_IMAGES} صور فقط من ملف Excel للحد من حجم القالب.`);
+          break;
+        }
+        const block = anchorMatch[0];
+        const fromColMatch = /<(?:xdr:)?from>[\s\S]*?<(?:xdr:)?col>(\d+)<\/(?:xdr:)?col>/i.exec(block);
+        const fromRowMatch = /<(?:xdr:)?from>[\s\S]*?<(?:xdr:)?row>(\d+)<\/(?:xdr:)?row>/i.exec(block);
+        const toColMatch = /<(?:xdr:)?to>[\s\S]*?<(?:xdr:)?col>(\d+)<\/(?:xdr:)?col>/i.exec(block);
+        const toRowMatch = /<(?:xdr:)?to>[\s\S]*?<(?:xdr:)?row>(\d+)<\/(?:xdr:)?row>/i.exec(block);
+        const embedMatch = /r:embed="([^"]+)"/i.exec(block);
+        if (!fromColMatch || !fromRowMatch || !embedMatch) continue;
+
+        const targetPath = relMap.get(embedMatch[1]);
+        if (!targetPath) continue;
+        const mediaEntry = zip.files[targetPath];
+        if (!mediaEntry) continue;
+
+        const rawBytes = await mediaEntry.async('uint8array');
+        if (rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_EMBEDDED_IMAGE_BYTES) {
+          warnings.push(`تم تجاهل صورة مضمنة (${targetPath.split('/').pop()}) لأنها تتجاوز 1 ميجابايت.`);
+          continue;
+        }
+        const mime = detectImageMime(rawBytes, targetPath);
+        if (!mime) {
+          warnings.push(`تم تجاهل صورة غير مدعومة (${targetPath.split('/').pop()}). يُسمح فقط بـ PNG/JPG/WebP.`);
+          continue;
+        }
+
+        const localRow = Math.max(0, Math.min(MAX_IMPORTED_ROWS - 1, Number(fromRowMatch[1]) - range.s.r));
+        const localCol = Math.max(0, Math.min(MAX_IMPORTED_COLUMNS - 1, Number(fromColMatch[1]) - range.s.c));
+        while (rowHeights.length <= localRow) rowHeights.push(DEFAULT_ROW_HEIGHT);
+        while (columnWidths.length <= localCol) columnWidths.push(DEFAULT_COLUMN_WIDTH);
+
+        const toRow = toRowMatch ? Math.max(localRow, Math.min(rowHeights.length - 1, Number(toRowMatch[1]) - range.s.r)) : localRow;
+        const toCol = toColMatch ? Math.max(localCol, Math.min(columnWidths.length - 1, Number(toColMatch[1]) - range.s.c)) : localCol;
+        const rowSpan = Math.max(1, Math.min(rowHeights.length - localRow, toRow - localRow + 1));
+        const columnSpan = Math.max(1, Math.min(columnWidths.length - localCol, toCol - localCol + 1));
+        const dataUrl = `data:${mime};base64,${uint8ToBase64(rawBytes)}`;
+        const imageAlt = targetPath.split('/').pop()?.slice(0, 80) || `Excel Image ${extractedImagesCount + 1}`;
+        const cellKey = id(localRow, localCol);
+        const existingIdx = cells.findIndex(c => c.row === localRow && c.column === localCol);
+        if (existingIdx >= 0) {
+          cells[existingIdx] = {
+            ...cells[existingIdx],
+            imageData: dataUrl,
+            imageAlt,
+            rowSpan: Math.max(cells[existingIdx].rowSpan || 1, rowSpan),
+            columnSpan: Math.max(cells[existingIdx].columnSpan || 1, columnSpan),
+          };
+        } else {
+          cells.push({
+            id: cellKey,
+            row: localRow,
+            column: localCol,
+            value: '',
+            imageData: dataUrl,
+            imageAlt,
+            rowSpan,
+            columnSpan,
+          });
+        }
+        extractedImagesCount += 1;
+      }
+
+      if (extractedImagesCount > 0) {
+        return {
+          layout: { columnWidths, rowHeights, cells },
+          mergedCellsCount,
+          extractedImagesCount,
+          warnings,
+        };
+      }
+    }
+  } catch {
+    // Non-ZIP legacy .xls workbooks simply proceed with cell/merge import
+  }
+
+  return { layout, mergedCellsCount, extractedImagesCount, warnings };
+}
+
 /**
  * Turns positioned PDF text into a first editable layout draft. It deliberately
  * does not execute PDF actions or upload the document: scans and decorative
@@ -298,24 +465,62 @@ export async function importInvoicePdfTemplate(data: ArrayBuffer): Promise<Invoi
   }
 }
 
-/** Rejects the short-lived pre-workbook layout so saved users are upgraded automatically. */
+/**
+ * Resolves a stored spreadsheet layout safely without silently discarding
+ * user customizations (P02 fix). Only empty/corrupt layouts or the exact
+ * unmodified v1.0.8 33-row default workbook are upgraded automatically.
+ */
 export function resolveInvoiceSpreadsheetTemplate(sheet?: InvoiceSpreadsheetLayout): InvoiceSpreadsheetLayout {
   if (!sheet || !Array.isArray(sheet.columnWidths) || !Array.isArray(sheet.rowHeights) || !Array.isArray(sheet.cells)
     || sheet.columnWidths.length === 0 || sheet.rowHeights.length === 0 || sheet.cells.length === 0
     || sheet.columnWidths.length > MAX_IMPORTED_COLUMNS || sheet.rowHeights.length > MAX_IMPORTED_ROWS) {
     return createInvoiceSpreadsheetTemplate();
   }
-  // Auto-upgrade: if the old merged {{items.table}} cell exists, replace with individual item cells
-  const hasOldItemsTable = sheet.cells.some(cell => cell.value === '{{items.table}}');
-  if (hasOldItemsTable) {
-    return createInvoiceSpreadsheetTemplate();
+  // P02 fix: if an older template contains {{items.table}}, preserve any custom cells/images
+  // by expanding {{items.table}} in-place on a cloned copy instead of wiping the sheet.
+  const oldItemsCell = sheet.cells.find(cell => cell.value === '{{items.table}}');
+  if (oldItemsCell) {
+    const hasCustomContent = sheet.cells.some(c =>
+      c.id !== oldItemsCell.id && (Boolean(c.imageData) || (c.value && !c.value.startsWith('{{'))),
+    );
+    if (!hasCustomContent) {
+      return createInvoiceSpreadsheetTemplate();
+    }
+    const startRow = oldItemsCell.row;
+    const spanRows = Math.max(1, Math.min(15, oldItemsCell.rowSpan || 5));
+    const startCol = oldItemsCell.column;
+    const fields = ['code', 'name', 'qty', 'price', 'total'] as const;
+    const expanded: InvoiceSheetCell[] = [];
+    for (let r = 0; r < spanRows; r += 1) {
+      for (let f = 0; f < fields.length; f += 1) {
+        const col = startCol + f;
+        if (col >= sheet.columnWidths.length) continue;
+        expanded.push({
+          id: id(startRow + r, col),
+          row: startRow + r,
+          column: col,
+          value: `{{item.${r}.${fields[f]}}}`,
+          rowSpan: 1,
+          columnSpan: 1,
+          style: oldItemsCell.style ? { ...oldItemsCell.style } : { border: true },
+        });
+      }
+    }
+    return {
+      columnWidths: [...sheet.columnWidths],
+      rowHeights: [...sheet.rowHeights],
+      cells: [...sheet.cells.filter(c => c.id !== oldItemsCell.id), ...expanded],
+    };
   }
-  // Auto-upgrade unmodified v1.0.8 33-row default sheet (which lacked tax/taxId rows and squeezed phone into 34px col 2)
-  const isLegacyDefault33 =
+  // Auto-upgrade ONLY unmodified v1.0.8 33-row default sheet (preserve customized 33-row sheets!)
+  const isUnmodifiedLegacyDefault33 =
     sheet.rowHeights.length === 33
+    && sheet.columnWidths.length === 5
+    && sheet.cells.length <= 20
     && sheet.cells.some(c => c.row === 32 && c.column === 2 && c.value === '{{company.phone}}' && (c.columnSpan || 1) === 1)
-    && !sheet.cells.some(c => c.value === '{{invoice.tax}}' || c.value === '{{company.taxId}}');
-  if (isLegacyDefault33) {
+    && !sheet.cells.some(c => c.value === '{{invoice.tax}}' || c.value === '{{company.taxId}}')
+    && !sheet.cells.some(c => Boolean(c.imageData) && c.row !== 2);
+  if (isUnmodifiedLegacyDefault33) {
     const upgraded = createInvoiceSpreadsheetTemplate();
     const oldLogoCell = sheet.cells.find(c => c.value === '{{company.logo}}' || (c.row === 2 && c.column === 4));
     if (oldLogoCell?.imageData) {
@@ -388,4 +593,23 @@ export function isInvoiceSummaryCell(cell: InvoiceSheetCell, sheet: InvoiceSprea
     .filter(candidate => /^\{\{item\.\d+\.(?:code|name|qty|price|total)\}\}$/.test(candidate.value))
     .map(candidate => candidate.row + (candidate.rowSpan || 1) - 1);
   return itemRows.length > 0 && cell.row > Math.max(...itemRows);
+}
+
+/**
+ * Returns true only when a persisted spreadsheet differs meaningfully from the
+ * built-in default workbook (custom cells, images, imported Excel/PDF, or custom styling).
+ * Used to avoid silently overwriting a user's customized template during upgrades.
+ */
+export function isCustomizedInvoiceSpreadsheet(sheet?: InvoiceSpreadsheetLayout): boolean {
+  if (!sheet || !Array.isArray(sheet.cells) || sheet.cells.length === 0) return false;
+  // Unmodified v1.0.8 33-row default without any custom image is not customized
+  const isLegacyDefault33 =
+    Array.isArray(sheet.rowHeights)
+    && sheet.rowHeights.length === 33
+    && sheet.cells.some(c => c.row === 32 && c.column === 2 && c.value === '{{company.phone}}' && (c.columnSpan || 1) === 1)
+    && !sheet.cells.some(c => c.value === '{{invoice.tax}}' || c.value === '{{company.taxId}}')
+    && !sheet.cells.some(c => Boolean(c.imageData));
+  if (isLegacyDefault33) return false;
+  const baseline = createInvoiceSpreadsheetTemplate();
+  return JSON.stringify(sheet) !== JSON.stringify(baseline);
 }

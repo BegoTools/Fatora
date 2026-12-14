@@ -1,3 +1,4 @@
+import { scopeFinancials } from '@/services/reconciliation';
 import {
   exportCustomerDebtsReport,
   exportInventoryReport,
@@ -16,6 +17,7 @@ export async function exportGeneratedAIReports(
   results: PlanStepResult[],
   state: AppState,
 ): Promise<number> {
+  state = scopeFinancials(state);
   let exported = 0;
   const currency = state.company?.currencySymbol || 'ج.م';
 

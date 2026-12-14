@@ -1,14 +1,15 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { FocusTrap } from '@/components/ui/FocusTrap';
 import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { forceOverwriteTenantState } from '@/db';
 import { clearTransactionsOnly, resetCompanyDatabaseAsync } from '@/services/databaseMaintenance';
 import { Database, AlertOctagon, RefreshCw, Trash2 } from 'lucide-react';
+import { ModalShell } from '@/components/ui/ModalShell';
+import { Button } from '@/components/ui/button';
 
 export function DatabaseMaintenanceModal({ isOpen, onClose }: { isOpen: boolean; onClose: () => void }) {
-  const { state, dispatch, showToast, readOnly } = useApp();
+  const { state, replaceState, showToast, readOnly, mandatoryUpdateLock } = useApp();
   const { isOwner, user } = useAuth();
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
@@ -26,7 +27,7 @@ export function DatabaseMaintenanceModal({ isOpen, onClose }: { isOpen: boolean;
       showToast(isRTL ? 'صلاحية المالك مطلوبة لتنفيذ هذه العملية.' : 'Owner permission is required for this operation.', 'error');
       return;
     }
-    if (readOnly) {
+    if (readOnly || mandatoryUpdateLock) {
       showToast(isRTL ? 'التطبيق في وضع القراءة فقط.' : 'Application is in read-only mode.', 'error');
       return;
     }
@@ -40,8 +41,9 @@ export function DatabaseMaintenanceModal({ isOpen, onClose }: { isOpen: boolean;
       const actor = { isOwner, readOnly, actorName: user?.name || 'Owner' };
       if (mode === 'transactions') {
         const cleaned = clearTransactionsOnly(state.data, actor, { preserveBalances });
-        dispatch({ type: 'COMMIT_STATE', payload: cleaned });
-        const syncRes = await forceOverwriteTenantState(cleaned);
+        const syncRes = await forceOverwriteTenantState(cleaned, user?.teamId ?? null);
+        if (!syncRes.ok) throw new Error(syncRes.error || 'Unable to save changes');
+        if (!replaceState(cleaned, 'maintenance')) throw new Error(isRTL ? 'صلاحية المالك مطلوبة لتنفيذ هذه العملية.' : 'Owner permission is required for this operation.');
         showToast(
           syncRes.cloudSynced
             ? t('database.transactionsCleared')
@@ -50,12 +52,12 @@ export function DatabaseMaintenanceModal({ isOpen, onClose }: { isOpen: boolean;
         );
       } else if (mode === 'entire') {
         const res = await resetCompanyDatabaseAsync(state.data, actor, { preserveCompanyProfile });
-        dispatch({ type: 'SET_STATE', payload: res.state });
+        if (!replaceState(res.state, 'maintenance')) throw new Error(isRTL ? 'صلاحية المالك مطلوبة لتنفيذ هذه العملية.' : 'Owner permission is required for this operation.');
         showToast(
           res.cloudSynced
             ? (isRTL ? 'تم تصفير جميع بيانات الشركة محليًا وعلى قاعدة البيانات السحابية بنجاح.' : 'All company data was reset locally and in the cloud database.')
-            : t('database.factoryResetSuccess'),
-          'success',
+            : (isRTL ? 'تم التصفير محليًا فقط. راجع المزامنة.' : 'Reset saved locally only. Check sync.'),
+          res.cloudSynced ? 'success' : 'warning',
         );
       }
       setMode(null);
@@ -68,123 +70,122 @@ export function DatabaseMaintenanceModal({ isOpen, onClose }: { isOpen: boolean;
     }
   };
 
-  return (
-    <FocusTrap>
-    <div role="dialog" aria-modal="true" className={`fixed inset-0 bg-black/40 backdrop-blur-sm z-50 flex items-center justify-center p-4 ${isRTL ? 'dir-rtl text-right' : 'dir-ltr text-left'}`}>
-      <div className="bg-card text-foreground border border-border rounded-2xl max-w-md w-full p-6 shadow-xl space-y-4">
-        <div className="flex items-center gap-3 border-b border-border pb-3">
-          <div className="p-2 bg-rose-50 dark:bg-rose-950/50 text-rose-600 rounded-xl">
-            <Database className="w-6 h-6" />
-          </div>
-          <div>
-            <h3 className="text-lg font-bold">{t('database.maintenanceTools')}</h3>
-            <p className="text-xs text-muted-foreground">{t('database.maintenanceSubtitle')}</p>
-          </div>
-        </div>
+  const handleClose = () => {
+    if (busy) return;
+    setMode(null);
+    setConfirmText('');
+    onClose();
+  };
 
+  return (
+    <ModalShell
+      open
+      onClose={handleClose}
+      preventClose={busy}
+      size="md"
+      title={t('database.maintenanceTools')}
+      subtitle={t('database.maintenanceSubtitle')}
+      icon={<Database className="w-5 h-5 text-destructive" />}
+      footer={
+        <div className="flex justify-end gap-2">
+          <Button type="button" variant="outline" disabled={busy} onClick={handleClose}>
+            {t('common.cancel')}
+          </Button>
+          {isOwner && mode && (
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={busy}
+              onClick={() => void handleExecute()}
+              className="gap-1.5"
+            >
+              <span>{busy ? (isRTL ? 'جاري التصفير...' : 'Resetting...') : t('database.confirmExecution')}</span>
+            </Button>
+          )}
+        </div>
+      }
+    >
+      <div className="space-y-4">
         {!isOwner ? (
-          <div className="p-3 bg-rose-100/70 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-900 dark:text-rose-200 rounded-xl text-xs">
+          <div className="p-3 bg-destructive/10 border border-destructive/30 text-destructive rounded-xl text-xs">
             {isRTL ? 'صلاحية مالك المتجر مطلوبة للوصول إلى أدوات صيانة قاعدة البيانات.' : 'Store owner permission is required to access database maintenance tools.'}
           </div>
         ) : !mode ? (
           <div className="space-y-3">
             <button
+              type="button"
               onClick={() => setMode('transactions')}
-              className={`w-full p-4 rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/60 dark:bg-amber-950/30 hover:bg-amber-100/60 transition space-y-1 ${isRTL ? 'text-right' : 'text-left'}`}
+              className="w-full p-4 rounded-xl border border-amber-500/30 bg-amber-500/10 hover:bg-amber-500/15 transition text-start space-y-1"
             >
-              <div className="font-bold text-amber-900 dark:text-amber-200 flex items-center gap-2">
-                <RefreshCw className="w-4 h-4 text-amber-600" />
+              <div className="font-bold text-amber-800 dark:text-amber-300 flex items-center gap-2 text-sm">
+                <RefreshCw className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
                 <span>{isRTL ? 'مسح الحركات والعمليات المالية فقط (سنة مالية جديدة)' : 'Clear Transactions Only (New Fiscal Year)'}</span>
               </div>
-              <p className="text-xs text-amber-700 dark:text-amber-300">
+              <p className="text-xs text-amber-700 dark:text-amber-300/90">
                 {t('database.clearTransactionsDesc')}
               </p>
             </button>
 
             <button
+              type="button"
               onClick={() => setMode('entire')}
-              className={`w-full p-4 rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50/60 dark:bg-rose-950/30 hover:bg-rose-100/60 transition space-y-1 ${isRTL ? 'text-right' : 'text-left'}`}
+              className="w-full p-4 rounded-xl border border-destructive/30 bg-destructive/10 hover:bg-destructive/15 transition text-start space-y-1"
             >
-              <div className="font-bold text-rose-900 dark:text-rose-200 flex items-center gap-2">
-                <Trash2 className="w-4 h-4 text-rose-600" />
+              <div className="font-bold text-destructive flex items-center gap-2 text-sm">
+                <Trash2 className="w-4 h-4 shrink-0" />
                 <span>{isRTL ? 'تصفير وإعادة ضبط المصنع الشامل (حذف الكل)' : 'Full Factory Reset (Delete Everything)'}</span>
               </div>
-              <p className="text-xs text-rose-700 dark:text-rose-300">
+              <p className="text-xs text-destructive/90">
                 {t('database.factoryResetDesc')}
               </p>
             </button>
           </div>
         ) : (
           <div className="space-y-3 text-sm">
-            <div className="p-3 bg-rose-100/70 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-900 dark:text-rose-200 rounded-xl flex items-center gap-2 text-xs">
-              <AlertOctagon className="w-5 h-5 text-rose-600 shrink-0" />
-              <span>
-                {t('database.warningIrreversible')}
-              </span>
+            <div className="p-3 bg-destructive/10 border border-destructive/30 text-destructive rounded-xl flex items-center gap-2 text-xs">
+              <AlertOctagon className="w-5 h-5 shrink-0" />
+              <span>{t('database.warningIrreversible')}</span>
             </div>
 
             {mode === 'transactions' && (
-              <label className="flex items-center gap-2 p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 cursor-pointer">
+              <label className="flex items-center gap-2 p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-800 dark:text-amber-200 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={preserveBalances}
                   onChange={e => setPreserveBalances(e.target.checked)}
-                  className="rounded border-amber-400"
+                  className="rounded border-border accent-primary"
                 />
                 <span>{isRTL ? 'ترحيل أرصدة العملاء والموردين والخزينة كأرصدة افتتاحية للسنة الجديدة' : 'Carry forward customer, supplier, and treasury balances as opening balances'}</span>
               </label>
             )}
 
             {mode === 'entire' && (
-              <label className="flex items-center gap-2 p-2.5 rounded-xl bg-muted/40 border border-border text-xs text-foreground cursor-pointer">
+              <label className="flex items-center gap-2 p-3 rounded-xl bg-surface-container-low border border-border text-xs text-foreground cursor-pointer">
                 <input
                   type="checkbox"
                   checked={preserveCompanyProfile}
                   onChange={e => setPreserveCompanyProfile(e.target.checked)}
-                  className="rounded border-border"
+                  className="rounded border-border accent-primary"
                 />
                 <span>{isRTL ? 'الإبقاء على اسم وإعدادات الشركة وتصميم الفاتورة مع تصفير كل البيانات الأخرى' : 'Keep company profile settings and invoice design while resetting all other data'}</span>
               </label>
             )}
 
             <div>
-              <label className="block font-medium mb-1">
-                {t('database.typeWord')} <span className="font-bold text-rose-600">"{t('database.confirmWord')}"</span> {t('database.toContinue')}:
+              <label className="block font-medium text-xs text-foreground mb-1">
+                {t('database.typeWord')} <span className="font-bold text-destructive">"{t('database.confirmWord')}"</span> {t('database.toContinue')}:
               </label>
               <input
                 type="text"
                 placeholder={isRTL ? `اكتب "${t('database.confirmWord')}" هنا` : `Type "${t('database.confirmWord')}" here`}
                 value={confirmText}
                 onChange={e => setConfirmText(e.target.value)}
-                className="w-full border border-border bg-background rounded-xl p-2.5 text-center font-bold text-base"
+                className="w-full border border-border bg-card text-foreground rounded-xl p-2.5 text-center font-bold text-base focus:outline-none focus:ring-2 focus:ring-destructive/30"
               />
             </div>
           </div>
         )}
-
-        <div className="flex justify-end gap-2 pt-3 border-t border-border">
-          <button
-            disabled={busy}
-            onClick={() => {
-              setMode(null);
-              onClose();
-            }}
-            className="px-4 py-2 text-muted-foreground bg-muted rounded-xl text-sm disabled:opacity-50 hover:bg-accent"
-          >
-            {t('common.cancel')}
-          </button>
-          {isOwner && mode && (
-            <button
-              disabled={busy}
-              onClick={() => void handleExecute()}
-              className="px-5 py-2 text-white bg-rose-600 hover:bg-rose-700 rounded-xl text-sm font-bold transition disabled:opacity-50"
-            >
-              {busy ? (isRTL ? 'جاري التصفير...' : 'Resetting...') : t('database.confirmExecution')}
-            </button>
-          )}
-        </div>
       </div>
-    </div>
-    </FocusTrap>
+    </ModalShell>
   );
 }
