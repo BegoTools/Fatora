@@ -1,0 +1,35 @@
+{
+  "capturedAt": "2026-12-14T03:07:42.634Z",
+  "appVersion": "1.0.12",
+  "posReadyMs": 650,
+  "recovery": {
+    "backupBytes": 10633653,
+    "backupAndRestoreMs": 251,
+    "items": 5000,
+    "invoices": 10001,
+    "returns": 1,
+    "journalEntries": 2,
+    "storageBytes": 981420
+  },
+  "environment": "Isolated loopback Vite + Puppeteer + IndexedDB (no network)",
+  "initialLoadMs": 4024,
+  "sale3Items": {
+    "stepsCount": 4,
+    "uiFlowMs": 263,
+    "localPersistMs": 173,
+    "networkWaitMs": 0,
+    "invoiceCreated": true,
+    "stockVerified": true
+  },
+  "openInvoiceView": {
+    "stepsCount": 1,
+    "durationMs": 59,
+    "invoiceVisible": true
+  },
+  "returnFlow": {
+    "stepsCount": 5,
+    "durationMs": 4285,
+    "returnPersisted": true
+  },
+  "pageErrors": []
+}

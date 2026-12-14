@@ -1,0 +1,698 @@
+[
+  {
+    "phase": "06",
+    "file": "dashboard-ar-dark-1280x800.png",
+    "changed": 4278,
+    "percent": 0.418,
+    "bounds": [
+      11,
+      121,
+      993,
+      799
+    ]
+  },
+  {
+    "phase": "06",
+    "file": "dashboard-ar-light-1024x680.png",
+    "changed": 4079,
+    "percent": 0.586,
+    "bounds": [
+      0,
+      121,
+      737,
+      679
+    ]
+  },
+  {
+    "phase": "06",
+    "file": "dashboard-ar-light-1280x800.png",
+    "changed": 5981,
+    "percent": 0.584,
+    "bounds": [
+      0,
+      121,
+      993,
+      799
+    ]
+  },
+  {
+    "phase": "06",
+    "file": "dashboard-en-dark-1280x800.png",
+    "changed": 4620,
+    "percent": 0.451,
+    "bounds": [
+      280,
+      48,
+      1268,
+      799
+    ]
+  },
+  {
+    "phase": "06",
+    "file": "dashboard-en-light-1280x800.png",
+    "changed": 6325,
+    "percent": 0.618,
+    "bounds": [
+      280,
+      9,
+      1279,
+      799
+    ]
+  },
+  {
+    "phase": "06",
+    "file": "pos-ar-dark-1280x800.png",
+    "changed": 2244,
+    "percent": 0.219,
+    "bounds": [
+      11,
+      15,
+      343,
+      799
+    ]
+  },
+  {
+    "phase": "06",
+    "file": "pos-ar-light-1024x680.png",
+    "changed": 4088,
+    "percent": 0.587,
+    "bounds": [
+      0,
+      466,
+      88,
+      679
+    ]
+  },
+  {
+    "phase": "06",
+    "file": "pos-ar-light-1280x800.png",
+    "changed": 4118,
+    "percent": 0.402,
+    "bounds": [
+      0,
+      466,
+      88,
+      799
+    ]
+  },
+  {
+    "phase": "06",
+    "file": "pos-en-dark-1280x800.png",
+    "changed": 2242,
+    "percent": 0.219,
+    "bounds": [
+      925,
+      48,
+      1268,
+      799
+    ]
+  },
+  {
+    "phase": "06",
+    "file": "pos-en-light-1280x800.png",
+    "changed": 4118,
+    "percent": 0.402,
+    "bounds": [
+      1167,
+      466,
+      1279,
+      799
+    ]
+  },
+  {
+    "phase": "06",
+    "file": "sales-invoices-ar-light-1280x800.png",
+    "changed": 7531,
+    "percent": 0.735,
+    "bounds": [
+      0,
+      94,
+      994,
+      799
+    ]
+  },
+  {
+    "phase": "071",
+    "file": "invoice-purchase-ar-light-1280x800.png",
+    "changed": 95223,
+    "percent": 9.299,
+    "bounds": [
+      0,
+      95,
+      1011,
+      799
+    ]
+  },
+  {
+    "phase": "071",
+    "file": "invoice-return-ar-light-1280x800.png",
+    "changed": 93907,
+    "percent": 9.171,
+    "bounds": [
+      0,
+      39,
+      1011,
+      799
+    ]
+  },
+  {
+    "phase": "071",
+    "file": "invoice-statement-ar-light-1280x800.png",
+    "changed": 104151,
+    "percent": 10.171,
+    "bounds": [
+      0,
+      247,
+      1011,
+      799
+    ]
+  },
+  {
+    "phase": "071",
+    "file": "invoice-view-ar-dark-1280x800.png",
+    "changed": 63430,
+    "percent": 6.194,
+    "bounds": [
+      9,
+      253,
+      1011,
+      791
+    ]
+  },
+  {
+    "phase": "071",
+    "file": "invoice-view-ar-light-1024x680.png",
+    "changed": 51729,
+    "percent": 7.429,
+    "bounds": [
+      0,
+      249,
+      883,
+      679
+    ]
+  },
+  {
+    "phase": "071",
+    "file": "invoice-view-ar-light-1280x800.png",
+    "changed": 65654,
+    "percent": 6.412,
+    "bounds": [
+      0,
+      253,
+      1011,
+      799
+    ]
+  },
+  {
+    "phase": "071",
+    "file": "invoice-view-en-dark-1280x800.png",
+    "changed": 67327,
+    "percent": 6.575,
+    "bounds": [
+      268,
+      253,
+      1270,
+      791
+    ]
+  },
+  {
+    "phase": "071",
+    "file": "invoice-view-en-light-1280x800.png",
+    "changed": 69551,
+    "percent": 6.792,
+    "bounds": [
+      268,
+      67,
+      1279,
+      799
+    ]
+  },
+  {
+    "phase": "071",
+    "file": "pdf-ar-16items-last.png",
+    "changed": 26447,
+    "percent": 2.345,
+    "bounds": [
+      88,
+      80,
+      850,
+      294
+    ]
+  },
+  {
+    "phase": "071",
+    "file": "pdf-ar-16items-p1.png",
+    "changed": 102998,
+    "percent": 9.132,
+    "bounds": [
+      88,
+      300,
+      850,
+      1140
+    ]
+  },
+  {
+    "phase": "071",
+    "file": "pdf-ar-reference-p1.png",
+    "changed": 35232,
+    "percent": 3.124,
+    "bounds": [
+      88,
+      300,
+      847,
+      573
+    ]
+  },
+  {
+    "phase": "071",
+    "file": "pdf-en-reference-p1.png",
+    "changed": 37150,
+    "percent": 3.294,
+    "bounds": [
+      45,
+      300,
+      804,
+      593
+    ]
+  },
+  {
+    "phase": "071",
+    "file": "print-nobg-ar-p1.png",
+    "changed": 244846,
+    "percent": 21.685,
+    "bounds": [
+      42,
+      42,
+      850,
+      1201
+    ]
+  },
+  {
+    "phase": "072",
+    "file": "designer-ar-dark-1280x800.png",
+    "changed": 471285,
+    "percent": 46.024,
+    "bounds": [
+      11,
+      89,
+      1000,
+      799
+    ]
+  },
+  {
+    "phase": "072",
+    "file": "designer-ar-light-1024x680.png",
+    "changed": 348937,
+    "percent": 50.112,
+    "bounds": [
+      0,
+      89,
+      744,
+      679
+    ]
+  },
+  {
+    "phase": "072",
+    "file": "designer-ar-light-1280x800.png",
+    "changed": 471746,
+    "percent": 46.069,
+    "bounds": [
+      0,
+      89,
+      1000,
+      799
+    ]
+  },
+  {
+    "phase": "072",
+    "file": "designer-en-dark-1280x800.png",
+    "changed": 476129,
+    "percent": 46.497,
+    "bounds": [
+      280,
+      48,
+      1268,
+      799
+    ]
+  },
+  {
+    "phase": "072",
+    "file": "designer-en-light-1280x800.png",
+    "changed": 476383,
+    "percent": 46.522,
+    "bounds": [
+      280,
+      89,
+      1279,
+      799
+    ]
+  },
+  {
+    "phase": "072",
+    "file": "designer-t23-customized-ar-1280x800.png",
+    "changed": 470884,
+    "percent": 45.985,
+    "bounds": [
+      0,
+      89,
+      1000,
+      799
+    ]
+  },
+  {
+    "phase": "072",
+    "file": "designer-t23-customized-en-1280x800.png",
+    "changed": 458276,
+    "percent": 44.754,
+    "bounds": [
+      0,
+      89,
+      1000,
+      799
+    ]
+  },
+  {
+    "phase": "072",
+    "file": "designer-t23-sample-print-watermark.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "072",
+    "file": "designer-t24-conversion-preview.png",
+    "changed": 116567,
+    "percent": 11.383,
+    "bounds": [
+      0,
+      87,
+      992,
+      799
+    ]
+  },
+  {
+    "phase": "072",
+    "file": "designer-t24-excel-import-preview.png",
+    "changed": 140544,
+    "percent": 13.725,
+    "bounds": [
+      0,
+      87,
+      992,
+      799
+    ]
+  },
+  {
+    "phase": "08",
+    "file": "customers-ar-dark-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "customers-ar-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "customers-en-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "exchange-ar-dark-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "exchange-ar-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "exchange-en-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "expenses-ar-dark-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "expenses-ar-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "expenses-en-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "hr-ar-dark-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "hr-ar-light-1024x680.png",
+    "changed": 14,
+    "percent": 0.002,
+    "bounds": [
+      26,
+      465,
+      741,
+      471
+    ]
+  },
+  {
+    "phase": "08",
+    "file": "hr-ar-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "hr-en-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "inventory-ar-dark-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "inventory-ar-light-1024x680.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "inventory-ar-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "inventory-en-dark-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "inventory-en-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "modal-cash-audit-ar-dark-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "purchases-ar-dark-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "purchases-ar-light-1024x680.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "purchases-ar-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "purchases-en-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "reports-ar-dark-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "reports-ar-light-1024x680.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "reports-ar-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "reports-en-dark-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "reports-en-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "reports-financial-en-dark-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "reports-maintenance-en-dark-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "returns-ar-dark-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "returns-ar-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "returns-en-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "settings-ar-dark-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "settings-ar-light-1024x680.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "settings-ar-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "settings-backup-danger-ar-dark-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "settings-en-dark-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "settings-en-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "settings-license-ar-dark-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "support-ar-dark-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "support-ar-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "support-en-dark-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "support-en-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "treasury-ar-dark-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "treasury-ar-light-1024x680.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "treasury-ar-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  },
+  {
+    "phase": "08",
+    "file": "treasury-en-light-1280x800.png",
+    "changed": 0,
+    "percent": 0
+  }
+]

@@ -1,0 +1,12 @@
+{
+  "version": "1.0.12",
+  "commit": "21a44d3a5413c07f50903573385cb0a6419be0f2",
+  "channel": "stable",
+  "updateType": "normal",
+  "publishedAtUtc": "2026-12-14T03:32:36.412Z",
+  "download": "https://github.com/BegoTools/BegoTools-Fatora-Releases/releases/download/v1.0.12/Fatora_1.0.12_x64-setup.exe",
+  "sha256": "76bbc47c69cb5ad1a748f28ee11193c96de56172c257a743215999b3654973bb",
+  "sizeBytes": 6310629,
+  "signatureVerified": true,
+  "catalogAndLatestMatch": true
+}

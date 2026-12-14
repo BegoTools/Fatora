@@ -1,0 +1,88 @@
+{
+  "kpiParityVerified": true,
+  "scenariosVerified": [
+    "standard_owner_ar",
+    "standard_owner_en",
+    "operator_cashier_ar",
+    "reader_limited_en",
+    "zero_sales_ar",
+    "negative_net_today_ar",
+    "large_balance_en"
+  ],
+  "responsiveResults": [
+    {
+      "view": "dashboard-ar-light-1280x800.png",
+      "overflow": false
+    },
+    {
+      "view": "dashboard-ar-dark-1280x800.png",
+      "overflow": false
+    },
+    {
+      "view": "dashboard-en-light-1280x800.png",
+      "overflow": false
+    },
+    {
+      "view": "dashboard-en-dark-1280x800.png",
+      "overflow": false
+    },
+    {
+      "view": "dashboard-ar-light-1024x680.png",
+      "overflow": false
+    },
+    {
+      "view": "dashboard-1366x768@100%",
+      "overflow": false
+    },
+    {
+      "view": "dashboard-1920x1080@100%",
+      "overflow": false
+    },
+    {
+      "view": "dashboard-1280x800@125%",
+      "overflow": false
+    },
+    {
+      "view": "dashboard-1280x800@150%",
+      "overflow": false
+    },
+    {
+      "view": "pos-ar-light-1280x800.png",
+      "overflow": false
+    },
+    {
+      "view": "pos-ar-dark-1280x800.png",
+      "overflow": false
+    },
+    {
+      "view": "pos-en-light-1280x800.png",
+      "overflow": false
+    },
+    {
+      "view": "pos-en-dark-1280x800.png",
+      "overflow": false
+    },
+    {
+      "view": "pos-ar-light-1024x680.png",
+      "overflow": false
+    },
+    {
+      "view": "pos-1366x768@100%",
+      "overflow": false
+    },
+    {
+      "view": "pos-1920x1080@100%",
+      "overflow": false
+    },
+    {
+      "view": "pos-1280x800@125%",
+      "overflow": false
+    },
+    {
+      "view": "pos-1280x800@150%",
+      "overflow": false
+    }
+  ],
+  "blockedThirdPartyCount": 0,
+  "pageErrorCount": 0
+}

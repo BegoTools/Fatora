@@ -1,0 +1,140 @@
+## check-i18n
+> fatora-erp@1.0.12 check:i18n
+> node scripts/check-i18n.mjs
+✓ i18n check passed — 562 static keys + 85 dynamic enum keys present in both en & ar.
+
+## types
+> fatora-erp@1.0.12 typecheck
+> tsc -b --noEmit
+
+## lint-final
+> fatora-erp@1.0.12 lint
+> eslint .
+
+## test
+> fatora-erp@1.0.12 test
+> vitest run
+ Test Files  41 passed (41)
+      Tests  406 passed (406)
+   Duration  4.55s (transform 3.74s, setup 0ms, collect 24.55s, tests 3.29s, environment 9ms, prepare 6.65s)
+
+## verify-supabase-security
+> fatora-erp@1.0.12 verify:supabase:security
+> node scripts/verify-supabase-security.mjs
+Supabase A4 + Phase 1 + H1 static security verification passed.
+
+## test-e2e-services
+> fatora-erp@1.0.12 test:e2e:services
+> vitest run --config e2e/vitest.config.ts
+ Test Files  1 passed (1)
+      Tests  1 passed (1)
+   Duration  1.27s (transform 249ms, setup 0ms, collect 587ms, tests 11ms, environment 0ms, prepare 73ms)
+
+## test-e2e-postgres
+> fatora-erp@1.0.12 test:e2e:postgres
+> node e2e/phase04-postgres.mjs
+Phase 04 writer 4db889737758a40278b0c20a6f7c3a8b
+PASS owner unit cost 60, debit/credit 160, margin 40
+PASS admin unit cost 60, debit/credit 160, margin 40
+PASS accountant unit cost 60, debit/credit 160, margin 40
+PASS reader limited read, write refused
+PASS empty limited read, write refused
+PASS return at original cost 60 after a price change to 85
+PASS cashier masked, fault rolled back, CAS retry, protected snapshot and journal
+PASS scoped counts, journal, warehouse creation, branch isolation, memberships and version lock
+
+## store-ui
+UI passed: Arabic dashboard, invoice link, read-only role, POS persistence, empty role and close error.
+
+## browser-recovery
+Browser recovery passed: real IndexedDB, page restart, isolated backup restore, one reconnect write, synthetic posted sale preserved.
+
+## phase01-checkout
+PASS doubleClick
+PASS doubleF9
+PASS mixed
+PASS missing
+PASS eight
+PASS negative
+PASS before
+PASS afterLocal
+PASS offline
+PASS review
+PASS mixedChanges
+PASS retryTransport
+PASS scoped
+PASS lostResolution
+PASS lostResponse
+PASS newCustomer
+PASS draft
+PASS update
+PASS restoredUnavailable
+PASS approvedDiscount
+PASS revoked
+PASS sessionDuringCheck
+PASS unknown
+PASS addedFee
+PASS suspendedFee
+PASS latest
+PASS stale
+PASS split
+PASS fees
+PASS failed
+Page errors: 0
+
+## phase03-warehouses
+PASS posWarehouseVisibilityAndSale
+PASS partialTransferAndConservation
+PASS stockCountDriftHaltAndRecount
+PASS multiWarehouseOfflineSyncMerge
+Page errors: 0
+
+## phase04-accounting
+PASS ar Excel and PDF [ 0, 0, 841.91998, 594.95996 ] OLD-1000, JV-RENT
+PASS ar
+PASS en Excel and PDF [ 0, 0, 841.91998, 594.95996 ] OLD-1000, JV-RENT
+PASS en
+PASS posted four printed reports
+PASS closed four printed reports
+PASS reopened four printed reports
+PASS shiftReports
+Page errors: 0
+
+## phase05-shell
+Phase 05 shell verification passed: fonts, tokens, AR/EN, Light/Dark, 4 viewports, 125%/150% zoom, Escape, collapse, roles, and zero external requests.
+
+## phase06-dashboard-pos
+Phase 06 (after) check passed. Scenarios=7, Screenshots=11, PageErrors=0
+
+## phase07-1-invoices
+Phase 07.1 (after) verification passed cleanly. {"arRef":{"pages":1,"bytes":330052,"ms":647,"sha256":"77387292999f8dae7c2f3ef34d6952600b70acf4ce10ed6e49aecfea79718bf4"},"enRef":{"pages":1,"bytes":319546,"sha256":"b7be8bfaf50228d39fa74bd8717d1e06ddb51b877bfa34859ffcf3569ce0675b"},"multi16":{"pages":2,"bytes":640042},"bulk100":{"pages":7,"bytes":2212504,"ms":3093},"printNoBgPdfBytes":255450}
+
+## phase07-2-designer
+PHASE 07.2 (after) verification passed: 10 screenshots
+
+## phase08-modules
+PASS Phase 08 AFTER verification: 48 screenshots, all interactive checks passed, 0 errors.
+
+## rust
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+## smoke
+Production smoke passed: shell loaded and cashier/manager/accountant module chunks are published.
+
+1 Fatora ERP responding=True exited=False
+Exit 0
+2 Fatora ERP responding=True exited=False
+Exit 0
+PASS v1.0.11 -> 1.0.12 offline Chromium restart: company, treasury, inventory, sale, custom fields, spreadsheet, language and theme
+{
+  receiptMs: 1021,
+  syncedMs: 2993,
+  items: 5000,
+  invoices: 10001,
+  version: 2
+}
+PASS slow
+Page errors: 0
+PASS simulated revert: H1 function hashes match, four new helpers removed, synthetic store preserved

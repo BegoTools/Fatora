@@ -1,0 +1,47 @@
+{
+  "version": "1.0.12",
+  "commitSha": "21a44d3a5413c07f50903573385cb0a6419be0f2",
+  "platform": "windows",
+  "arch": "x86_64",
+  "channel": "stable",
+  "status": "available",
+  "publishedAtUtc": "2026-12-14T03:32:36.412Z",
+  "updateType": "normal",
+  "minCompatibleVersion": null,
+  "deadlineUtc": null,
+  "notes": {
+    "ar": {
+      "title": "واجهة فاتورة الجديدة وتحسين حفظ المبيعات والجرد",
+      "features": [
+        "واجهة عربية وإنجليزية بالمظهرين الفاتح والداكن",
+        "اختيار المخزن ومراجعة تعارضات المزامنة",
+        "مصمم الفواتير ومعاينة وطباعة A4 وتصدير PDF محليًا"
+      ],
+      "fixes": [
+        "تأكيد الحفظ المحلي قبل عرض إيصال البيع",
+        "التحقق من حركة المخزون قبل ترحيل الجرد",
+        "منع تكرار صرف الرواتب والسلف"
+      ]
+    },
+    "en": {
+      "title": "New Fatora interface, checkout and stock counts",
+      "features": [
+        "Arabic and English interface with light and dark themes",
+        "Warehouse selection and sync conflict review",
+        "Invoice designer, A4 preview and local PDF export"
+      ],
+      "fixes": [
+        "Confirm local persistence before showing a receipt",
+        "Check for stock movement before posting counts",
+        "Guard against duplicate payroll and advance payments"
+      ]
+    }
+  },
+  "artifact": {
+    "fileName": "Fatora_1.0.12_x64-setup.exe",
+    "url": "https://github.com/BegoTools/BegoTools-Fatora-Releases/releases/download/v1.0.12/Fatora_1.0.12_x64-setup.exe",
+    "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRWW5DTHFTbThYZ3QxVjhSZUNTRWNLUTZKNmJqYkZsd3NOQUd0cytjblV5azdUUnk2Wlg0MnpVS2pUUHpZNWp6ZmZrMmhIbmFLRCs3QUJ6UTBoNEJ1bzNmZlVsd3pMbWdzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MjE5MTUwCWZpbGU6RmF0b3JhIEVSUF8xLjAuMTJfeDY0LXNldHVwLmV4ZQo1QWpZeTRLa0hTUTIrSTA5d2thdGlOaXlmSitJM0hLeGFQS21YT0d3N3pJS0RldjNRcjVhOHo5aHVnb2UxR0d5Wi9meFVabWQ1WnJkcmlYRjNtK3pDQT09Cg==",
+    "sha256": "76bbc47c69cb5ad1a748f28ee11193c96de56172c257a743215999b3654973bb",
+    "sizeBytes": 6310629
+  }
+}

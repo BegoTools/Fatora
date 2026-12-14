@@ -1,0 +1,34 @@
+{
+  "mode": "after",
+  "checks": {
+    "t28PrintErrorAndFocus": true,
+    "printLastInvoiceExcludesDraft": true,
+    "threePathsParity": true,
+    "purchaseAndReturnUi": true
+  },
+  "pdfMetrics": {
+    "arRef": {
+      "pages": 1,
+      "bytes": 330052,
+      "ms": 647,
+      "sha256": "77387292999f8dae7c2f3ef34d6952600b70acf4ce10ed6e49aecfea79718bf4"
+    },
+    "enRef": {
+      "pages": 1,
+      "bytes": 319546,
+      "sha256": "b7be8bfaf50228d39fa74bd8717d1e06ddb51b877bfa34859ffcf3569ce0675b"
+    },
+    "multi16": {
+      "pages": 2,
+      "bytes": 640042
+    },
+    "bulk100": {
+      "pages": 7,
+      "bytes": 2212504,
+      "ms": 3093
+    },
+    "printNoBgPdfBytes": 255450
+  },
+  "blockedExternal": 0,
+  "pageErrors": 0
+}
