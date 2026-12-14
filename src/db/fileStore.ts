@@ -729,7 +729,7 @@ export interface InvoiceDesignWrite {
 
 // Checkout snapshots form their own queue boundaries. The exact reducer output
 // (including the accepted document) and its dirty flag share one IDB transaction.
-export function saveCheckout(state: AppState, invoice: SaleInvoice, teamId: string | null): CheckoutWrite {
+export function saveCheckout(state: AppState, invoice: SaleInvoice, teamId: string | null, kind: 'ADD_SALE' | 'UPDATE_SALE' = 'ADD_SALE'): CheckoutWrite {
   if (teamId !== activeTeamId || !state.salesInvoices.includes(invoice)) {
     throw new Error('Checkout session or invoice mismatch');
   }
@@ -740,7 +740,7 @@ export function saveCheckout(state: AppState, invoice: SaleInvoice, teamId: stri
   const cloud = queueSave(state, teamId, result => {
     if (session === sessionEpoch) checkoutWrites--;
     confirm(result);
-  }, { kind: 'ADD_SALE', documentId: invoice.id }).then(result => result ?? 'pending');
+  }, { kind, documentId: invoice.id }).then(result => result ?? 'pending');
   return { invoice, teamId, session, local, cloud };
 }
 

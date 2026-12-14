@@ -214,7 +214,10 @@ async function renderCanvasA4Pages(
   const [storeLogoImg, fatoraLogoImg, qrImg] = await Promise.all([
     loadLocalImage(vm.company.logo),
     loadLocalImage(fatoraLogoUrl),
-    loadLocalImage(vm.qrImageData),
+    loadLocalImage(vm.qrImageData).then(image => {
+      if (vm.qrImageData && !image) throw new Error('QR image unavailable');
+      return image;
+    }),
     ...allBlocks.map(async blk => {
       const src = blk.kind === 'image' ? blk.imageData : blk.kind === 'static_qr' ? blk.qrImageData : undefined;
       const loaded = await loadLocalImage(src);
@@ -435,7 +438,7 @@ async function renderCanvasA4Pages(
     if (qrImg) {
       const qrBoxX = rectX(CONTENT_W - 80, 80);
       drawRoundedRect(ctx, qrBoxX, y0, 80, 80, 6, '#FFFFFF', '#737783', 1);
-      drawImageContain(ctx, qrImg, qrBoxX + 4, y0 + 4, 72, 72, true);
+      drawImageContain(ctx, qrImg, qrBoxX + 2, y0 + 2, 76, 76, true);
       endInset = 90;
     }
 
@@ -449,6 +452,7 @@ async function renderCanvasA4Pages(
     drawTextEnd(ctx, vm.invoiceNumber, endInset, y0 + 36, `600 13px ${FONT_MONO}`, '#191B21', true);
     drawTextEnd(ctx, vm.paymentSummaryLine, endInset, y0 + 55, `400 11.5px ${FONT_BODY}`, '#434752');
 
+    if (qrImg && vm.qrPendingNotice) drawTextEnd(ctx, vm.qrPendingNotice, endInset, y0 + 70, `400 9px ${FONT_BODY}`, '#434752');
     const headerBottom = Math.max(y0 + 78, storeY + 8, qrImg ? y0 + 84 : 0);
     ctx.beginPath();
     ctx.moveTo(A4_PADDING_X_PX, headerBottom);

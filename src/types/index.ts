@@ -250,7 +250,16 @@ export interface InvoiceIssueSnapshot {
   notes?: string;
 }
 
+export interface InvoiceShare {
+  url: string;
+  sha256: string;
+  isRTL: boolean;
+  number: string;
+  version: 1;
+}
+
 export interface SaleInvoice {
+  pdfShare?: InvoiceShare;
   businessDate?: string;
   reversalDate?: string;
   costPending?: boolean;
@@ -1031,6 +1040,7 @@ export interface InvoiceLayoutSettings {
 }
 
 export interface InvoiceDesign {
+  sharePostedSales?: boolean;
   templateId: 'standard';
   /** Schema version (2 = Universal Click Designer + Rollback History). */
   schemaVersion?: number;

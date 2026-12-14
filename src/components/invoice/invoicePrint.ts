@@ -201,7 +201,7 @@ export function buildUniversalInvoicePrintHtml(
                   ${vm.fieldVisible.paymentSummary ? `<span class="doc-pay-summary">${escapeHtml(vm.paymentSummaryLine)}</span>` : ''}
                 </div>
                 ${vm.qrImageData
-                  ? `<div class="qr-box" style="width:${u.page.qrSizePx}px;height:${u.page.qrSizePx}px"><img src="${escapeHtml(vm.qrImageData)}" alt="QR" class="qr-img"/></div>`
+                  ? `<div><div class="qr-box" style="width:${u.page.qrSizePx}px;height:${u.page.qrSizePx}px"><img src="${escapeHtml(vm.qrImageData)}" alt="QR" class="qr-img"/></div><small style="display:block;font-size:9px;max-width:110px">${escapeHtml(vm.qrPendingNotice || '')}</small></div>`
                   : ''}
               </div>
             </header>`

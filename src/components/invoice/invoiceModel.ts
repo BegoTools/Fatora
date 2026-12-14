@@ -211,6 +211,7 @@ export interface NormalizedInvoice {
     originalInvoiceNumber: string;
   };
   exchangeDetails?: NormalizedExchangeDetails;
+  publicLink?: string;
   qrImageData?: string;
   qrPendingNotice?: string;
 }
@@ -1276,6 +1277,7 @@ export function buildUnifiedInvoiceModel(
     totals,
     payments,
     reversal,
+    publicLink: qrAllowed && type === 'sale' ? (invoice as SaleInvoice).pdfShare?.url : undefined,
     qrImageData: qrAllowed ? options.qrImageData : undefined,
     qrPendingNotice: qrAllowed ? options.qrPendingNotice : undefined,
   };

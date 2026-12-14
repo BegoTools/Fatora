@@ -921,7 +921,7 @@ export function resolveDynamicFieldValue(
     case 'invoice.notes':
       return invoice.notes || '';
     case 'invoice.publicLink':
-      return `https://fatora.app/i/${invoice.invoiceNumber || 'PREVIEW'}`;
+      return invoice.publicLink || '';
     default:
       return '';
   }

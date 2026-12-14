@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Fatora ERP",
-  "version": "1.0.12",
+  "version": "1.0.13",
   "identifier": "com.fatora.app",
   "build": {
     "frontendDist": "../dist",
@@ -28,7 +28,9 @@
   "bundle": {
     "active": true,
     "createUpdaterArtifacts": true,
-    "targets": ["nsis"],
+    "targets": [
+      "nsis"
+    ],
     "publisher": "Fatora ERP",
     "windows": {
       "nsis": {

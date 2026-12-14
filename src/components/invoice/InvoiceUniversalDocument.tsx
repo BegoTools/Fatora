@@ -450,6 +450,7 @@ export function InvoiceUniversalDocument({
                       )}
                     </div>
 
+                    {vm.qrImageData && vm.qrPendingNotice && <small className="max-w-24 text-[10px]">{vm.qrPendingNotice}</small>}
                     {vm.qrImageData && (
                       <div
                         {...selectProps({ kind: 'field', fieldId: 'qrCode' }, 'invoice-field-qrCode')}

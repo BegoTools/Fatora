@@ -1141,6 +1141,14 @@ export function Sales() {
   const advanceLifecycle = (invoice: SaleInvoice) => {
     const next = invoice.lifecycleStatus === 'draft' ? 'approved' : invoice.lifecycleStatus === 'approved' ? 'posted' : null;
     if (!next) return;
+    if (next === 'posted' && state.data.invoiceDesign.sharePostedSales && can('sales', 'create')) {
+      void checkout({
+        ...invoice, lifecycleStatus: 'posted', postedAt: new Date().toISOString(), postedBy: user?.name || 'System',
+      }, true).then(write => {
+        if (!write) toast.error(isRTL ? 'تعذّر ترحيل الفاتورة' : 'Could not post invoice');
+      });
+      return;
+    }
     if (!tryCommit({
       type: 'UPDATE_SALE',
       payload: {
@@ -1216,6 +1224,10 @@ export function Sales() {
 
   const printLastInvoice = () => {
     if (!lastSaleInvoice) return;
+    if (lastSaleInvoice.pdfShare) {
+      setViewInvoice(lastSaleInvoice);
+      return;
+    }
     const cust = customers.find(c => c.id === lastSaleInvoice.customerId);
     const norm = buildUnifiedInvoiceModel(state.data, lastSaleInvoice, 'sale', {
       mode: 'original',

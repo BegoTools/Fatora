@@ -32,7 +32,7 @@ interface AppContextValue {
   state: AppContextState;
   dispatch: React.Dispatch<Action>;
   getLatestData: () => AppState;
-  checkout: (invoice: SaleInvoice) => Promise<CheckoutWrite | null>;
+  checkout: (invoice: SaleInvoice, postApproved?: boolean) => Promise<CheckoutWrite | null>;
   saveInvoiceDesign: (design: InvoiceDesign) => Promise<SaveInvoiceDesignResult>;
   tryCommit: (action: Action) => AppState | null;
   replaceState: (nextData: AppState, reason: ReplaceStateReason) => boolean;
@@ -136,12 +136,45 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // Stage the accepted snapshot in memory. Until IDB commits it, do not expose
   // an invoice to history, printing or another command. Retry only the write.
-  const checkout = useCallback(async (invoice: SaleInvoice): Promise<CheckoutWrite | null> => {
-    const action = { type: 'ADD_SALE', payload: invoice } as const;
+  useEffect(() => {
+    const team = authenticatedUser?.teamId;
+    if (!team || bootStatus !== 'ready' || readOnly || mandatoryUpdateLock) return;
+    const session = getStoreSession();
+    let stopped = false;
+    let running = false;
+    const valid = () => !stopped && session === getStoreSession() && team === getActiveTeamId()
+      && navigator.onLine && getSyncStatus() === 'success' && !hasSyncConflict();
+    const run = async () => {
+      if (running || !valid() || !latest.current.data.salesInvoices.some(s => s.pdfShare)) return;
+      running = true;
+      try {
+        const { publishPending } = await import('@/components/invoice/invoiceShare');
+        await publishPending(latest.current.data.salesInvoices, team, valid);
+      } finally { running = false; }
+    };
+    const tick = () => { void run().catch(() => undefined); };
+    tick();
+    const timer = window.setInterval(tick, 60000);
+    window.addEventListener('sync-status', tick);
+    window.addEventListener('online', tick);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+      window.removeEventListener('sync-status', tick);
+      window.removeEventListener('online', tick);
+    };
+  }, [bootStatus, authenticatedUser?.teamId, authenticatedUser?.id, readOnly, mandatoryUpdateLock]);
+
+  const checkout = useCallback(async (invoice: SaleInvoice, postApproved = false): Promise<CheckoutWrite | null> => {
+    const action = postApproved
+      ? { type: 'UPDATE_SALE', payload: invoice } as const
+      : { type: 'ADD_SALE', payload: invoice } as const;
     const actor = allowed(action);
     const teamId = actor?.teamId ?? null;
     if (!actor || teamId !== getActiveTeamId()) return null;
-    const staged = stageCheckout(latest.current, invoice, actor, journalFailure);
+    const previous = postApproved && latest.current.data.salesInvoices.find(s => s.id === invoice.id);
+    if (postApproved && (!previous || previous.lifecycleStatus !== 'approved' || invoice.lifecycleStatus !== 'posted')) return null;
+    const staged = stageCheckout(latest.current, invoice, actor, journalFailure, postApproved);
     if (!staged) return null;
     const { next, accepted } = staged;
     const lock = Symbol(invoice.id);
@@ -149,8 +182,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const session = getStoreSession();
     const valid = () => checkoutLock.current === lock && getStoreSession() === session && teamId === getActiveTeamId();
     try {
+      delete accepted.pdfShare;
+      if (teamId && next.data.invoiceDesign.sharePostedSales && accepted.lifecycleStatus === 'posted') {
+        try {
+          const { prepareShare } = await import('@/components/invoice/invoiceShare');
+          const share = await prepareShare(next.data, accepted, teamId, i18n.language === 'ar');
+          if (share) accepted.pdfShare = share;
+        } catch {
+          if (valid()) toast.warning(i18n.language === 'ar' ? 'تعذّر تجهيز QR. سيستمر الحفظ دون مشاركة.' : 'QR unavailable. Saving without sharing.');
+        }
+      }
       while (valid()) {
-        const write = saveCheckout(next.data, accepted, teamId);
+        const write = saveCheckout(next.data, accepted, teamId, action.type);
         const result = await write.local;
         if (!valid()) return null;
         if (result.ok) {

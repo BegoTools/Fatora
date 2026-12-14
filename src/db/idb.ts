@@ -62,6 +62,17 @@ function openDB(): Promise<IDBDatabase> {
   return opening;
 }
 
+/** Read only pending keys. Never clone historical PDF blobs during sync. */
+export async function idbKeysWithPrefix(prefix: string): Promise<string[]> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const store = db.transaction(STORE, 'readonly').objectStore(STORE);
+    const request = store.getAllKeys(IDBKeyRange.bound(prefix, prefix + '\uffff'));
+    request.onsuccess = () => resolve(request.result.map(String));
+    request.onerror = () => reject(request.error);
+  });
+}
+
 export async function idbGet<T>(key: string, strict = false): Promise<T | null> {
   try {
     const db = await openDB();

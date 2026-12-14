@@ -188,18 +188,15 @@ export function InvoiceDesignerWorkspace({ onDirtyChange }: InvoiceDesignerWorks
   // Generate offline sample QR code image once per docType so preview & watermarked PDF show crisp real QR
   useEffect(() => {
     let active = true;
-    const num = previewDocType === 'purchase'
-      ? 'PUR-2026-0102'
-      : previewDocType === 'return'
-        ? 'RET-2026-0018'
-        : previewDocType === 'exchange'
-          ? 'EXC-2026-0009'
-          : 'INV-2026-0418';
-    void createInvoiceQrImage(`https://fatora.app/i/${num}`)
+    if (previewDocType !== 'sale' || !draft.sharePostedSales) {
+      setSampleQrData(undefined);
+      return;
+    }
+    void createInvoiceQrImage('FATORA SAMPLE ONLY - QR PREVIEW - NO PUBLIC INVOICE', true)
       .then(img => { if (active) setSampleQrData(img); })
       .catch(() => { if (active) setSampleQrData(undefined); });
     return () => { active = false; };
-  }, [previewDocType]);
+  }, [previewDocType, draft.sharePostedSales]);
 
   // Observe canvas viewport width for accurate Fit-to-Width scaling
   useEffect(() => {
@@ -1056,6 +1053,16 @@ export function InvoiceDesignerWorkspace({ onDirtyChange }: InvoiceDesignerWorks
         </div>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
+          <label className="lg:col-span-12 flex items-start gap-3 rounded-lg border bg-card p-3 text-sm">
+            <input type="checkbox" className="mt-1" checked={draft.sharePostedSales === true}
+              onChange={event => {
+                const checked = event.target.checked;
+                mutateDraft(prev => ({ ...prev, sharePostedSales: checked }));
+              }} />
+            <span>{uiIsRTL
+              ? 'مشاركة PDF فواتير البيع الجديدة عند ظهور QR. يمكن لأي شخص معه الرمز أو الرابط قراءة نسخة العميل وإعادة مشاركتها، بما فيها الأرصدة الظاهرة. راجع معاينة البيع قبل الحفظ.'
+              : 'Share new posted sales as PDF when QR is visible. Anyone with the code or link can view and forward the customer copy, including visible balances. Review the sales preview before saving.'}</span>
+          </label>
           {/* 1. Collapsible Outline Pane */}
           <div className={`${outlineOpenCompact ? 'block' : 'hidden'} xl:block xl:col-span-3 lg:sticky lg:top-3 h-[72vh] min-h-[520px]`}>
             <InvoiceDesignerOutline

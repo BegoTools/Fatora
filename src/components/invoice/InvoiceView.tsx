@@ -22,6 +22,8 @@ import type {
   Supplier,
 } from '@/types';
 import { useApp } from '@/context/AppContext';
+import { useAuth } from '@/context/AuthContext';
+import { loadPaper, originalPrintHtml, trustedShare, originalPdf, requestShare, waiting } from './invoiceShare';
 import { InvoiceDocument } from './InvoiceDocument';
 import { buildUnifiedInvoiceModel, type InvoiceViewMode } from './invoiceModel';
 import { buildInvoicePrintHtml, printInvoice } from './invoicePrint';
@@ -34,17 +36,11 @@ interface InvoiceViewProps {
   onClose: () => void;
 }
 
-export function InvoiceView({
-  invoice,
-  type,
-  party,
-  initialMode = 'original',
-  onClose,
-}: InvoiceViewProps) {
+export function InvoiceView({ invoice, type, party, initialMode = 'original', onClose }: InvoiceViewProps) {
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
   const { state } = useApp();
-  const { company, invoiceDesign } = state.data;
+  const { user } = useAuth();
 
   const supportsStatementMode = type === 'sale' || type === 'purchase';
   const [mode, setMode] = useState<InvoiceViewMode>(supportsStatementMode ? initialMode : 'original');
@@ -80,40 +76,93 @@ export function InvoiceView({
   const hasSubsequentActivity = useMemo(() => {
     if (!supportsStatementMode) return false;
     const inv = invoice as SaleInvoice | PurchaseInvoice;
-    const hasAlloc = (state.data.paymentAllocations || []).some(a => a.invoiceId === inv.id);
+    const hasAlloc = (state.data.paymentAllocations || []).some((a) => a.invoiceId === inv.id);
     if (hasAlloc) return true;
     if (typeof inv.paidAtIssue === 'number' && inv.paid > inv.paidAtIssue + 0.005) return true;
     const postDay = (inv.businessDate || inv.postedAt || inv.createdAt || '').slice(0, 10);
-    if ((inv.tenders || []).some(tr => !tr.reversesTenderId && tr.createdAt.slice(0, 10) > postDay)) return true;
+    if ((inv.tenders || []).some((tr) => !tr.reversesTenderId && tr.createdAt.slice(0, 10) > postDay)) return true;
     if (type === 'sale') {
-      if ((state.data.returns || []).some(r => r.originalInvoiceId === inv.id)) return true;
-      if ((state.data.exchanges || []).some(ex => ex.originalInvoiceId === inv.id)) return true;
-      if ((state.data.creditDebitNotes || []).some(n => n.originalInvoiceId === inv.id)) return true;
+      if ((state.data.returns || []).some((r) => r.originalInvoiceId === inv.id)) return true;
+      if ((state.data.exchanges || []).some((ex) => ex.originalInvoiceId === inv.id)) return true;
+      if ((state.data.creditDebitNotes || []).some((n) => n.originalInvoiceId === inv.id)) return true;
     }
     return false;
   }, [invoice, state.data, supportsStatementMode, type]);
 
+  const sale = type === 'sale' ? state.data.salesInvoices.find((s) => s.id === invoice.id) : undefined;
+  const team = user?.teamId;
+  const link = team && mode === 'original' && trustedShare(sale?.pdfShare) ? sale.pdfShare : undefined;
+  const share = sale?.lifecycleStatus === 'posted' ? link : undefined;
+  const [revoking, setRevoking] = useState(false);
+  const [reason, setReason] = useState('');
+  const [paper, setPaper] = useState<{ url: string; pages: string[] }>();
+  const [status, setStatus] = useState('pending');
+  useEffect(() => {
+    setStatus('pending');
+    setRevoking(false);
+    setReason('');
+    if (!link || !team) return;
+    let active = true;
+    const load = () =>
+      loadPaper(team, link)
+        .then((pages) => {
+          if (active) setPaper({ url: link.url, pages });
+        })
+        .catch(() => {
+          if (active) setPaper({ url: link.url, pages: [] });
+        });
+    if (share) void load();
+    const check = async () => {
+      try {
+        const result = await fetch(link.url, { method: 'HEAD', cache: 'no-store', redirect: 'error' });
+        if (active)
+          setStatus(
+            result.status === 410
+              ? 'revoked'
+              : result.ok && result.headers.get('x-sha256') === link.sha256
+                ? 'ready'
+                : 'pending',
+          );
+      } catch {
+        /* Offline, keep the local paper available. */
+      }
+    };
+    void check();
+    window.addEventListener('invoice-published', check);
+    return () => {
+      active = false;
+      window.removeEventListener('invoice-published', check);
+    };
+  }, [team, link, share]);
+  const current = share && paper?.url === share.url ? paper : undefined;
+  const { company, invoiceDesign } = state.data;
   const normalized = useMemo(
     () =>
-      buildUnifiedInvoiceModel(state.data, invoice, type, {
+      buildUnifiedInvoiceModel(state.data, sale ?? invoice, type, {
         mode: supportsStatementMode ? mode : 'original',
         party,
         isRTL,
       }),
-    [state.data, invoice, type, supportsStatementMode, mode, party, isRTL],
+    [state.data, sale, invoice, type, supportsStatementMode, mode, party, isRTL],
   );
 
   const handleSavePdf = async () => {
     if (exportingPdf) return;
     setExportingPdf(true);
     try {
+      if (share && team) {
+        const { saveFile } = await import('@/services/saveFile');
+        await saveFile(
+          await originalPdf(team, share),
+          'invoice-' + share.number.replace(/[^a-zA-Z0-9_-]/g, '_') + '.pdf',
+        );
+        return;
+      }
       const { downloadInvoicePdf } = await import('./invoicePdf');
       const result = await downloadInvoicePdf(normalized, company, invoiceDesign, type, isRTL);
       if (result.saved) {
         toast.success(
-          isRTL
-            ? `تم حفظ ملف PDF (${result.pdf?.fileName || ''})`
-            : `PDF saved (${result.pdf?.fileName || ''})`,
+          isRTL ? `تم حفظ ملف PDF (${result.pdf?.fileName || ''})` : `PDF saved (${result.pdf?.fileName || ''})`,
         );
       }
     } catch {
@@ -124,7 +173,10 @@ export function InvoiceView({
   };
 
   const handlePrint = () => {
-    const html = buildInvoicePrintHtml(normalized, company, invoiceDesign, type, isRTL);
+    if (share && status === 'pending') toast.info(waiting(isRTL));
+    const html = current
+      ? originalPrintHtml(current.pages)
+      : buildInvoicePrintHtml(normalized, company, invoiceDesign, type, isRTL);
     printInvoice(html, { onSavePdf: handleSavePdf });
   };
 
@@ -143,7 +195,10 @@ export function InvoiceView({
             <div className="flex items-center gap-3 flex-wrap min-w-0">
               <div className="min-w-0">
                 <h3 className="font-headline text-base sm:text-lg font-bold text-foreground truncate">
-                  {t('invoice.view')} · <bdi dir="ltr" className="font-mono text-primary">{normalized.invoiceNumber}</bdi>
+                  {t('invoice.view')} ·{' '}
+                  <bdi dir="ltr" className="font-mono text-primary">
+                    {normalized.invoiceNumber}
+                  </bdi>
                 </h3>
               </div>
 
@@ -210,6 +265,7 @@ export function InvoiceView({
                 type="button"
                 size="sm"
                 data-testid="invoice-print-btn"
+                disabled={Boolean(share && !current?.pages.length)}
                 onClick={handlePrint}
                 className="h-9"
               >
@@ -228,16 +284,93 @@ export function InvoiceView({
             </div>
           </div>
 
+          {link && team && (
+            <div className="flex flex-wrap gap-3 items-center px-5 py-2 text-sm border-b" role="status">
+              {status === 'ready' ? (
+                <button
+                  className="underline"
+                  onClick={() =>
+                    void navigator.clipboard
+                      .writeText(link.url)
+                      .then(() => toast.success(isRTL ? 'تم النسخ' : 'Copied'))
+                  }
+                >
+                  {isRTL ? 'الرابط جاهز · نسخ الرابط' : 'Link ready · Copy link'}
+                </button>
+              ) : status === 'revoked' ? (
+                isRTL ? (
+                  'تم إيقاف الرابط'
+                ) : (
+                  'Link disabled'
+                )
+              ) : status === 'error' ? (
+                isRTL ? (
+                  'تعذّر تحميل الرمز'
+                ) : (
+                  'QR unavailable'
+                )
+              ) : (
+                waiting(isRTL)
+              )}
+              {status !== 'revoked' &&
+                user?.role === 'owner' &&
+                (revoking ? (
+                  <form
+                    className="flex gap-2"
+                    onSubmit={async (event) => {
+                      event.preventDefault();
+                      if (!reason.trim()) return;
+                      const result = await requestShare(link, team, invoice.id, reason.trim()).catch(() => null);
+                      if (result?.ok) setStatus('revoked');
+                      else toast.error(isRTL ? 'تعذّر إيقاف الرابط' : 'Could not disable link');
+                    }}
+                  >
+                    <input
+                      className="border rounded px-2"
+                      required
+                      maxLength={300}
+                      value={reason}
+                      onChange={(e) => setReason(e.target.value)}
+                      placeholder={isRTL ? 'سبب الإيقاف' : 'Reason'}
+                    />
+                    <button className="text-destructive">{isRTL ? 'إيقاف نهائي' : 'Disable permanently'}</button>
+                    <button type="button" onClick={() => setRevoking(false)}>
+                      {isRTL ? 'إلغاء' : 'Cancel'}
+                    </button>
+                  </form>
+                ) : (
+                  <button className="text-destructive underline" onClick={() => setRevoking(true)}>
+                    {isRTL ? 'إيقاف الرابط' : 'Disable link'}
+                  </button>
+                ))}
+            </div>
+          )}
           {/* White Paper A4 Viewport (stays readable even when app is in Dark Mode) */}
           <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-surface-container">
             <div className="mx-auto w-full max-w-[820px]">
-              <InvoiceDocument
-                invoice={normalized}
-                company={company}
-                design={invoiceDesign}
-                type={type}
-                isRTL={isRTL}
-              />
+              {share ? (
+                current?.pages.length ? (
+                  current.pages.map((src, i) => (
+                    <img key={i} className="block w-full mb-3" src={src} alt={share.number + ' · ' + (i + 1)} />
+                  ))
+                ) : current ? (
+                  <p role="alert">
+                    {isRTL
+                      ? 'نسخة الإصدار غير متاحة على هذا الجهاز. أعد الفتح بعد الاتصال والمزامنة.'
+                      : 'Original unavailable on this device. Reopen after reconnecting and syncing.'}
+                  </p>
+                ) : (
+                  <Loader2 className="animate-spin mx-auto" />
+                )
+              ) : (
+                <InvoiceDocument
+                  invoice={normalized}
+                  company={company}
+                  design={invoiceDesign}
+                  type={type}
+                  isRTL={isRTL}
+                />
+              )}
             </div>
           </div>
         </div>

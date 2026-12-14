@@ -235,9 +235,11 @@ export function mayDispatchDocument(
 
 // Stage checkout exactly once. Retrying this snapshot must never re-run the
 // reducer, allocate another document number or re-create payment movements.
-export function stageCheckout(current: AppContextState, invoice: SaleInvoice, actor: User, onJournalFailure?: () => void) {
-  if (actor.id !== invoice.createdById) return null;
-  const next = appReducer(current, { type: 'ADD_SALE', payload: invoice }, actor, onJournalFailure);
+export function stageCheckout(current: AppContextState, invoice: SaleInvoice, actor: User, onJournalFailure?: () => void, postApproved = false) {
+  if (!postApproved && actor.id !== invoice.createdById) return null;
+  const next = appReducer(current, postApproved
+    ? { type: 'UPDATE_SALE', payload: invoice }
+    : { type: 'ADD_SALE', payload: invoice }, actor, onJournalFailure);
   if (next === current) return null;
   const accepted = next.data.salesInvoices.find(row => row.id === invoice.id);
   if (!accepted || accepted.total !== invoice.total || accepted.paid !== invoice.paid) return null;
