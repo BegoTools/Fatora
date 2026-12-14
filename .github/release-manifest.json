@@ -1,15 +1,15 @@
 {
-  "version": "1.0.13",
+  "version": "1.0.14",
   "channel": "stable",
   "update_type": "normal",
   "min_compatible_version": "",
   "deadline_utc": "",
-  "title_ar": "مشاركة فواتير البيع عبر رمز QR",
-  "title_en": "Share sales invoices by QR code",
-  "features_ar": "مشاركة اختيارية من مصمم الفاتورة الموحد | طباعة الرمز دون اتصال وإتاحة PDF بعد المزامنة والرفع | إيقاف الرابط من حساب المالك",
-  "features_en": "Optional sharing in the A4 designer | Print the QR offline and open the PDF after sync and upload | Owners can disable a link",
-  "fixes_ar": "إعادة محاولة رفع النسخة عند عودة الاتصال والتحقق من بصمتها | فصل رابط الأصل عن البيان المحدّث",
-  "fixes_en": "Retry interrupted uploads and verify the original PDF | Keep the public link off updated statements",
+  "title_ar": "فتح مصمم الفواتير بقالب A4",
+  "title_en": "Open the invoice designer in A4",
+  "features_ar": "معاينة القوالب القديمة المخصصة على ورقة A4 قبل اعتمادها | الاحتفاظ بالقالب الجدولي الأصلي للرجوع إليه",
+  "features_en": "Preview older custom layouts on A4 before applying them | Keep the original grid for later use",
+  "fixes_ar": "إصلاح ظهور الجدول القديم للقالب الافتراضي بعد المزامنة | احترام اختيار وضع التوافق المحفوظ يدويًا",
+  "fixes_en": "Fix the default template reverting to the legacy grid after sync | Respect explicitly saved compatibility mode",
   "support_url": "https://t.me/ahmed_mabrouk10",
   "support_contact": "ahmed.mabrouk.dev@gmail.com | Telegram: @ahmed_mabrouk10"
 }

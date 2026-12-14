@@ -1,6 +1,7 @@
 import * as XLSX from 'xlsx';
 import JSZip from 'jszip';
-import type { InvoiceSheetCell, InvoiceSheetCellStyle, InvoiceSpreadsheetLayout } from '@/types';
+import { sameContent } from '@/db/syncLedger';
+import type { InvoiceDesign, InvoiceSheetCell, InvoiceSheetCellStyle, InvoiceSpreadsheetLayout } from '@/types';
 
 const id = (row: number, column: number) => `${row}:${column}`;
 const cell = (row: number, column: number, value: string, columnSpan = 1, rowSpan = 1, style: InvoiceSheetCellStyle = {}) => ({ id: id(row, column), row, column, value, columnSpan, rowSpan, style });
@@ -467,8 +468,8 @@ export async function importInvoicePdfTemplate(data: ArrayBuffer): Promise<Invoi
 
 /**
  * Resolves a stored spreadsheet layout safely without silently discarding
- * user customizations (P02 fix). Only empty/corrupt layouts or the exact
- * unmodified v1.0.8 33-row default workbook are upgraded automatically.
+ * user customizations. Handle incomplete legacy backups and old item tokens
+ * separately from choosing the active renderer during data migration.
  */
 export function resolveInvoiceSpreadsheetTemplate(sheet?: InvoiceSpreadsheetLayout): InvoiceSpreadsheetLayout {
   if (!sheet || !Array.isArray(sheet.columnWidths) || !Array.isArray(sheet.rowHeights) || !Array.isArray(sheet.cells)
@@ -512,15 +513,18 @@ export function resolveInvoiceSpreadsheetTemplate(sheet?: InvoiceSpreadsheetLayo
       cells: [...sheet.cells.filter(c => c.id !== oldItemsCell.id), ...expanded],
     };
   }
-  // Auto-upgrade ONLY unmodified v1.0.8 33-row default sheet (preserve customized 33-row sheets!)
-  const isUnmodifiedLegacyDefault33 =
+  // A partial legacy backup can contain just the footer phone and optional
+  // logo. Preserve any additional cells instead of rebuilding the sheet.
+  const isLegacyStub =
     sheet.rowHeights.length === 33
     && sheet.columnWidths.length === 5
-    && sheet.cells.length <= 20
-    && sheet.cells.some(c => c.row === 32 && c.column === 2 && c.value === '{{company.phone}}' && (c.columnSpan || 1) === 1)
-    && !sheet.cells.some(c => c.value === '{{invoice.tax}}' || c.value === '{{company.taxId}}')
-    && !sheet.cells.some(c => Boolean(c.imageData) && c.row !== 2);
-  if (isUnmodifiedLegacyDefault33) {
+    && sheet.cells.length <= 2
+    && sheet.cells.some(c => c.row === 32 && c.column === 2 && c.value === '{{company.phone}}')
+    && sheet.cells.every(c => !c.qrValue && !c.style && (
+      (c.row === 32 && c.column === 2 && c.value === '{{company.phone}}' && !c.imageData && (c.columnSpan || 1) === 1)
+      || (c.row === 2 && c.column === 4 && (c.value === '{{company.logo}}' || (c.value === '' && c.imageData)))
+    ));
+  if (isLegacyStub) {
     const upgraded = createInvoiceSpreadsheetTemplate();
     const oldLogoCell = sheet.cells.find(c => c.value === '{{company.logo}}' || (c.row === 2 && c.column === 4));
     if (oldLogoCell?.imageData) {
@@ -595,21 +599,44 @@ export function isInvoiceSummaryCell(cell: InvoiceSheetCell, sheet: InvoiceSprea
   return itemRows.length > 0 && cell.row > Math.max(...itemRows);
 }
 
-/**
- * Returns true only when a persisted spreadsheet differs meaningfully from the
- * built-in default workbook (custom cells, images, imported Excel/PDF, or custom styling).
- * Used to avoid silently overwriting a user's customized template during upgrades.
- */
+// v1.0.8 had a duplicated invoice number, no VAT row and a single contact row.
+// Match the entire workbook so a custom 33-row sheet with the same footer is safe.
+function createLegacy33Default(): InvoiceSpreadsheetLayout {
+  const sheet = createInvoiceSpreadsheetTemplate();
+  const contactStyle = { border: true, fontSize: 13, align: 'center' as const };
+  return {
+    columnWidths: [116, 118, 34, 122, 122],
+    rowHeights: [...sheet.rowHeights.slice(0, 31), 14, 28],
+    cells: [
+      ...sheet.cells.filter(c => c.row !== 28 && c.row < 33).map(c => {
+        if (c.id === '7:0') return { ...c, value: 'رقم الفاتورة' };
+        if (c.id === '7:1') return { ...c, value: '{{invoice.number}}' };
+        if (c.row > 28) return { ...c, row: c.row - 1, id: id(c.row - 1, c.column) };
+        return c;
+      }),
+      cell(32, 0, '{{company.email}}', 2, 1, contactStyle),
+      cell(32, 2, '{{company.phone}}', 1, 1, contactStyle),
+      cell(32, 3, '{{company.address}}', 2, 1, contactStyle),
+    ],
+  };
+}
+
+/** Supabase jsonb reorders object keys, including nested cell and style keys. */
 export function isCustomizedInvoiceSpreadsheet(sheet?: InvoiceSpreadsheetLayout): boolean {
   if (!sheet || !Array.isArray(sheet.cells) || sheet.cells.length === 0) return false;
-  // Unmodified v1.0.8 33-row default without any custom image is not customized
-  const isLegacyDefault33 =
-    Array.isArray(sheet.rowHeights)
-    && sheet.rowHeights.length === 33
-    && sheet.cells.some(c => c.row === 32 && c.column === 2 && c.value === '{{company.phone}}' && (c.columnSpan || 1) === 1)
-    && !sheet.cells.some(c => c.value === '{{invoice.tax}}' || c.value === '{{company.taxId}}')
-    && !sheet.cells.some(c => Boolean(c.imageData));
-  if (isLegacyDefault33) return false;
-  const baseline = createInvoiceSpreadsheetTemplate();
-  return JSON.stringify(sheet) !== JSON.stringify(baseline);
+  return !sameContent(sheet, sheet.rowHeights?.length === 33 ? createLegacy33Default() : createInvoiceSpreadsheetTemplate());
+}
+
+// v1.0.12–13 could persist an inferred grid choice during sync. An actual
+// designer save advances the version and records a revision and timestamp.
+export function isUnconfirmedLegacyGrid(design: InvoiceDesign): boolean {
+  return design.renderer === 'spreadsheet' && (design.version ?? 1) === 1
+    && !design.history?.length && !design.updatedAt && !design.updatedBy
+    && !design.legacyBackup && !design.sharePostedSales;
+}
+
+export function resolveStoredInvoiceRenderer(design?: InvoiceDesign): 'universal' | 'spreadsheet' {
+  if (!design || design.renderer === 'universal') return 'universal';
+  if (design.renderer === 'spreadsheet' && !isUnconfirmedLegacyGrid(design)) return 'spreadsheet';
+  return isCustomizedInvoiceSpreadsheet(design.spreadsheet) ? 'spreadsheet' : 'universal';
 }

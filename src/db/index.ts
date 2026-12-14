@@ -7,7 +7,7 @@
 // ============================================================
 
 import type { User, AppState, CompanySettings, TreasuryAccount, InvoiceDesign } from '@/types';
-import { createInvoiceSpreadsheetTemplate, isCustomizedInvoiceSpreadsheet } from '@/components/invoice/invoiceSpreadsheetTemplate';
+import { createInvoiceSpreadsheetTemplate, resolveStoredInvoiceRenderer } from '@/components/invoice/invoiceSpreadsheetTemplate';
 import { createDefaultUniversalConfig, INVOICE_DESIGN_SCHEMA_VERSION, resolveUniversalConfig } from '@/components/invoice/invoiceDesignSchema';
 import { idbGet, idbSet } from './idb';
 import {
@@ -275,9 +275,7 @@ export function migrate(state: Partial<AppState>): AppState {
         ...base.invoiceDesign,
         ...(state.invoiceDesign || {}),
         schemaVersion: state.invoiceDesign?.schemaVersion ?? INVOICE_DESIGN_SCHEMA_VERSION,
-        renderer:
-          state.invoiceDesign?.renderer
-          ?? (isCustomizedInvoiceSpreadsheet(state.invoiceDesign?.spreadsheet) ? 'spreadsheet' : 'universal'),
+        renderer: resolveStoredInvoiceRenderer(state.invoiceDesign),
         customField1: { ...base.invoiceDesign.customField1, ...(state.invoiceDesign?.customField1 || {}) },
         customField2: { ...base.invoiceDesign.customField2, ...(state.invoiceDesign?.customField2 || {}) },
         labels: { ...base.invoiceDesign.labels, ...(state.invoiceDesign?.labels || {}) },

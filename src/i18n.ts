@@ -9,7 +9,7 @@ const resources = {
       app: {
         name: 'Fatora ERP',
         tagline: 'Retail ERP System',
-        version: 'v1.0.13',
+        version: 'v1.0.14',
         poweredBy: 'Powered by Fatora ERP',
         branchCount: '{{count}} branches',
         singleBranch: '1 branch',
@@ -920,7 +920,7 @@ const resources = {
       app: {
         name: 'Fatora ERP',
         tagline: 'نظام إدارة المخازن والحسابات',
-        version: 'v1.0.13',
+        version: 'v1.0.14',
         poweredBy: 'مدعوم من فاتورة ERP',
         branchCount: '{{count}} فروع',
         singleBranch: 'فرع واحد',

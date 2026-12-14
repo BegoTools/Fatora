@@ -234,7 +234,7 @@ try {
     await idbSet('state:local', data, true);
   });
 
-  const openInvoiceDesigner = async (lang, theme, w = 1280, h = 800, role = 'owner') => {
+  const openInvoiceDesigner = async (lang, theme, w = 1280, h = 800, role = 'owner', expectGrid = false) => {
     await page.setViewport({ width: w, height: h });
     await page.goto(`${base}/e2e/recovery-harness.html`);
     await page.evaluate(({ l, th }) => {
@@ -257,7 +257,7 @@ try {
     }, lang === 'ar' ? 'تصميم الفواتير' : 'Invoice Designer');
     if (mode === 'after') {
       await page.waitForSelector('[data-testid="invoice-designer-workspace"]');
-      await page.waitForSelector('[data-testid="universal-invoice-document"]');
+      await page.waitForSelector(expectGrid ? '[data-testid="designer-compatibility-pane"]' : '[data-testid="universal-invoice-document"]');
     }
     await page.evaluate(() => document.fonts.ready);
     await new Promise(r => setTimeout(r, 300));
@@ -332,6 +332,8 @@ try {
     await page.waitForFunction(() => Boolean(document.querySelector('[data-testid="invoice-zone-after_summary"] img')));
 
     // Undo removes the uploaded image -> Redo restores it
+    // The image picker scrolls the toolbar behind the sticky app header.
+    await page.evaluate(() => window.scrollTo(0, 0));
     await page.click('[data-testid="designer-undo-btn"]');
     const imgAfterUndo = await page.evaluate(() => Boolean(document.querySelector('[data-testid="invoice-zone-after_summary"] img')));
     assert.equal(imgAfterUndo, false, 'T23: Undo should revert stamp image upload');
@@ -542,6 +544,71 @@ try {
     assert.equal(backupStored.version, 3, 'T24: Confirmed save after conversion increments to v3');
     assert.equal(backupStored.hasLegacyBackup, true, 'T24/P02: Raw legacy spreadsheet must be preserved in legacyBackup');
     assert.equal(backupStored.hasLogoExtracted, true, 'T24: Extracted Excel image preserved in Universal draft');
+
+    // Existing installations can have an inferred v1 grid, even for a stock workbook.
+    const seedGrid = async (custom) => page.evaluate(async resized => {
+      const { idbGet, idbSet } = await import('/src/db/idb.ts');
+      const { getDefaultInvoiceDesign } = await import('/src/db/index.ts');
+      const data = await idbGet('state:local', true);
+      const design = getDefaultInvoiceDesign();
+      design.renderer = 'spreadsheet';
+      if (resized) design.spreadsheet.columnWidths = [133, 161, 66, 151, 192];
+      data.invoiceDesign = JSON.parse(JSON.stringify(design, (_, v) =>
+        v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).reverse()) : v));
+      await idbSet('state:local', data, true);
+      return data.invoiceDesign.spreadsheet;
+    }, custom);
+    const readGridState = () => page.evaluate(async () => {
+      const { idbGet } = await import('/src/db/idb.ts');
+      const { invoiceDesign, salesInvoices, customers } = await idbGet('state:local', true);
+      return { invoiceDesign, saleTotal: salesInvoices[0].total, customerBalance: customers[0].balance };
+    });
+    await seedGrid(false);
+    await openInvoiceDesigner('ar', 'light');
+    assert.equal(await page.$('[data-testid="designer-upgrade-preview"]'), null);
+    assert.equal(await page.$eval('[data-testid="designer-save-btn"]', el => el.disabled), true);
+
+    const originalGrid = await seedGrid(true);
+    await openInvoiceDesigner('ar', 'light', 1920, 1080);
+    await page.waitForSelector('[data-testid="designer-upgrade-preview"]');
+    assert.equal(await page.$('[data-testid="designer-dirty-indicator"]'), null);
+    await page.screenshot({ path: path.join(shotsDir, 'designer-legacy-a4-ar.png') });
+    results.screenshots.push('designer-legacy-a4-ar.png');
+    await page.click('[data-testid="invoice-col-header-discount"]');
+    await page.click('[data-testid="inspector-col-visible-discount"]');
+    await page.waitForSelector('[data-testid="designer-dirty-indicator"]');
+    await page.click('[data-testid="designer-cancel-btn"]');
+    await page.waitForSelector('[data-testid="designer-upgrade-preview"]');
+    await page.click('[data-testid="designer-open-compat-mode-btn"]');
+    await page.waitForSelector('[data-testid="designer-compatibility-pane"]');
+    const beforeApply = await readGridState();
+    assert.equal(beforeApply.invoiceDesign.renderer, 'spreadsheet');
+    assert.equal(beforeApply.invoiceDesign.version, 1);
+    assert.deepEqual(beforeApply.invoiceDesign.spreadsheet, originalGrid);
+    assert.equal(beforeApply.invoiceDesign.legacyBackup, undefined);
+
+    await openInvoiceDesigner('en', 'dark');
+    await page.waitForSelector('[data-testid="designer-upgrade-preview"]');
+    await page.click('[data-testid="designer-save-btn"]');
+    await page.waitForSelector('[data-testid="designer-sync-status"]');
+    await openInvoiceDesigner('ar', 'light');
+    const afterApply = await readGridState();
+    assert.equal(afterApply.invoiceDesign.renderer, 'universal');
+    assert.equal(afterApply.invoiceDesign.version, 2);
+    assert.deepEqual(afterApply.invoiceDesign.legacyBackup.spreadsheet, originalGrid);
+    assert.deepEqual(afterApply.invoiceDesign.history[0].snapshot.spreadsheet, originalGrid);
+    assert.equal(afterApply.saleTotal, beforeApply.saleTotal);
+    assert.equal(afterApply.customerBalance, beforeApply.customerBalance);
+    assert.equal(await page.$('[data-testid="designer-upgrade-preview"]'), null);
+    await page.click('[data-testid="designer-open-compat-mode-btn"]');
+    await page.waitForSelector('[data-testid="designer-compatibility-pane"]');
+    await page.click('[data-testid="designer-save-btn"]');
+    await page.waitForSelector('[data-testid="designer-sync-status"]');
+    await openInvoiceDesigner('ar', 'light', 1280, 800, 'owner', true);
+    const restored = await readGridState();
+    assert.equal(restored.invoiceDesign.version, 3);
+    assert.deepEqual(restored.invoiceDesign.spreadsheet, originalGrid);
+    results.assertions.legacyGrid = { syncedDefault: true, previewWithoutWrites: true, confirmedA4: true, restoredGrid: true };
 
     // 4. Restricted Role Check (Cashier cannot see/open Invoice Designer on synced workstation)
     await page.evaluate(async () => {

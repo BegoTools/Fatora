@@ -59,11 +59,11 @@ import {
   restoreRevisionIntoDraft,
   type DesignerSamplePreset,
 } from './invoiceDesignSchema';
-import { type LegacyCompatibilityReport } from './invoiceDesignMigration';
+import { convertLegacySpreadsheetToUniversalDraft, type LegacyCompatibilityReport } from './invoiceDesignMigration';
 import { createInvoiceQrImage } from './invoiceQr';
 import { InvoiceUniversalDocument, type DesignerSelection } from './InvoiceUniversalDocument';
 import { InvoiceSpreadsheetDesigner } from './InvoiceSpreadsheetDesigner';
-import { isCustomizedInvoiceSpreadsheet, resolveInvoiceSpreadsheetTemplate } from './invoiceSpreadsheetTemplate';
+import { isCustomizedInvoiceSpreadsheet, isUnconfirmedLegacyGrid, resolveInvoiceSpreadsheetTemplate } from './invoiceSpreadsheetTemplate';
 import { buildInvoicePrintHtml, printInvoice } from './invoicePrint';
 import { InvoiceDesignerOutline } from './InvoiceDesignerOutline';
 import { InvoiceDesignerInspector } from './InvoiceDesignerInspector';
@@ -86,6 +86,25 @@ function canonicalDesign(d: InvoiceDesign): string {
   return JSON.stringify(comparable);
 }
 
+function createEditingHistory(design: InvoiceDesign, isRTL: boolean, previewLegacy = true) {
+  const sheet = design.spreadsheet;
+  // Preview inherited custom grids on A4 without changing the active print
+  // template. Pass the raw sheet so the backup includes every original cell.
+  const preview = previewLegacy && isUnconfirmedLegacyGrid(design)
+    && Array.isArray(sheet?.rowHeights) && Array.isArray(sheet.columnWidths)
+    && Array.isArray(sheet.cells) && sheet.cells.every(c => typeof c?.value === 'string')
+    ? convertLegacySpreadsheetToUniversalDraft(design, sheet, isRTL)
+    : null;
+  const present = preview?.draft ?? structuredClone(design);
+  return {
+    present,
+    initial: present,
+    report: preview?.report,
+    past: [] as InvoiceDesign[],
+    future: [] as InvoiceDesign[],
+  };
+}
+
 export function InvoiceDesignerWorkspace({ onDirtyChange }: InvoiceDesignerWorkspaceProps) {
   const { state, saveInvoiceDesign, readOnly, mandatoryUpdateLock } = useApp();
   const { isOwner, can } = useAuth();
@@ -95,21 +114,13 @@ export function InvoiceDesignerWorkspace({ onDirtyChange }: InvoiceDesignerWorks
   const uiIsRTL = typeof document !== 'undefined' ? document.documentElement.dir === 'rtl' : true;
 
   // Isolated atomic editing draft + Undo/Redo stacks (pure single state -> React 19 StrictMode safe)
-  const [historyState, setHistoryState] = useState<{
-    present: InvoiceDesign;
-    past: InvoiceDesign[];
-    future: InvoiceDesign[];
-  }>(() => ({
-    present: structuredClone(activeDesign),
-    past: [],
-    future: [],
-  }));
+  const [historyState, setHistoryState] = useState(() => createEditingHistory(activeDesign, uiIsRTL));
   const draft = historyState.present;
   const undoStack = historyState.past;
   const redoStack = historyState.future;
-  const resetHistory = useCallback((nextDesign: InvoiceDesign) => {
-    setHistoryState({ present: structuredClone(nextDesign), past: [], future: [] });
-  }, []);
+  const resetHistory = useCallback((nextDesign: InvoiceDesign, previewLegacy = true) => {
+    setHistoryState(createEditingHistory(nextDesign, uiIsRTL, previewLegacy));
+  }, [uiIsRTL]);
   const [selected, setSelected] = useState<DesignerSelection>({ kind: 'page' });
 
   // Preview toolbar state
@@ -145,8 +156,9 @@ export function InvoiceDesignerWorkspace({ onDirtyChange }: InvoiceDesignerWorks
 
   const previewIsRTL = previewLang === 'ar';
   const universal = useMemo(() => resolveUniversalConfig(draft), [draft]);
-  const isDirty = useMemo(() => canonicalDesign(draft) !== canonicalDesign(activeDesign), [draft, activeDesign]);
+  const isDirty = useMemo(() => canonicalDesign(draft) !== canonicalDesign(historyState.initial), [draft, historyState.initial]);
   const isCompatibilityMode = draft.renderer === 'spreadsheet';
+  const isUpgradePreview = Boolean(historyState.report) && !isCompatibilityMode;
   const hasCustomizedLegacySheet = useMemo(
     () => isCustomizedInvoiceSpreadsheet(draft.spreadsheet) || Boolean(draft.legacyBackup),
     [draft.spreadsheet, draft.legacyBackup],
@@ -222,6 +234,7 @@ export function InvoiceDesignerWorkspace({ onDirtyChange }: InvoiceDesignerWorks
       const next = updater(prev.present);
       if (canonicalDesign(next) === canonicalDesign(prev.present)) return prev;
       return {
+        ...prev,
         past: [...prev.past.slice(-(MAX_UNDO_STACK - 1)), structuredClone(prev.present)],
         present: next,
         future: [],
@@ -251,6 +264,7 @@ export function InvoiceDesignerWorkspace({ onDirtyChange }: InvoiceDesignerWorks
       if (prev.past.length === 0) return prev;
       const previous = prev.past[prev.past.length - 1];
       return {
+        ...prev,
         past: prev.past.slice(0, -1),
         present: previous,
         future: [...prev.future.slice(-(MAX_UNDO_STACK - 1)), structuredClone(prev.present)],
@@ -263,6 +277,7 @@ export function InvoiceDesignerWorkspace({ onDirtyChange }: InvoiceDesignerWorks
       if (prev.future.length === 0) return prev;
       const next = prev.future[prev.future.length - 1];
       return {
+        ...prev,
         past: [...prev.past.slice(-(MAX_UNDO_STACK - 1)), structuredClone(prev.present)],
         present: next,
         future: prev.future.slice(0, -1),
@@ -271,7 +286,7 @@ export function InvoiceDesignerWorkspace({ onDirtyChange }: InvoiceDesignerWorks
   }, []);
 
   const handleDiscard = () => {
-    resetHistory(activeDesign);
+    resetHistory(activeDesign, Boolean(historyState.report));
     setSaveFailed(null);
     setIncomingConflictDesign(null);
     setSelected({ kind: 'page' });
@@ -280,7 +295,7 @@ export function InvoiceDesignerWorkspace({ onDirtyChange }: InvoiceDesignerWorks
 
   // Confirmed durable save (P02 fix)
   const handleConfirmSave = useCallback(async () => {
-    if (saving) return;
+    if (saving || (!isDirty && !isUpgradePreview)) return;
     if (!canEditDesign) {
       toast.error(uiIsRTL ? 'ليس لديك صلاحية تعديل تصميم الفاتورة حاليًا.' : 'You do not have permission to edit invoice design.');
       return;
@@ -336,7 +351,7 @@ export function InvoiceDesignerWorkspace({ onDirtyChange }: InvoiceDesignerWorks
     } finally {
       setSaving(false);
     }
-  }, [activeDesign.version, canEditDesign, draft, resetHistory, saveInvoiceDesign, saving, uiIsRTL]);
+  }, [activeDesign.version, canEditDesign, draft, isDirty, isUpgradePreview, resetHistory, saveInvoiceDesign, saving, uiIsRTL]);
 
   // Outline & Inspector click actions (ZERO drag-and-drop)
   const handleMoveSection = useCallback((sectionId: InvoiceSectionId, direction: -1 | 1) => {
@@ -860,12 +875,14 @@ export function InvoiceDesignerWorkspace({ onDirtyChange }: InvoiceDesignerWorks
             type="button"
             size="sm"
             data-testid="designer-save-btn"
-            disabled={!canEditDesign || saving || !isDirty}
+            disabled={!canEditDesign || saving || (!isDirty && !isUpgradePreview)}
             onClick={() => void handleConfirmSave()}
             className="h-8 px-3.5 text-xs font-semibold"
           >
             {saving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
-            <span>{saving ? (uiIsRTL ? 'جارٍ التأكيد…' : 'Saving…') : (uiIsRTL ? 'حفظ القالب' : 'Save Template')}</span>
+            <span>{saving ? (uiIsRTL ? 'جارٍ التأكيد…' : 'Saving…')
+              : isUpgradePreview ? (uiIsRTL ? 'اعتماد قالب A4' : 'Use A4 Template')
+              : (uiIsRTL ? 'حفظ القالب' : 'Save Template')}</span>
           </Button>
         </div>
       </div>
@@ -877,7 +894,11 @@ export function InvoiceDesignerWorkspace({ onDirtyChange }: InvoiceDesignerWorks
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-mono font-semibold text-primary">v{activeDesign.version || 1}</span>
             <span className="text-muted-foreground">·</span>
-            {isDirty ? (
+            {isUpgradePreview && !isDirty ? (
+              <span data-testid="designer-upgrade-preview" className="font-semibold text-primary">
+                {uiIsRTL ? 'معاينة A4' : 'A4 preview'}
+              </span>
+            ) : isDirty ? (
               <span data-testid="designer-dirty-indicator" className="inline-flex items-center gap-1 font-semibold text-amber-700 dark:text-amber-300">
                 <span className="w-2 h-2 rounded-full bg-amber-500" />
                 {uiIsRTL ? 'مسودة غير محفوظة (القالب النشط لم يتغير بعد)' : 'Unsaved draft (active template unchanged)'}
@@ -923,7 +944,13 @@ export function InvoiceDesignerWorkspace({ onDirtyChange }: InvoiceDesignerWorks
               <button
                 type="button"
                 data-testid="designer-open-compat-mode-btn"
-                onClick={() => mutateDraft(prev => ({ ...prev, renderer: 'spreadsheet' }))}
+                onClick={() => {
+                  if (isUpgradePreview && !isDirty) {
+                    resetHistory(activeDesign, false);
+                  } else {
+                    mutateDraft(prev => ({ ...prev, renderer: 'spreadsheet' }));
+                  }
+                }}
                 className="text-muted-foreground hover:text-foreground font-medium inline-flex items-center gap-1"
               >
                 <FileSpreadsheet size={12} />
@@ -932,6 +959,21 @@ export function InvoiceDesignerWorkspace({ onDirtyChange }: InvoiceDesignerWorks
             ) : null}
           </div>
         </div>
+
+        {isUpgradePreview && historyState.report && (
+          <div className="rounded-lg border border-border bg-card px-3 py-2 text-xs flex flex-wrap items-center gap-2">
+            <span>{uiIsRTL
+              ? 'الطباعة مستمرة بالقالب الجدولي حتى تعتمد A4. قد يختلف تنسيق الخلايا وبعض النصوص، وسنحتفظ بالأصل للرجوع إليه.'
+              : 'Printing keeps your saved grid until you apply A4. Cell layout and some text may differ. The original will be kept.'}</span>
+            <details>
+              <summary className="cursor-pointer font-semibold text-primary">{uiIsRTL ? 'تفاصيل التحويل' : 'Conversion details'}</summary>
+              <ul className="list-disc ps-4 mt-2 space-y-1">
+                {[...historyState.report.mappedItems, ...historyState.report.unmappedItems, ...historyState.report.warnings]
+                  .map(item => <li key={item}>{item}</li>)}
+              </ul>
+            </details>
+          </div>
+        )}
 
         {/* Durable local save failure retry bar (P02) */}
         {saveFailed && (
@@ -1167,6 +1209,7 @@ export function InvoiceDesignerWorkspace({ onDirtyChange }: InvoiceDesignerWorks
               version: prev.version,
               history: prev.history,
               logoAssets: prev.logoAssets,
+              spreadsheet: prev.spreadsheet,
               legacyBackup: prev.legacyBackup,
             }));
             setSelected({ kind: 'page' });

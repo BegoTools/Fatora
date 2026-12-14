@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { appReducer, type AppContextState } from '@/context/appReducer';
 import { getDefaultInvoiceDesign, getDefaultState, migrate } from '@/db';
 import { createPhase00CompanyState } from '@/test-utils/phase00BaselineHarness';
-import { createInvoiceSpreadsheetTemplate } from './invoiceSpreadsheetTemplate';
+import { createInvoiceSpreadsheetTemplate, resolveInvoiceSpreadsheetTemplate } from './invoiceSpreadsheetTemplate';
 import {
   buildUnifiedInvoiceModel,
   hashLogoAsset,
@@ -533,5 +533,59 @@ describe('Phase 07.1 — Unified Invoice Model, P01 Anti-Double-Deduction & Snap
     });
     expect(customizedLegacy.invoiceDesign.renderer).toBe('spreadsheet');
     expect(resolveInvoiceRenderer(customizedLegacy.invoiceDesign)).toBe('spreadsheet');
+  });
+
+  it('recognizes synced defaults even after a previous migration persisted grid mode', () => {
+    const design = getDefaultInvoiceDesign();
+    // A jsonb round trip reorders object keys at every level, including cell styles.
+    const spreadsheet = JSON.parse(JSON.stringify(design.spreadsheet, (_, value) =>
+      value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(Object.entries(value).reverse())
+        : value));
+    for (const renderer of [undefined, 'spreadsheet'] as const) {
+      const original = { ...design, spreadsheet, renderer };
+      const migrated = migrate({ invoiceDesign: original });
+      expect(migrated.invoiceDesign.renderer).toBe('universal');
+      expect(migrate(migrated).invoiceDesign).toEqual(migrated.invoiceDesign);
+      expect(original.renderer).toBe(renderer);
+      expect(migrated.invoiceDesign.spreadsheet).toEqual(spreadsheet);
+      const model = buildUnifiedInvoiceModel(makeReferenceState(), makeReferenceSale(), 'sale', { mode: 'original', isRTL: true });
+      expect(buildInvoicePrintHtml(model, migrated.company, migrated.invoiceDesign, 'sale', true)).toContain('class="invoice-page"');
+    }
+  });
+
+  it('preserves explicit grid saves, imports, custom dimensions and sharing settings', () => {
+    const grid = { ...getDefaultInvoiceDesign(), renderer: 'spreadsheet' as const };
+    const sheet = createInvoiceSpreadsheetTemplate();
+    const resized = { ...sheet, columnWidths: [133, 161, 66, 151, 192] };
+    for (const invoiceDesign of [
+      { ...grid, version: 2 },
+      { ...grid, updatedAt: '2026-12-14T00:00:00Z' },
+      { ...grid, legacyBackup: { renderer: 'spreadsheet' as const, reason: 'imported', capturedAt: '', spreadsheet: sheet } },
+      { ...grid, sharePostedSales: true },
+      { ...grid, spreadsheet: resized },
+      { ...grid, renderer: undefined, spreadsheet: resized },
+    ]) {
+      const migrated = migrate({ invoiceDesign });
+      expect(migrated.invoiceDesign.renderer).toBe('spreadsheet');
+      expect(migrated.invoiceDesign.spreadsheet).toEqual(invoiceDesign.spreadsheet);
+      expect(migrate(migrated).invoiceDesign.renderer).toBe('spreadsheet');
+    }
+    expect(migrate({ invoiceDesign: { ...grid, renderer: 'universal', spreadsheet: resized } }).invoiceDesign.renderer).toBe('universal');
+  });
+
+  it('keeps a customized 33-row grid with the old phone footer intact on load and preview', () => {
+    const spreadsheet = {
+      columnWidths: [116, 118, 34, 122, 122],
+      rowHeights: Array(33).fill(24),
+      cells: [
+        { id: '2:4', row: 2, column: 4, value: '{{company.logo}}' },
+        { id: '7:1', row: 7, column: 1, value: 'Custom store heading' },
+        { id: '32:2', row: 32, column: 2, value: '{{company.phone}}' },
+      ],
+    };
+    const { invoiceDesign } = migrate({ invoiceDesign: { ...getDefaultInvoiceDesign(), renderer: undefined, spreadsheet } });
+    expect(invoiceDesign.renderer).toBe('spreadsheet');
+    expect(resolveInvoiceSpreadsheetTemplate(invoiceDesign.spreadsheet)).toEqual(spreadsheet);
   });
 });
