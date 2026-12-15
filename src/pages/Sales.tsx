@@ -1,3 +1,4 @@
+import { displayLocale } from '@/lib/displayLocale';
 import { useState, useMemo, useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Printer } from 'lucide-react';
@@ -1243,7 +1244,7 @@ export function Sales() {
     });
   };
 
-  const formatCurrency = (val: number) => `${val.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
+  const formatCurrency = (val: number) => `${val.toLocaleString(displayLocale(isRTL), { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
 
   return (
     <>

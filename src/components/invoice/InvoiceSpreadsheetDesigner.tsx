@@ -1,3 +1,4 @@
+import { displayLocale } from '@/lib/displayLocale';
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type PointerEvent } from 'react';
 import { AlignCenter, AlignLeft, AlignRight, Bold, ClipboardPaste, Copy, Italic, Merge, Minus, Plus, QrCode, Redo2, RotateCcw, Scissors, TableCellsMerge, Trash2, Type, Undo2, Upload } from 'lucide-react';
 import { toast } from 'sonner';
@@ -13,7 +14,7 @@ type Selection = { startRow: number; startColumn: number; endRow: number; endCol
 type PendingTemplateImport = { source: 'Excel' | 'PDF' | 'Vision'; name: string; layout: InvoiceSpreadsheetLayout };
 type CopiedCell = Pick<InvoiceSheetCell, 'value' | 'imageData' | 'imageAlt' | 'qrValue' | 'style' | 'rowSpan' | 'columnSpan'> & { rowOffset: number; columnOffset: number };
 const normalise = (selection: Selection) => ({ startRow: Math.min(selection.startRow, selection.endRow), endRow: Math.max(selection.startRow, selection.endRow), startColumn: Math.min(selection.startColumn, selection.endColumn), endColumn: Math.max(selection.startColumn, selection.endColumn) });
-const sampleValues: Record<string, string> = { '{{company.name}}': 'اسم الشركة', '{{company.logo}}': 'Logo', '{{company.phone}}': '01000000000', '{{company.email}}': 'email@example.com', '{{company.address}}': 'عنوان الشركة', '{{company.taxId}}': '123-456-789', '{{invoice.number}}': 'INV-00001', '{{invoice.dateTime}}': new Date().toLocaleString('ar-EG'), '{{customer.name}}': 'اسم العميل', '{{owner.name1}}': 'اسم المالك الأول', '{{owner.name2}}': 'اسم المالك الثاني', '{{seller.name}}': 'البائع', '{{management.name}}': 'الإدارة', '{{invoice.subtotal}}': '1,096.49 ج.م', '{{invoice.discount}}': '0.00 ج.م', '{{invoice.tax}}': '153.51 ج.م', '{{invoice.total}}': '1,250.00 ج.م', '{{invoice.adjustments}}': '0.00 ج.م', '{{customer.balance}}': '150.00 ج.م', '{{invoice.paid}}': '500.00 ج.م', '{{invoice.net}}': '900.00 ج.م', ...Object.fromEntries(Array.from({ length: 15 }, (_, i) => [[`{{item.${i}.code}}`, i < 2 ? `P-${1001 + i}` : ''], [`{{item.${i}.name}}`, i < 2 ? `صنف ${i + 1}` : ''], [`{{item.${i}.qty}}`, i < 2 ? '5' : ''], [`{{item.${i}.price}}`, i < 2 ? '50.00 ج.م' : ''], [`{{item.${i}.discount}}`, i < 2 ? '0.00 ج.م' : ''], [`{{item.${i}.total}}`, i < 2 ? '250.00 ج.م' : '']]).flat()) };
+const sampleValues: Record<string, string> = { '{{company.name}}': 'اسم الشركة', '{{company.logo}}': 'Logo', '{{company.phone}}': '01000000000', '{{company.email}}': 'email@example.com', '{{company.address}}': 'عنوان الشركة', '{{company.taxId}}': '123-456-789', '{{invoice.number}}': 'INV-00001', '{{invoice.dateTime}}': new Date().toLocaleString(displayLocale(true)), '{{customer.name}}': 'اسم العميل', '{{owner.name1}}': 'اسم المالك الأول', '{{owner.name2}}': 'اسم المالك الثاني', '{{seller.name}}': 'البائع', '{{management.name}}': 'الإدارة', '{{invoice.subtotal}}': '1,096.49 ج.م', '{{invoice.discount}}': '0.00 ج.م', '{{invoice.tax}}': '153.51 ج.م', '{{invoice.total}}': '1,250.00 ج.م', '{{invoice.adjustments}}': '0.00 ج.م', '{{customer.balance}}': '150.00 ج.م', '{{invoice.paid}}': '500.00 ج.م', '{{invoice.net}}': '900.00 ج.م', ...Object.fromEntries(Array.from({ length: 15 }, (_, i) => [[`{{item.${i}.code}}`, i < 2 ? `P-${1001 + i}` : ''], [`{{item.${i}.name}}`, i < 2 ? `صنف ${i + 1}` : ''], [`{{item.${i}.qty}}`, i < 2 ? '5' : ''], [`{{item.${i}.price}}`, i < 2 ? '50.00 ج.م' : ''], [`{{item.${i}.discount}}`, i < 2 ? '0.00 ج.م' : ''], [`{{item.${i}.total}}`, i < 2 ? '250.00 ج.م' : '']]).flat()) };
 const tokens = Object.keys(sampleValues);
 const MAX_EXCEL_TEMPLATE_BYTES = 10 * 1024 * 1024;
 const MAX_PDF_TEMPLATE_BYTES = 15 * 1024 * 1024;
@@ -532,7 +533,7 @@ export function InvoiceSpreadsheetPreview({ sheet, invoice, company, design, isR
     '{{company.address}}': company.address || '—',
     '{{company.taxId}}': company.taxId || '—',
     '{{invoice.number}}': invoice.invoiceNumber,
-    '{{invoice.dateTime}}': invoice.businessDate ? invoice.businessDate + ' ' + new Date(invoice.createdAt).toLocaleTimeString(isRTL ? 'ar-EG' : 'en-US') : new Date(invoice.createdAt).toLocaleString(isRTL ? 'ar-EG' : 'en-US'),
+    '{{invoice.dateTime}}': invoice.businessDate ? invoice.businessDate + ' ' + new Date(invoice.createdAt).toLocaleTimeString(displayLocale(isRTL)) : new Date(invoice.createdAt).toLocaleString(displayLocale(isRTL)),
     '{{customer.name}}': invoice.partyName || '—',
     '{{owner.name1}}': invoice.ownerName1 || '',
     '{{owner.name2}}': invoice.ownerName2 || '',

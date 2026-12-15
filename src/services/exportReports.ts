@@ -1,3 +1,4 @@
+import { displayLocale } from '@/lib/displayLocale';
 import { getDocumentDate } from './reporting';
 // ============================================================
 // Fatora ERP — تصدير التقارير إلى Excel
@@ -98,7 +99,7 @@ export function exportCustomerDebtsReport(
               i.createdAt > last ? i.createdAt : last,
               custInvoices[0].createdAt,
             ),
-          ).toLocaleDateString('ar-EG')
+          ).toLocaleDateString(displayLocale(true))
         : '-',
     };
   });
@@ -171,7 +172,7 @@ export function exportCustomerStatement(
     name: 'كشف الحساب',
     rows: rows.map((row, index) => ({
       '#': index + 1,
-      'التاريخ': new Date(row.date).toLocaleDateString('ar-EG'),
+      'التاريخ': new Date(row.date).toLocaleDateString(displayLocale(true)),
       'النوع': row.type,
       'المرجع': row.reference,
       [`مدين (${currencySymbol})`]: row.debit || '',

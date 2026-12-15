@@ -38,20 +38,25 @@ export function LicenseProvider({ children }: { children: React.ReactNode }) {
   const [info, setInfo] = useState<LicenseInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const openRecordedRef = useRef(false);
+  const revision = useRef(0);
 
   const refresh = useCallback(async () => {
+    const request = ++revision.current;
     const current = await getLicenseInfo({ teamId, syncedTeamLicenseKey });
-    setInfo(current);
+    if (request === revision.current) {
+      setInfo(current);
+      setLoading(false);
+    }
   }, [syncedTeamLicenseKey, teamId]);
 
   useEffect(() => {
     let mounted = true;
-    (async () => {
+    const check = async () => {
+      const request = ++revision.current;
       const current = await getLicenseInfo({ teamId, syncedTeamLicenseKey });
-      if (mounted) {
-        setInfo(current);
-        setLoading(false);
-      }
+      if (!mounted || request !== revision.current) return;
+      setInfo(current);
+      setLoading(false);
 
       // Sync cloud license status & telemetry (app open / location / team key propagation)
       const recordOpen = !openRecordedRef.current;
@@ -60,36 +65,44 @@ export function LicenseProvider({ children }: { children: React.ReactNode }) {
         teamId,
         syncedTeamLicenseKey,
         recordOpen,
+        current,
       }).catch(() => ({ changed: false }));
 
-      if (mounted && syncResult.changed) {
+      if (mounted && request === revision.current && syncResult.changed) {
         const updated = await getLicenseInfo({ teamId, syncedTeamLicenseKey });
-        if (mounted) {
+        if (mounted && request === revision.current) {
           setInfo(updated);
           if (updated.status === 'active' && updated.scope === 'team' && updated.licenseKey && updated.licenseKey !== syncedTeamLicenseKey) {
             dispatch({ type: 'SET_TEAM_LICENSE_KEY', payload: updated.licenseKey });
           }
         }
       }
-    })();
-
-    const interval = window.setInterval(() => {
-      void syncLicenseHeartbeat({ teamId, syncedTeamLicenseKey, recordOpen: false }).then(async (res) => {
-        if (res.changed && mounted) {
-          setInfo(await getLicenseInfo({ teamId, syncedTeamLicenseKey }));
-        }
-      });
-    }, 30 * 60 * 1000);
+    };
+    void check();
+    const interval = window.setInterval(check, 30 * 60 * 1000);
+    window.addEventListener('online', check);
 
     return () => {
       mounted = false;
       window.clearInterval(interval);
+      window.removeEventListener('online', check);
     };
   }, [dispatch, syncedTeamLicenseKey, teamId]);
+
+  useEffect(() => {
+    if (info?.status !== 'trial' || !info.trialEndsAt) return;
+    const remaining = Date.parse(info.trialEndsAt) - Date.now() - (info.trialClockOffset || 0);
+    const timer = window.setTimeout(() => {
+      setInfo(previous => previous === info ? { ...info, status: 'expired', isReadOnly: true } : previous);
+    }, Math.max(0, remaining));
+    return () => window.clearTimeout(timer);
+  }, [info]);
 
   const activate = useCallback(async (key: string) => {
     const result = await activateLicense(key, { teamId });
     if (result.ok) {
+      revision.current++;
+      setLoading(false);
       if (result.info.scope === 'team' && result.info.licenseKey) {
         dispatch({ type: 'SET_TEAM_LICENSE_KEY', payload: result.info.licenseKey });
       }

@@ -1,3 +1,4 @@
+import { displayLocale } from '@/lib/displayLocale';
 import { useState, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
@@ -88,7 +89,7 @@ export function Purchases() {
     name: '', nameAr: '', phone: '', email: '', address: '', balance: 0, isActive: true,
   });
 
-  const formatCurrency = (val: number) => `${round2(val || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
+  const formatCurrency = (val: number) => `${round2(val || 0).toLocaleString(displayLocale(isRTL), { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
 
   const filteredInvoices = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();

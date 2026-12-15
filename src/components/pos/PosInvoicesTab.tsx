@@ -63,6 +63,13 @@ export function PosInvoicesTab({
         </div>
       </div>
 
+      {totalCount > 0 && (
+        <p className="text-sm text-muted-foreground">
+          {isRTL
+            ? 'التعديل متاح للمسودات فقط. لا يمكن حذف الفاتورة المرحّلة أو تعديلها. للتصحيح استخدم المرتجعات أو الاستبدال.'
+            : 'Only drafts can be edited. Posted invoices cannot be changed or deleted. Use Returns or Exchange to correct a posted sale.'}
+        </p>
+      )}
       {totalCount === 0 ? (
         <StateFeedback
           state={searchQuery.trim() ? 'no-results' : 'empty'}

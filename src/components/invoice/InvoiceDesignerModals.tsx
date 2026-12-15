@@ -6,6 +6,7 @@
 // 3) استيراد Excel/PDF ومعاينة التوافق والترقية على مسودة منفصلة
 // ============================================================
 
+import { displayLocale } from '@/lib/displayLocale';
 import { type ChangeEvent, useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -218,7 +219,7 @@ export function RevisionHistoryModal({
                         </span>
                       </div>
                       <p className="text-[11px] text-muted-foreground mt-1">
-                        {new Date(rev.savedAt).toLocaleString(isRTL ? 'ar-EG' : 'en-US')}
+                        {new Date(rev.savedAt).toLocaleString(displayLocale(isRTL))}
                       </p>
                       {rev.savedBy && (
                         <p className="text-[10.5px] text-foreground truncate mt-0.5">{rev.savedBy}</p>
@@ -594,7 +595,10 @@ export function ImportCompatibilityModal({
 
                   <div className="rounded-xl border border-border bg-surface-container p-3 max-h-[38vh] overflow-auto">
                     {previewTab === 'grid' ? (
-                      <div className="bg-white rounded-lg overflow-auto inline-block min-w-full">
+                      <div className="relative bg-white rounded-lg overflow-auto inline-block min-w-full">
+                        <span className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center -rotate-12 text-3xl font-bold text-black/20">
+                          {sampleInvoice.sampleWatermark}
+                        </span>
                         <InvoiceSpreadsheetPreview
                           sheet={staged.layout}
                           invoice={sampleInvoice}

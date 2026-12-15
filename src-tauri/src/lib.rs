@@ -222,6 +222,67 @@ fn force_close_window(window: tauri::WebviewWindow) -> Result<(), String> {
     window.destroy().map_err(|e| e.to_string())
 }
 
+// A dead WebView2 process cannot render React's error boundary or handle
+// onCloseRequested. Offer native recovery only after a confirmed process exit.
+#[cfg(target_os = "windows")]
+fn install_webview_recovery(app: &tauri::App) -> tauri::Result<()> {
+    use std::cell::Cell;
+    use tauri::Manager;
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    use webview2_com::{
+        Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_PROCESS_FAILED_KIND,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+        },
+        ProcessFailedEventHandler,
+    };
+
+    let Some(window) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    let handle = app.handle().clone();
+    window.with_webview(move |webview| unsafe {
+        let Ok(core) = webview.controller().CoreWebView2() else {
+            return;
+        };
+        let prompted = Cell::new(false);
+        let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+            args.ProcessFailedKind(&mut kind)?;
+            if !matches!(
+                kind,
+                COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+                    | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+            ) || prompted.replace(true)
+            {
+                return Ok(());
+            }
+            let recovery = handle.clone();
+            handle.dialog()
+                .message("توقف محرك العرض في فاتورة. بعد إعادة التشغيل، راجع آخر عملية قبل تسجيلها مرة أخرى.\n\nThe display process stopped. Check your last transaction before entering it again.")
+                .title("Fatora ERP")
+                .kind(MessageDialogKind::Error)
+                .buttons(MessageDialogButtons::OkCancelCustom(
+                    "إعادة التشغيل / Restart".into(), "إغلاق / Close".into(),
+                ))
+                .show(move |restart| {
+                    if restart {
+                        recovery.request_restart();
+                    } else {
+                        recovery.exit(0);
+                    }
+                });
+            Ok(())
+        }));
+        let mut token = 0;
+        if let Err(error) = core.add_ProcessFailed(&handler, &mut token) {
+            log::warn!("WebView2 recovery unavailable: {error}");
+        }
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -240,6 +301,10 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
+            #[cfg(target_os = "windows")]
+            if let Err(error) = install_webview_recovery(app) {
+                log::warn!("WebView2 recovery unavailable: {error}");
+            }
             #[cfg(desktop)]
             app.handle()
                 .plugin(tauri_plugin_updater::Builder::new().build())?;

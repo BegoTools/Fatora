@@ -1,3 +1,4 @@
+import { displayLocale } from '@/lib/displayLocale';
 import { useTranslation } from 'react-i18next';
 import {
   ShoppingCart,
@@ -177,7 +178,7 @@ export function PosCartPanel({
                 onClick={() => onResumeSuspended(suspended)}
                 className="flex w-full items-center justify-between rounded-[8px] border border-border bg-card px-2.5 py-1.5 text-xs hover:bg-surface-container-low transition-colors"
               >
-                <span className="font-mono tabular-nums">{new Date(suspended.savedAt).toLocaleTimeString()}</span>
+                <span className="font-mono tabular-nums">{new Date(suspended.savedAt).toLocaleTimeString(displayLocale(isRTL))}</span>
                 <span className="font-medium text-primary">
                   {suspended.lines.length} {isRTL ? 'أصناف — استئناف' : 'items — Resume'}
                 </span>

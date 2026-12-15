@@ -1,5 +1,6 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
+import { issueTeamTrial } from "./trial.ts";
 
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -749,10 +750,25 @@ Deno.serve(async (req: Request) => {
   }
 
   // ── Customer App Routes: activate & heartbeat ───────────────────────────
-  const geo = await resolveGeo(req);
   const caller = await resolveOptionalCallerUser(req, serviceClient);
   const deviceFp = cleanText(body.deviceFingerprint, 128);
   const teamId = cleanText(body.teamId, 64);
+  if (action === "trial") {
+    if (!caller.userId || !isUuid(teamId)) return jsonResponse({ ok: false }, 403);
+    const member = await serviceClient.from("team_members").select("id")
+      .eq("team_id", teamId).eq("user_id", caller.userId).eq("status", "active").maybeSingle();
+    if (member.error) return jsonResponse({ ok: false }, 503);
+    if (!member.data) return jsonResponse({ ok: false }, 403);
+    const team = await serviceClient.from("teams").select("created_at").eq("id", teamId).single();
+    if (team.error || !team.data?.created_at) return jsonResponse({ ok: false }, 503);
+    try {
+      const result = await issueTeamTrial(teamId, team.data.created_at, Deno.env.get("TRIAL_PRIVATE_KEY"));
+      return jsonResponse({ ok: true, ...result });
+    } catch {
+      return jsonResponse({ ok: false }, 503);
+    }
+  }
+  const geo = await resolveGeo(req);
   const hostname = cleanText(body.hostname, 128);
   const osInfo = cleanText(body.osInfo, 128);
   const appVersion = cleanText(body.appVersion, 64);

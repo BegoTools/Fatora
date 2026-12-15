@@ -1,3 +1,4 @@
+import { displayLocale } from '@/lib/displayLocale';
 import { useTranslation } from 'react-i18next';
 import { Cloud, CheckCircle2, RefreshCw } from 'lucide-react';
 import { useSync } from '@/context/SyncContext';
@@ -100,7 +101,7 @@ export function CloudSyncSettings() {
                       label={isRTL ? 'تمت المزامنة' : 'Synced'}
                     />
                     <bdi dir="ltr" className="bidi-isolate font-mono">
-                      {new Date(lastSyncTime).toLocaleString()}
+                      {new Date(lastSyncTime).toLocaleString(displayLocale(isRTL))}
                     </bdi>
                   </>
                 ) : (

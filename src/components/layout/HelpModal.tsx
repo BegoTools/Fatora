@@ -30,8 +30,8 @@ export function HelpModal({ open, isRTL, administrator, onClose }: HelpModalProp
           </h2>
           <p className="text-sm text-on-surface-variant leading-relaxed">
             {isRTL
-              ? 'الفاتورة الجديدة تُحفظ كمسودة. من قائمة فواتير المبيعات اختر اعتماد ثم ترحيل لتسجيل أثرها في المخزون والخزينة وكشف العميل والتقارير.'
-              : 'New invoices are drafts. In Sales invoices, choose Approve then Post to record their effect on inventory, treasury, customer balances and reports.'}
+              ? 'يمكنك تعديل مسودة الفاتورة قبل اعتمادها. عند الترحيل تُسجّل حركة المخزون والخزينة وحساب العميل، لذلك لا يمكن تعديل الفاتورة المرحّلة أو حذفها. للتصحيح افتح المرتجعات أو الاستبدال واختر الفاتورة الأصلية.'
+              : 'Edit a draft before approval. Posting records inventory, treasury and customer movements, so posted invoices cannot be edited or deleted. To make a correction, select the original invoice in Returns or Exchange.'}
           </p>
           <p className="text-sm text-on-surface-variant leading-relaxed">
             {isRTL

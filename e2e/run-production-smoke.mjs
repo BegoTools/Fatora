@@ -91,6 +91,13 @@ async function run() {
   try {
     await waitForPreview(baseUrl, preview);
     await assertPublishedModuleChunks(baseUrl);
+    for (const file of ['favicon.ico', 'favicon.png']) {
+      const response = await fetch(assetUrl(baseUrl, file));
+      const expected = await readFile(path.join(root, 'public', file));
+      if (!response.ok || !expected.equals(Buffer.from(await response.arrayBuffer()))) {
+        fail(`${file} is missing or does not match the bundled icon.`);
+      }
+    }
 
     const executablePath = await findBrowserExecutable();
     const browser = await puppeteer.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });

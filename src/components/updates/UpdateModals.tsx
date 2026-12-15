@@ -1,3 +1,4 @@
+import { displayLocale } from '@/lib/displayLocale';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, CheckCircle2, Download, LifeBuoy, RefreshCw, ShieldAlert, X } from 'lucide-react';
 import type { ModuleId } from '@/types';
@@ -58,7 +59,7 @@ export function UpdateModals({ currentModule }: { currentModule: ModuleId }) {
 
   const formattedDeadline =
     policy && (policy.kind === 'update_available' || policy.kind === 'mandatory_enforced') && policy.deadlineUtc
-      ? new Date(policy.deadlineUtc).toLocaleString(isRTL ? 'ar-EG' : 'en-US')
+      ? new Date(policy.deadlineUtc).toLocaleString(displayLocale(isRTL))
       : null;
 
   const showRecoveryBanner =

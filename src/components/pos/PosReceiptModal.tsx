@@ -1,3 +1,4 @@
+import { displayLocale } from '@/lib/displayLocale';
 import { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Printer } from 'lucide-react';
@@ -70,8 +71,8 @@ export function PosReceiptModal({
             <span className="text-muted-foreground">{t('common.date')}</span>
             <bdi dir="ltr" className="font-mono text-xs tabular-nums">
               {invoice.businessDate
-                ? `${invoice.businessDate} ${new Date(invoice.createdAt).toLocaleTimeString()}`
-                : new Date(invoice.createdAt).toLocaleString()}
+                ? `${invoice.businessDate} ${new Date(invoice.createdAt).toLocaleTimeString(displayLocale(isRTL))}`
+                : new Date(invoice.createdAt).toLocaleString(displayLocale(isRTL))}
             </bdi>
           </div>
           <div className="flex justify-between gap-2">

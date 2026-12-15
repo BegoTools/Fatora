@@ -1,15 +1,15 @@
 {
-  "version": "1.0.14",
+  "version": "1.0.15",
   "channel": "stable",
   "update_type": "normal",
   "min_compatible_version": "",
   "deadline_utc": "",
-  "title_ar": "فتح مصمم الفواتير بقالب A4",
-  "title_en": "Open the invoice designer in A4",
-  "features_ar": "معاينة القوالب القديمة المخصصة على ورقة A4 قبل اعتمادها | الاحتفاظ بالقالب الجدولي الأصلي للرجوع إليه",
-  "features_en": "Preview older custom layouts on A4 before applying them | Keep the original grid for later use",
-  "fixes_ar": "إصلاح ظهور الجدول القديم للقالب الافتراضي بعد المزامنة | احترام اختيار وضع التوافق المحفوظ يدويًا",
-  "fixes_en": "Fix the default template reverting to the legacy grid after sync | Respect explicitly saved compatibility mode",
+  "title_ar": "تحسين طباعة الفواتير واستقرار التشغيل",
+  "title_en": "Invoice printing and startup reliability",
+  "features_ar": "خيار إعادة تشغيل فاتورة عند توقف محرك العرض في ويندوز | أرقام متسلسلة لتحويلات الخزينة تظهر في اليومية | فترة تجربة موحّدة لكل أجهزة الشركة لمدة 14 يومًا من تاريخ إنشائها، وبعدها تتطلب الكتابة ترخيصًا ساريًا",
+  "features_en": "Restart Fatora if the Windows display process exits unexpectedly | Sequential treasury transfer references in the journal | One 14-day trial per company from its creation date across all devices. Editing afterwards requires an active license.",
+  "fixes_ar": "إصلاح تعلّق معاينة الطباعة خلف الفاتورة وانفصال التذييل على ورقة إضافية | تمييز نماذج المعاينة وحذف بيانات الشركة الوهمية | توحيد الأرقام في الواجهة العربية وتصحيح رسائل الرواتب | الحفاظ على رقم التشغيلة عند استيراد الجرد من Excel وتوضيح تصحيح الفواتير المرحّلة",
+  "fixes_en": "Keep print previews accessible above invoices and fit footers on A4 | Label sample invoices and remove fictitious company details | Consistent Arabic interface digits and accurate payroll messages | Preserve batch numbers when importing inventory from Excel and clarify posted invoice corrections",
   "support_url": "https://t.me/ahmed_mabrouk10",
   "support_contact": "ahmed.mabrouk.dev@gmail.com | Telegram: @ahmed_mabrouk10"
 }

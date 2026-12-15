@@ -912,7 +912,7 @@ export function buildInvoiceViewModel(
     dir: isRTL ? 'rtl' : 'ltr',
     accentColor,
     currencySymbol,
-    watermarkText: options?.watermarkText,
+    watermarkText: options?.watermarkText || invoice.sampleWatermark,
     universal,
     sectionOrder: universal.sectionOrder,
     fieldVisible,

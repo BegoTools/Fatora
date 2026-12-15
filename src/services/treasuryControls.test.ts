@@ -12,6 +12,20 @@ function makeState(): AppState {
 }
 
 describe('treasury controls', () => {
+  it('numbers transfers across the journal, both cash movements and audit log without counting old UUIDs', () => {
+    const bank = { id: 'bank-1', name: 'Bank', nameAr: 'البنك', type: 'bank' as const, balance: 100, isActive: true, createdAt: new Date().toISOString() };
+    const opened = createTreasuryAccountWithOpeningBalance(makeState(), bank, 'Owner');
+    const params = { fromAccountId: bank.id, toAccountId: 'safe-1', amount: 10, description: 'Float', createdBy: 'Owner' };
+    const legacy = transferTreasuryFunds(opened, { ...params, referenceNumber: 'TV-6598bc85-27e7-4e59-bda9-e07f42d15999' });
+    const first = transferTreasuryFunds(legacy.updatedState, params);
+    expect(first.transactions.map(tr => tr.referenceNumber)).toEqual(['TV-00001', 'TV-00001']);
+    const second = transferTreasuryFunds(first.updatedState, params);
+    const entry = second.updatedState.journalEntries?.[0];
+    expect(entry?.sourceId).toBe('TV-00002');
+    expect(entry?.lines.map(line => line.memo)).toEqual(['TV-00002', 'TV-00002']);
+    expect(second.updatedState.auditLogs.some(log => log.entityId === 'TV-00002')).toBe(true);
+    expect(second.updatedState.treasuryAccounts.map(a => a.balance)).toEqual([30, 70]);
+  });
   it('posts an auditable customer receipt with a balanced journal and customer ledger entry', () => {
     const state = makeState();
     state.customers[0] = { ...state.customers[0], balance: 100 };

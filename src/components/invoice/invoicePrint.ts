@@ -1,3 +1,4 @@
+import { displayLocale } from '@/lib/displayLocale';
 import fatoraLogoUrl from '@/assets/logo.png';
 import type { CompanySettings, InvoiceDesign, InvoiceSectionId, InvoiceType, UniversalBlockZone } from '@/types';
 import { printDocument, type PrintDocumentOptions } from '@/services/printDocument';
@@ -518,7 +519,9 @@ export function buildUniversalInvoicePrintHtml(
     @page{size:A4;margin:10mm}
     @media print{
       html,body{background:#fff!important}
-      .invoice-page{width:100%;max-width:none;margin:0;padding:0;border:0;min-height:273mm}
+      /* The print dialog supplies the paper margins. Drop the preview's inline padding. */
+      .invoice-page{width:100%;max-width:none;margin:0;padding:0!important;border:0;min-height:270mm}
+      .items-table td{padding-block:6px}
     }
   </style></head><body>${pagesHtml}</body></html>`;
 }
@@ -552,7 +555,7 @@ export function buildInvoicePrintHtml(
       '{{company.address}}': company.address || '—',
       '{{company.taxId}}': company.taxId || '—',
       '{{invoice.number}}': invoice.invoiceNumber,
-      '{{invoice.dateTime}}': invoice.businessDate ? invoice.businessDate + ' ' + new Date(invoice.createdAt).toLocaleTimeString(isRTL ? 'ar-EG' : 'en-US') : new Date(invoice.createdAt).toLocaleString(isRTL ? 'ar-EG' : 'en-US'),
+      '{{invoice.dateTime}}': invoice.businessDate ? invoice.businessDate + ' ' + new Date(invoice.createdAt).toLocaleTimeString(displayLocale(isRTL)) : new Date(invoice.createdAt).toLocaleString(displayLocale(isRTL)),
       '{{customer.name}}': invoice.partyName || '—',
       '{{owner.name1}}': invoice.ownerName1 || '',
       '{{owner.name2}}': invoice.ownerName2 || '',
@@ -639,10 +642,14 @@ export function buildInvoicePrintHtml(
             <div class="adj-total"><span>${isRTL ? 'صافي الرصيد المستحق بعد التسوية' : 'Adjusted Balance Due'}</span><span>${money(invoice.effectiveRemaining ?? invoice.netAmount ?? invoice.total)}</span></div>
           </div>`
         : '';
-    return `<section class="page"><div class="sheet" style="grid-template-rows:${rowTemplateCss}">${cells}</div>${adjustmentsHtml}</section>`;
+    const watermark = options?.watermarkText || invoice.sampleWatermark;
+    const sampleLabel = watermark
+      ? `<div class="sample-watermark" style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%) rotate(-24deg);opacity:.2;z-index:20;font-size:32px;font-weight:bold;white-space:nowrap">${escapeHtml(watermark)}</div>`
+      : '';
+    return `<section class="page">${sampleLabel}<div class="sheet" style="grid-template-rows:${rowTemplateCss}">${cells}</div>${adjustmentsHtml}</section>`;
   }).join('');
   return `<!doctype html><html dir="${isRTL ? 'rtl' : 'ltr'}"><head><meta charset="utf-8"><title>${escapeHtml(invoice.invoiceNumber)}</title><style>
-    *{box-sizing:border-box;-webkit-print-color-adjust:exact!important;print-color-adjust:exact!important}html,body{margin:0;background:#fff;font-family:Arial,Tahoma,sans-serif}.page{break-after:page}.page:last-child{break-after:auto}.sheet{display:grid;grid-template-columns:${sheet.columnWidths.map(width => `${width}px`).join(' ')};padding:18px;align-content:start}.cell{overflow-wrap:anywhere;word-break:break-word;white-space:normal;padding:4px}.company-logo,.invoice-cell-image{display:block;width:100%;height:100%;object-fit:contain}.adj-box{margin:0 18px 18px;padding:10px 12px;border:1px solid #000;font-size:12px;background:#f8fafc}.adj-title{font-weight:700;margin-bottom:6px;border-bottom:1px solid #cbd5e1;padding-bottom:4px}.adj-row{display:flex;justify-content:space-between;gap:12px;padding:2px 0}.adj-total{display:flex;justify-content:space-between;font-weight:700;margin-top:6px;padding-top:6px;border-top:1px solid #94a3b8}@page{size:A4;margin:8mm}@media print{.sheet{padding:0}.adj-box{margin:8px 0 0}.cell{break-inside:avoid}}
+    *{box-sizing:border-box;-webkit-print-color-adjust:exact!important;print-color-adjust:exact!important}html,body{margin:0;background:#fff;font-family:Arial,Tahoma,sans-serif}.page{position:relative;break-after:page}.page:last-child{break-after:auto}.sheet{display:grid;grid-template-columns:${sheet.columnWidths.map(width => `${width}px`).join(' ')};padding:18px;align-content:start}.cell{overflow-wrap:anywhere;word-break:break-word;white-space:normal;padding:4px}.company-logo,.invoice-cell-image{display:block;width:100%;height:100%;object-fit:contain}.adj-box{margin:0 18px 18px;padding:10px 12px;border:1px solid #000;font-size:12px;background:#f8fafc}.adj-title{font-weight:700;margin-bottom:6px;border-bottom:1px solid #cbd5e1;padding-bottom:4px}.adj-row{display:flex;justify-content:space-between;gap:12px;padding:2px 0}.adj-total{display:flex;justify-content:space-between;font-weight:700;margin-top:6px;padding-top:6px;border-top:1px solid #94a3b8}@page{size:A4;margin:8mm}@media print{.sheet{padding:0}.adj-box{margin:8px 0 0}.cell{break-inside:avoid}}
   </style></head><body>${pages}</body></html>`;
 }
 

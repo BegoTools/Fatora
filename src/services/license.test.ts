@@ -11,6 +11,8 @@ import {
   type LicensePayload,
 } from './license';
 
+vi.mock('./teamTrial', () => ({ getTeamTrial: async () => null }));
+
 describe('Local & Team Licensing System', () => {
   beforeEach(() => {
     _resetTrialForTesting();
@@ -133,7 +135,7 @@ describe('Local & Team Licensing System', () => {
     });
     expect(wrongTeam.ok).toBe(false);
     const fallbackTrial = await getLicenseInfo({ teamId: teamB, syncedTeamLicenseKey: teamKey });
-    expect(fallbackTrial.status).toBe('trial');
+    expect(fallbackTrial).toMatchObject({ status: 'unverified', isReadOnly: true });
   });
 
   it('activates valid key and updates license status', async () => {

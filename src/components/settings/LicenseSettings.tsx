@@ -125,7 +125,9 @@ export function LicenseSettings() {
               {isRTL ? 'حالة الترخيص والتفعيل — Fatora ERP' : 'License & Activation Status — Fatora ERP'}
             </h3>
             <p className="text-xs text-muted-foreground">
-              {isActivated
+              {info.status === 'unverified'
+                ? (isRTL ? 'اتصل بالإنترنت للتحقق من فترة تجربة الشركة أو أدخل مفتاح التفعيل.' : 'Reconnect to verify your company trial or enter a license key.')
+                : isActivated
                 ? isRTL
                   ? `مرخّص لـ ${info.customerName || 'النسخة الاحترافية'} (${validityLabel} — ${scopeLabel})`
                   : `Licensed to ${info.customerName || 'Pro Edition'} (${validityLabel} — ${scopeLabel})`
@@ -148,7 +150,9 @@ export function LicenseSettings() {
           <StatusBadge
             tone={isActivated ? 'success' : isExpired ? 'error' : 'warning'}
             label={
-              isActivated
+              info.status === 'unverified'
+                ? (isRTL ? 'تعذّر التحقق (للقراءة فقط)' : 'Unverified (Read-only)')
+                : isActivated
                 ? isRTL
                   ? `مفعّل (${scopeLabel})`
                   : `Active (${scopeLabel})`

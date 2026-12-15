@@ -11,6 +11,7 @@ import { CloseBackupModal } from '@/components/backup/CloseBackupModal';
 import { createSignedBackup } from '@/db/backup';
 import { flushDurableLocalState, isTauri } from '@/db/fileStore';
 import { saveFile } from '@/services/saveFile';
+import { closePrintPreview } from '@/services/printDocument';
 import { BrandMark } from '@/components/ui/BrandMark';
 
 // Lazy load pages for performance
@@ -64,7 +65,7 @@ function LoadingFallback() {
 function AppContent() {
   const { t } = useTranslation();
   const { state, setReadOnly, setMandatoryUpdateLock } = useApp();
-  const { info } = useLicense();
+  const { info, loading: checkingLicense } = useLicense();
   const { isOwner } = useAuth();
   const { mandatoryBlocked, status: updateStatus } = useUpdates();
 
@@ -79,8 +80,8 @@ function AppContent() {
 
   // مزامنة حالة القراءة فقط مع حالة الترخيص
   useEffect(() => {
-    setReadOnly(Boolean(info?.isReadOnly));
-  }, [info, setReadOnly]);
+    setReadOnly(Boolean(checkingLicense || info?.isReadOnly));
+  }, [checkingLicense, info, setReadOnly]);
 
   // حظر العمليات الجديدة عند انتهاء مهلة التحديث الضروري
   useEffect(() => {
@@ -117,6 +118,7 @@ function AppContent() {
           }
           event.preventDefault();
           if (mounted) {
+            closePrintPreview();
             setClosePromptOpen(true);
           }
         }),
@@ -134,6 +136,7 @@ function AppContent() {
 
     return () => {
       mounted = false;
+      closePrintPreview();
       unlisten?.();
     };
   }, []);

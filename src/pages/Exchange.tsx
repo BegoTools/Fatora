@@ -1,3 +1,4 @@
+import { displayLocale } from '@/lib/displayLocale';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
@@ -63,7 +64,7 @@ export function Exchange() {
 
   const currencySymbol = state.data.company.currencySymbol || '';
   const formatCurrency = (v: number) =>
-    `${round2(v || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${currencySymbol}`;
+    `${round2(v || 0).toLocaleString(displayLocale(isRTL), { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${currencySymbol}`;
 
   const totalReturnedSum = useMemo(
     () => round2(exchanges.reduce((s, e) => s + (e.returnedTotal || 0), 0)),
@@ -330,7 +331,7 @@ export function Exchange() {
                     <td className={`px-4 py-3 font-semibold ${e.priceDifference >= 0 ? 'text-primary' : 'text-emerald-600 dark:text-emerald-400'}`}>
                       <bdi dir="ltr" className="font-mono tabular-nums bidi-isolate">{formatCurrency(e.priceDifference)}</bdi>
                     </td>
-                    <td className="px-4 py-3 text-muted-foreground whitespace-nowrap"><CodeToken className="text-xs">{new Date(e.createdAt).toLocaleDateString(isRTL ? 'ar-EG' : 'en-US')}</CodeToken></td>
+                    <td className="px-4 py-3 text-muted-foreground whitespace-nowrap"><CodeToken className="text-xs">{new Date(e.createdAt).toLocaleDateString(displayLocale(isRTL))}</CodeToken></td>
                     <td className="px-4 py-3 whitespace-nowrap">
                       <button
                         type="button"

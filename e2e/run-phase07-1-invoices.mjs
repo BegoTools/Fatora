@@ -384,6 +384,14 @@ try {
     // Switch back to Original Copy and test T28: printer throws error -> recoverable, no duplicate invoice, Escape restores focus
     await page.click('[data-testid="invoice-mode-original"]');
     await page.evaluate(() => {
+      // Tauri assigns a nonce to the initial stylesheet in a packaged build.
+      const style = document.createElement('style');
+      style.setAttribute('nonce', 'print-test');
+      document.head.appendChild(style);
+      const csp = document.createElement('meta');
+      csp.httpEquiv = 'Content-Security-Policy';
+      csp.content = "style-src 'self' 'unsafe-inline' 'nonce-print-test'";
+      document.head.appendChild(csp);
       window.__printCalls = 0;
       window.print = () => {
         window.__printCalls += 1;
@@ -392,6 +400,17 @@ try {
     });
     await page.click('[data-testid="invoice-print-btn"]');
     await page.waitForSelector('#document-print-preview');
+    const previewVisible = await page.evaluate(() => {
+      const host = document.getElementById('document-print-preview');
+      const close = host.shadowRoot.querySelector('[data-action=close]').getBoundingClientRect();
+      return {
+        position: getComputedStyle(host).position,
+        onTop: document.elementFromPoint(close.x + close.width / 2, close.y + close.height / 2) === host,
+        layout: getComputedStyle(host.shadowRoot.querySelector('.invoice-page')).display,
+        inset: getComputedStyle(host.shadowRoot.querySelector('.invoice-page')).paddingTop,
+      };
+    });
+    assert.deepEqual(previewVisible, { position: 'fixed', onTop: true, layout: 'flex', inset: '24px' });
     const previewDiag = await page.evaluate(async () => {
       const host = document.getElementById('document-print-preview');
       const sr = host?.shadowRoot;
@@ -419,8 +438,19 @@ try {
     // Escape closes print preview cleanly and returns focus to InvoiceView print button
     await page.keyboard.press('Escape');
     await page.waitForFunction(() => !document.getElementById('document-print-preview'));
+    assert.equal(await page.evaluate(() => document.getElementById('root').inert), false);
     const focusAfterPrintClose = await page.evaluate(() => document.activeElement?.getAttribute('data-testid'));
     assert.equal(focusAfterPrintClose, 'invoice-print-btn', 'Escape from print preview restores focus to trigger button');
+
+    // Open again and hit-test the real close button with the mouse.
+    await page.click('[data-testid="invoice-print-btn"]');
+    const closePoint = await page.evaluate(() => {
+      const close = document.querySelector('#document-print-preview').shadowRoot.querySelector('[data-action=close]');
+      const box = close.getBoundingClientRect();
+      return [box.x + box.width / 2, box.y + box.height / 2];
+    });
+    await page.mouse.click(...closePoint);
+    assert.equal(await page.evaluate(() => !document.querySelector('#document-print-preview') && !document.getElementById('root').inert), true);
 
     // Escape closes InvoiceView cleanly
     await page.keyboard.press('Escape');
@@ -649,7 +679,39 @@ try {
     assert.equal(noBgMeta.numPages, 1, `4-item reference print HTML must fit cleanly on 1 A4 page (got ${noBgMeta.numPages})`);
     await saveDataUrl(noBgMeta.png, 'print-nobg-ar-p1.png');
 
+    // Exercise the real shadow-root print overlay, including the desktop style policy.
+    const plannedPages = await page.evaluate(async () => {
+      const { createDesignerSampleInvoice } = await import('/src/components/invoice/invoiceDesignSchema.ts');
+      const { buildInvoicePrintHtml, printInvoice } = await import('/src/components/invoice/invoicePrint.ts');
+      const { getDefaultInvoiceDesign, getDefaultState } = await import('/src/db/index.ts');
+      const company = getDefaultState().company;
+      const sample = createDesignerSampleInvoice(company, 'sale', 'long', true);
+      printInvoice(buildInvoicePrintHtml(sample, company, getDefaultInvoiceDesign(), 'sale', true));
+      await document.fonts.ready;
+      const preview = document.getElementById('document-print-preview').shadowRoot;
+      return {
+        pages: preview.querySelectorAll('.invoice-page').length,
+        rows: preview.querySelectorAll('.items-table tbody tr').length,
+        marks: preview.querySelectorAll('.sample-watermark').length,
+      };
+    });
+    assert.equal(plannedPages.rows, 18);
+    assert.equal(plannedPages.marks, plannedPages.pages);
+    const longPrint = await page.pdf({ format: 'A4', preferCSSPageSize: true, printBackground: true });
+    const printedPages = await page.evaluate(async bytes => {
+      const pdfjs = await import('/node_modules/pdfjs-dist/legacy/build/pdf.mjs');
+      const pdf = await pdfjs.getDocument({ data: new Uint8Array(bytes) }).promise;
+      try {
+        return pdf.numPages;
+      } finally {
+        await pdf.destroy();
+      }
+    }, Array.from(longPrint));
+    assert.equal(printedPages, plannedPages.pages, 'The footer must not spill onto its own sheet');
+    await page.keyboard.press('Escape');
+
     summary.pdfMetrics = {
+      multi18Print: { pages: printedPages, bytes: longPrint.length },
       arRef: { pages: pdfResults.ar.pageCount, bytes: pdfResults.ar.byteLength, ms: pdfResults.ar.ms, sha256: pdfResults.ar.sha256 },
       enRef: { pages: pdfResults.en.pageCount, bytes: pdfResults.en.byteLength, sha256: pdfResults.en.sha256 },
       multi16: { pages: pdfResults.multi16.pageCount, bytes: pdfResults.multi16.byteLength },

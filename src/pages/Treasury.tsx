@@ -1,3 +1,4 @@
+import { displayLocale } from '@/lib/displayLocale';
 import { businessDay } from '@/services/reporting';
 import { useState, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -69,7 +70,7 @@ export function Treasury() {
     usefulLife: 5,
   });
 
-  const formatCurrency = (val: number) => `${round2(val || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
+  const formatCurrency = (val: number) => `${round2(val || 0).toLocaleString(displayLocale(isRTL), { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
 
   const getAccountIcon = (type: string) => {
     switch (type) {
@@ -163,7 +164,7 @@ export function Treasury() {
       const fromAccount = branchAccounts.find(account => account.id === transferForm.fromAccountId);
       if (!fromAccount || !branchAccounts.some(account => account.id === transferForm.toAccountId)) throw new Error('Transfers must use accounts in the active branch.');
       if (fromAccount.balance < round2(transferForm.amount)) throw new Error(isRTL ? 'رصيد الحساب المحوَّل منه غير كافٍ.' : 'Insufficient balance in the source account.');
-      const payload = { ...transferForm, referenceNumber: generateId('TV'), createdBy: user?.name || 'System' };
+      const payload = { ...transferForm, createdBy: user?.name || 'System' };
       transferTreasuryFunds(state.data, payload);
       if (!can('treasury', 'create') || !tryCommit({ type: 'TREASURY_TRANSFER', payload })) return;
       const persist = await awaitLatestCloudSync();

@@ -1,3 +1,4 @@
+import { displayLocale } from '@/lib/displayLocale';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
@@ -448,7 +449,7 @@ export function Support() {
             <p className="text-xs text-muted-foreground">{t('support.lastChecked')}</p>
             <p className="text-xs font-mono text-foreground mt-1">
               <bdi dir="ltr" className="bidi-isolate">
-                {lastCheckedAt ? new Date(lastCheckedAt).toLocaleString(isRTL ? 'ar-EG' : 'en-US') : t('support.neverChecked')}
+                {lastCheckedAt ? new Date(lastCheckedAt).toLocaleString(displayLocale(isRTL)) : t('support.neverChecked')}
               </bdi>
             </p>
           </div>
@@ -751,7 +752,7 @@ export function Support() {
                         <span>{categoryLabel(ticket.category)}</span>
                         <bdi dir="ltr" className="bidi-isolate font-mono">
                           {new Date(ticket.lastMessageAt || ticket.createdAtUtc).toLocaleDateString(
-                            isRTL ? 'ar-EG' : 'en-US',
+                            displayLocale(isRTL),
                           )}
                         </bdi>
                       </div>
@@ -880,7 +881,7 @@ export function Support() {
                         <p className="whitespace-pre-wrap leading-relaxed">{msg.body}</p>
                         <p className="text-[10px] opacity-70 mt-1 text-end">
                           <bdi dir="ltr" className="bidi-isolate font-mono">
-                            {new Date(msg.createdAtUtc).toLocaleTimeString(isRTL ? 'ar-EG' : 'en-US', {
+                            {new Date(msg.createdAtUtc).toLocaleTimeString(displayLocale(isRTL), {
                               hour: '2-digit',
                               minute: '2-digit',
                             })}

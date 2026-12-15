@@ -10,6 +10,7 @@ import {
   selectLastPrintableSaleInvoice,
 } from './invoiceModel';
 import { paginateInvoiceDocument } from './invoicePagination';
+import { createDesignerSampleInvoice } from './invoiceDesignSchema';
 import { buildInvoicePrintHtml } from './invoicePrint';
 import { generateInvoicePdf } from './invoicePdf';
 import { getInvoiceEffectiveRemaining, postPartyVoucher } from '@/services/treasuryControls';
@@ -84,6 +85,27 @@ function makeReferenceSale(overrides: Partial<SaleInvoice> = {}): SaleInvoice {
 }
 
 describe('Phase 07.1 — Unified Invoice Model, P01 Anti-Double-Deduction & Snapshot Immutability', () => {
+  it('marks every page of the 18-item sample and isolates it from real sales with blank registration data', async () => {
+    const state = createPhase00CompanyState({ companyId: 'company-a' });
+    const company = { ...state.company, name: 'Delta Shop', address: '', commercialRegistration: '', taxId: '' };
+    state.company = company;
+    const design = getDefaultInvoiceDesign();
+    const sample = createDesignerSampleInvoice(company, 'sale', 'long', false);
+    const html = buildInvoicePrintHtml(sample, company, design, 'sale', false);
+    const pages = html.match(/class="invoice-page"/g)?.length ?? 0;
+    expect(pages).toBeGreaterThan(1);
+    expect(html.match(/class="sample-watermark"/g)).toHaveLength(pages);
+    expect(sample.items).toHaveLength(18);
+    expect(html).toContain('Delta Shop');
+    expect(html).not.toMatch(/1010482910|310482910400003|Riyadh/);
+    const pdf = await generateInvoicePdf(sample, company, design, 'sale', false);
+    expect(pdf.pageCount).toBe(pages);
+    const sale = makeReferenceSale({ customerId: state.customers[0].id, customerName: 'Customer One' });
+    const actual = buildUnifiedInvoiceModel(state, sale, 'sale', { mode: 'original', isRTL: false });
+    const printed = buildInvoicePrintHtml(actual, company, design, 'sale', false);
+    expect(printed).toContain('Delta Shop');
+    expect(printed).not.toMatch(/Al-Ufuq|SAMPLE PREVIEW|1010482910|310482910400003|class="sample-watermark"/);
+  });
   it('T25/§8.2 Case A: matches the exact reference invoice numbers (10,500 - 500 + 1,500 VAT = 11,500; paid 5,000 + advance 1,500 + prev 2,300 => 5,000 invoice remaining, 7,300 total due)', () => {
     const state = makeReferenceState();
     const sale = makeReferenceSale();

@@ -1,3 +1,4 @@
+import { displayLocale } from '@/lib/displayLocale';
 import { businessDay } from '@/services/reporting';
 import { useState, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -211,7 +212,7 @@ export function Inventory() {
   const inventoryValue = items.reduce((sum, i) => sum + ((i.averageCost ?? i.purchasePrice) * i.stockQuantity), 0);
 
   const formatMoney = (n: number) =>
-    `${currency} ${n.toLocaleString(isRTL ? 'ar-EG' : 'en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    `${currency} ${n.toLocaleString(displayLocale(isRTL), { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
   const canViewCost = isOwner || can('inventory', 'edit');
   const canImportInventory = isOwner || can('inventory', 'create');
@@ -475,14 +476,19 @@ export function Inventory() {
     setPriceModal(false);
   };
 
-  const exportExcel = () => {
-    exportInventoryToExcel({
-      items: filteredItems,
-      categories,
-      currencySymbol: currency,
-      isRTL,
-      includeCost: canViewCost,
-    });
+  const exportExcel = async () => {
+    try {
+      const saved = await exportInventoryToExcel({
+        items: filteredItems,
+        categories,
+        currencySymbol: currency,
+        isRTL,
+        includeCost: canViewCost,
+      });
+      if (saved) toast.success(isRTL ? 'تم تصدير الجرد إلى Excel' : 'Inventory exported to Excel');
+    } catch {
+      toast.error(isRTL ? 'تعذر إنشاء ملف الجرد' : 'Could not create the inventory workbook');
+    }
   };
 
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -579,7 +585,7 @@ export function Inventory() {
               size: pick(r, 'size', 'المقاس') ? String(pick(r, 'size', 'المقاس')) : '',
               color: pick(r, 'color', 'اللون') ? String(pick(r, 'color', 'اللون')) : '',
               manufacturer: pick(r, 'manufacturer', 'الشركة المصنعة') ? String(pick(r, 'manufacturer', 'الشركة المصنعة')) : '',
-              batchNumber: pick(r, 'batchNumber', 'رقم التشغيلة', 'Batch #') ? String(pick(r, 'batchNumber', 'رقم التشغيلة', 'Batch #')) : '',
+              batchNumber: String(pick(r, 'batchNumber', 'التشغيلة / Batch #', 'رقم التشغيلة', 'Batch #') ?? ''),
               expiryDate: pick(r, 'expiryDate', 'تاريخ الانتهاء', 'Expiry Date') ? String(pick(r, 'expiryDate', 'تاريخ الانتهاء', 'Expiry Date')) : '',
               profitMargin,
               barcodes: r.barcodes ? String(r.barcodes).split(';').map((s: string) => s.trim()).filter(Boolean) : [],

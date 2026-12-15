@@ -162,7 +162,9 @@ export function TopHeader({
             >
               <KeyRound size={13} aria-hidden="true" />
               <span>
-                {licenseInfo.status === 'expired' || licenseInfo.isReadOnly
+                {licenseInfo.status === 'unverified'
+                  ? (isRTL ? 'تعذّر التحقق' : 'Verification needed')
+                  : licenseInfo.status === 'expired' || licenseInfo.isReadOnly
                   ? (isRTL ? 'منتهي — فعّل الآن' : 'Expired — Activate')
                   : (isRTL ? `تجريبي: ${trialDaysLeft} يوم` : `Trial: ${trialDaysLeft}d left`)}
               </span>

@@ -340,7 +340,9 @@ export function Layout({ children }: { children: React.ReactNode }) {
               <div className="flex items-center gap-2 text-sm font-medium">
                 <KeyRound size={16} className="shrink-0" />
                 <span>
-                  {isRTL
+                  {licenseInfo.status === 'unverified'
+                    ? (isRTL ? 'تعذّر التحقق من فترة تجربة الشركة. اتصل بالإنترنت لاستئناف التعديل أو أدخل مفتاح التفعيل.' : 'Could not verify the company trial. Reconnect or enter a license key to resume editing.')
+                    : isRTL
                     ? 'انتهت الفترة التجريبية — التطبيق في وضع القراءة فقط. أدخل مفتاح التفعيل في الإعدادات للاستمرار في تعديل وحفظ العمليات.'
                     : 'Trial expired — the app is in read-only mode. Enter a license key in Settings to resume editing and saving transactions.'}
                 </span>

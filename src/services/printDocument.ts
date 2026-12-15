@@ -13,6 +13,10 @@ export interface PrintDocumentOptions {
 
 let closePreview: (() => void) | undefined;
 
+export function closePrintPreview() {
+  closePreview?.();
+}
+
 /** Print the main webview: popup windows and hidden frame printing are unreliable on desktop. */
 export function printDocument(
   html: string,
@@ -41,7 +45,11 @@ export function printDocument(
   host.setAttribute('aria-label', arabic ? 'معاينة الطباعة' : 'Print preview');
 
   const shadow = host.attachShadow({ mode: 'open' });
+  // Packaged Tauri adds a per-document style nonce. Without it WebView2
+  // rejects the overlay CSS and leaves the preview behind the invoice.
+  const nonce = document.head.querySelector<HTMLStyleElement>('style[nonce]')?.nonce;
   const layout = document.createElement('style');
+  if (nonce) layout.nonce = nonce;
   layout.textContent = `:host{position:fixed;inset:0;z-index:2147483647;display:block;background:#eef1f6;color:#191B21;overflow:auto;font:14px "IBM Plex Sans Arabic",Arial,sans-serif}
     .toolbar{position:sticky;top:0;background:#ffffff;padding:12px 18px;display:flex;align-items:center;flex-wrap:wrap;gap:10px;z-index:2;border-bottom:1px solid #C3C6D4;box-shadow:0 1px 3px rgba(0,0,0,.06)}
     button{padding:9px 16px;cursor:pointer;border:1px solid #00377D;border-radius:8px;background:#00377D;color:#ffffff;font:600 13px "IBM Plex Sans Arabic",Arial,sans-serif;transition:opacity 120ms ease}
@@ -94,11 +102,25 @@ export function printDocument(
   paper.dir = parsed.documentElement.dir || (arabic ? 'rtl' : 'ltr');
 
   // Shadow DOM keeps invoice/report styles isolated from the live application.
-  parsed.head.querySelectorAll('style').forEach(style => shadow.appendChild(style.cloneNode(true)));
+  parsed.head.querySelectorAll('style').forEach(style => {
+    const sheet = document.createElement('style');
+    if (nonce) sheet.nonce = nonce;
+    sheet.textContent = style.textContent;
+    shadow.appendChild(sheet);
+  });
   paper.append(...Array.from(parsed.body.childNodes));
+  // Apply template formatting through the CSSOM when style attributes are restricted.
+  if (nonce) {
+    paper.querySelectorAll<HTMLElement>('[style]').forEach(node => {
+      const css = node.getAttribute('style') || '';
+      node.removeAttribute('style');
+      node.style.cssText = css;
+    });
+  }
   shadow.append(layout, toolbar, paper);
 
   const printStyle = document.createElement('style');
+  if (nonce) printStyle.nonce = nonce;
   printStyle.textContent = `${pageSize ? `@page {size:${pageSize}; margin:10mm}` : ''}
     @media print{html,body{height:auto!important;overflow:visible!important;background:white!important}body> :not(#document-print-preview){display:none!important}#document-print-preview{display:block!important;visibility:visible!important}}`;
   document.head.appendChild(printStyle);
@@ -107,7 +129,6 @@ export function printDocument(
 
   const root = document.getElementById('root');
   const wasInert = root?.inert;
-  if (root) root.inert = true;
 
   const focusableButtons = [printBtn, ...(savePdfBtn ? [savePdfBtn] : []), closeBtn];
   let closed = false;
@@ -147,6 +168,12 @@ export function printDocument(
   };
 
   closePreview = cleanup;
+  if (getComputedStyle(host).position !== 'fixed' || !host.getClientRects().length) {
+    cleanup();
+    toast.error(arabic ? 'تعذر فتح معاينة الطباعة. حاول مرة أخرى أو احفظ ملف PDF.' : 'Could not open print preview. Retry or save a PDF.');
+    return { close: cleanup };
+  }
+  if (root) root.inert = true;
   closeBtn.onclick = cleanup;
   window.addEventListener('keydown', onKey, true);
 
@@ -156,6 +183,7 @@ export function printDocument(
     try {
       await document.fonts.ready;
       await Promise.all(Array.from(paper.querySelectorAll('img')).map(img => img.decode().catch(() => undefined)));
+      if (closed) return;
       if (isTauri()) await invoke('print_document');
       else window.print();
     } catch (error) {

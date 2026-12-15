@@ -1,3 +1,4 @@
+import { displayLocale } from '@/lib/displayLocale';
 import { businessDay } from '@/services/reporting';
 import { useState, useMemo, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -123,7 +124,7 @@ export function Dashboard() {
     const yesterdayRevenue = dailySales.get(toLocalDateKey(yesterday)) ?? 0;
     const delta = round2(todayRevenue - yesterdayRevenue);
     const revenueChangePct = yesterdayRevenue <= 0
-      ? (isRTL ? 'أمس ' : 'Yesterday ') + yesterdayRevenue.toLocaleString()
+      ? (isRTL ? 'أمس ' : 'Yesterday ') + yesterdayRevenue.toLocaleString(displayLocale(isRTL))
       : (delta > 0 ? '+' : '') + Math.round(delta / yesterdayRevenue * 100) + (isRTL ? '% عن أمس' : '% vs yesterday');
     const revenueTrend = delta === 0 ? 'neutral' : delta > 0 ? 'up' : 'down';
 
@@ -157,7 +158,7 @@ export function Dashboard() {
   const { lowStockItems, outOfStockItems, activeItems, todayRevenue, revenueChangePct, revenueTrend, activeStaff, totalStaff, inactiveStaff, unreadAlerts } = dashboardStats;
 
   const chartData = useMemo(
-    () => salesSeries(dailySales, revenueRange, new Date(todayKey + 'T12:00:00'), isRTL ? 'ar-EG' : 'en-US'),
+    () => salesSeries(dailySales, revenueRange, new Date(todayKey + 'T12:00:00'), displayLocale(isRTL)),
     [dailySales, revenueRange, todayKey, isRTL],
   );
   const { topItems, salesByCategory } = useMemo(
@@ -173,7 +174,7 @@ export function Dashboard() {
       title: isOperatorScoped
         ? (isRTL ? 'مبيعاتي اليوم (صافي بدون ضريبة)' : "My Today's Sales (Net, excl. VAT)")
         : isRTL ? 'صافي مبيعات اليوم دون ضريبة' : 'Net sales today, excl. VAT',
-      value: round2(todayRevenue).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+      value: round2(todayRevenue).toLocaleString(displayLocale(isRTL), { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
       suffix: ` ${state.data.company.currencySymbol}`,
       change: revenueChangePct,
       icon: <ShoppingCart size={20} />,
@@ -213,11 +214,11 @@ export function Dashboard() {
   ];
 
   const formatCurrency = (val: number) => {
-    return `${round2(val || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
+    return `${round2(val || 0).toLocaleString(displayLocale(isRTL), { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
   };
 
   const formattedToday = new Date(todayKey + 'T12:00:00').toLocaleDateString(
-    isRTL ? 'ar-EG' : 'en-US',
+    displayLocale(isRTL),
     { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' },
   );
 

@@ -6,6 +6,7 @@ import { businessDay } from './reporting';
 import type { AppState, AuditLogEntry, CustomerTransaction, PaymentAllocation, PurchaseInvoice, SaleInvoice, Transaction, TreasuryAccount } from '@/types';
 import { generateId } from '@/db';
 import { postJournalEntry } from './journal';
+import { generateSequentialNumber } from './idAndNumbering';
 import { round2 } from './tax';
 
 const EPSILON = 0.01;
@@ -343,10 +344,22 @@ export function postPartyVoucher(
   return { updatedState, transaction, journalId: journal.entry.id };
 }
 
-export function transferTreasuryFunds(state: AppState, params: { fromAccountId: string; toAccountId: string; amount: number; referenceNumber: string; description: string; createdBy: string; date?: string }) {
+function nextTransferReference(state: AppState) {
+  let highest = 0;
+  const consider = (reference?: string) => {
+    const match = /^TV-(\d+)$/.exec(reference || '');
+    if (match && Number.isSafeInteger(Number(match[1]))) highest = Math.max(highest, Number(match[1]));
+  };
+  for (const tr of state.transactions) consider(tr.referenceNumber);
+  for (const entry of state.journalEntries || []) consider(entry.sourceId);
+  for (const log of state.auditLogs) consider(/\[(TV-\d+)\]/.exec(log.description)?.[1]);
+  return generateSequentialNumber('TV', highest);
+}
+
+export function transferTreasuryFunds(state: AppState, params: { fromAccountId: string; toAccountId: string; amount: number; referenceNumber?: string; description: string; createdBy: string; date?: string }) {
   if (params.fromAccountId === params.toAccountId) throw new Error('Source and destination accounts must differ.');
   const amount = requirePositive(params.amount);
-  const referenceNumber = requireUniqueReference(state, params.referenceNumber);
+  const referenceNumber = requireUniqueReference(state, params.referenceNumber ?? nextTransferReference(state));
   const from = requireOpenAccount(state, params.fromAccountId);
   const to = requireOpenAccount(state, params.toAccountId);
   if (from.balance + EPSILON < amount) throw new Error('Insufficient treasury balance for this transfer.');

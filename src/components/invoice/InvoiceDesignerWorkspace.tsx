@@ -586,7 +586,7 @@ export function InvoiceDesignerWorkspace({ onDirtyChange }: InvoiceDesignerWorks
     [company, previewDocType, samplePreset, previewIsRTL, sampleQrData],
   );
 
-  const sampleWatermark = previewIsRTL ? 'نموذج معاينة تجريبي • SAMPLE' : 'SAMPLE PREVIEW • NOT OFFICIAL';
+  const sampleWatermark = sampleInvoice.sampleWatermark;
 
   const handleSamplePdfExport = async () => {
     if (exportingSamplePdf) return;

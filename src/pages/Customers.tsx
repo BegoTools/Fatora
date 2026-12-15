@@ -1,3 +1,4 @@
+import { displayLocale } from '@/lib/displayLocale';
 import { useState, useMemo, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
@@ -47,7 +48,7 @@ export function Customers() {
   const [receiptTarget, setReceiptTarget] = useState<Customer | null>(null);
   const [receiptForm, setReceiptForm] = useState({ accountId: '', amount: 0, referenceNumber: '', description: '' });
 
-  const formatCurrency = (val: number) => `${(val || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
+  const formatCurrency = (val: number) => `${(val || 0).toLocaleString(displayLocale(isRTL), { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
 
   const stats = (id: string) => {
     const invs = salesInvoices.filter(inv => inv.customerId === id && isPosted(inv));
@@ -220,7 +221,7 @@ export function Customers() {
       subtitle: statementFrom || statementTo ? `${statementFrom || '…'} — ${statementTo || '…'}` : undefined,
       direction: isRTL ? 'rtl' : 'ltr',
       columns: [t('common.date'), t('common.type'), t('sales.invoiceNumber'), t('customers.debit'), t('customers.credit'), t('common.balance'), t('customers.adjustReason')],
-      rows: filteredStatementRows.map(row => [new Date(row.date).toLocaleDateString(), row.type, row.ref, formatCurrency(row.debit), formatCurrency(row.credit), formatCurrency(row.balance), row.note]),
+      rows: filteredStatementRows.map(row => [new Date(row.date).toLocaleDateString(displayLocale(isRTL)), row.type, row.ref, formatCurrency(row.debit), formatCurrency(row.credit), formatCurrency(row.balance), row.note]),
     });
 
     return (
@@ -378,7 +379,7 @@ export function Customers() {
                 {filteredStatementRows.map((r, idx) => (
                   <tr key={idx} className="hover:bg-surface-container-low transition-colors">
                     <td className="px-3 py-2.5 whitespace-nowrap font-mono text-xs text-muted-foreground">
-                      <bdi dir="ltr" className="bidi-isolate">{new Date(r.date).toLocaleDateString()}</bdi>
+                      <bdi dir="ltr" className="bidi-isolate">{new Date(r.date).toLocaleDateString(displayLocale(isRTL))}</bdi>
                     </td>
                     <td className="px-3 py-2.5">{r.type}</td>
                     <td className="px-3 py-2.5"><CodeToken className="text-primary">{r.ref}</CodeToken></td>
@@ -611,7 +612,7 @@ export function Customers() {
                       <td className="px-4 py-3 font-mono"><bdi dir="ltr" className="bidi-isolate">{formatCurrency(s.totalPurchases)}</bdi></td>
                       <td className="px-4 py-3 font-mono text-muted-foreground"><bdi dir="ltr" className="bidi-isolate">{s.count}</bdi></td>
                       <td className="px-4 py-3 text-muted-foreground whitespace-nowrap font-mono text-xs">
-                        {s.lastPurchase ? <bdi dir="ltr" className="bidi-isolate">{new Date(s.lastPurchase).toLocaleDateString()}</bdi> : '-'}
+                        {s.lastPurchase ? <bdi dir="ltr" className="bidi-isolate">{new Date(s.lastPurchase).toLocaleDateString(displayLocale(isRTL))}</bdi> : '-'}
                       </td>
                       <td className="px-4 py-3">
                         <div className="flex items-center justify-end gap-1">

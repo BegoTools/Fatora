@@ -153,6 +153,7 @@ export interface NormalizedExchangeDetails {
 }
 
 export interface NormalizedInvoice {
+  sampleWatermark?: string;
   // Core backwards-compatible fields (shared with legacy spreadsheet & existing tests)
   id?: string;
   type?: InvoiceType;

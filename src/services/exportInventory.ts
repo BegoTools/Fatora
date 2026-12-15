@@ -2,6 +2,7 @@
 // Fatora ERP — تصدير الجرد إلى Excel
 // Read-only: لا يعدّل أي بيانات في قاعدة البيانات
 // ============================================================
+import { displayLocale } from '@/lib/displayLocale';
 import * as XLSX from 'xlsx';
 import { saveFile } from './saveFile';
 import type { Item, Category } from '@/types';
@@ -58,7 +59,7 @@ export function exportInventoryToExcel({
         +((item.averageCost ?? item.purchasePrice) * item.stockQuantity).toFixed(2);
     }
     row['الحالة / Status'] = item.isActive ? 'نشط / Active' : 'غير نشط / Inactive';
-    row['تاريخ الإضافة / Created At'] = new Date(item.createdAt).toLocaleDateString('ar-EG');
+    row['تاريخ الإضافة / Created At'] = new Date(item.createdAt).toLocaleDateString(displayLocale(isRTL));
     return row;
   });
 

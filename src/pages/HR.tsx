@@ -1,3 +1,4 @@
+import { displayLocale } from '@/lib/displayLocale';
 import { businessDay, toLocalDateKey } from '@/services/reporting';
 import { useState, useMemo, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -24,7 +25,7 @@ import { ModalShell } from '@/components/ui/ModalShell';
 export function HR() {
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
-  const { state, dispatch } = useApp();
+  const { state, dispatch, tryCommit } = useApp();
   const { roles, can } = useAuth();
   const { employees, attendanceRecords, payrollRecords, employeeAdvances } = state.data;
 
@@ -62,7 +63,7 @@ export function HR() {
   const repayingAdvanceRef = useRef<Set<string>>(new Set());
   const [repayingAdvanceIds, setRepayingAdvanceIds] = useState<Set<string>>(() => new Set());
 
-  const formatCurrency = (val: number) => `${round2(val || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
+  const formatCurrency = (val: number) => `${round2(val || 0).toLocaleString(displayLocale(isRTL), { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
 
   const filteredEmployees = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -327,10 +328,11 @@ export function HR() {
   };
 
   const handleGeneratePayroll = () => {
+    const generated: string[] = [];
     const monthPrefix = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
     const insuranceRate = Math.max(0, Number(state.data.company.socialInsuranceRate ?? 8));
     const commissionBasis = state.data.company.commissionBasis ?? 'sales';
-    employees.forEach(emp => {
+    for (const emp of employees) {
       const existing = payrollRecords.find(p => p.employeeId === emp.id && p.month === monthNames[selectedMonth] && p.year === selectedYear);
       if (!existing && emp.isActive) {
         const baseSalary = emp.salary || 0;
@@ -370,15 +372,23 @@ export function HR() {
         const netSalary = round2(Math.max(0, baseSalary + commission - socialInsurance - deductions - advanceDeduction));
 
         const record: PayrollRecord = {
-          id: generateId('pay'), employeeId: emp.id, employeeName: isRTL ? emp.nameAr : emp.name,
+          id: generateId('pay'), employeeId: emp.id, employeeName: (isRTL ? emp.nameAr : emp.name) || emp.name || emp.nameAr,
           month: monthNames[selectedMonth], year: selectedYear,
           baseSalary, commission, bonus: 0, deductions, advanceDeduction, socialInsurance, netSalary,
           status: 'draft', createdAt: new Date().toISOString(),
         };
-        dispatch({ type: 'ADD_PAYROLL', payload: record });
+        if (!tryCommit({ type: 'ADD_PAYROLL', payload: record })) return;
+        generated.push(record.employeeName);
       }
-    });
-    toast.success(t('notifications.itemAdded'));
+    }
+    const period = `${t(`common.${monthNames[selectedMonth]}`)} ${selectedYear}`;
+    if (!generated.length) {
+      toast.info(isRTL ? `لا توجد رواتب جديدة لإنشائها لشهر ${period}` : `No new payroll drafts for ${period}`);
+    } else if (generated.length === 1) {
+      toast.success(isRTL ? `تم إنشاء مسودة راتب ${generated[0]} لشهر ${period}` : `Payroll draft created for ${generated[0]} for ${period}`);
+    } else {
+      toast.success(isRTL ? `تم إنشاء مسودات رواتب لشهر ${period} لعدد ${generated.length} من الموظفين` : `Created ${generated.length} payroll drafts for ${period}`);
+    }
   };
 
   const handleUpdatePayrollField = (pay: PayrollRecord, patch: Partial<Pick<PayrollRecord, 'bonus' | 'advanceDeduction'>>) => {

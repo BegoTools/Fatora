@@ -1,3 +1,4 @@
+import { displayLocale } from '@/lib/displayLocale';
 import { reconcileDocuments, scopeFinancials } from '@/services/reconciliation';
 import { useState, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -40,7 +41,7 @@ export function Reports() {
   const [dateFrom, setDateFrom] = useState(`${currentYear}-01-01`);
   const [dateTo, setDateTo] = useState(`${currentYear}-12-31`);
 
-  const formatCurrency = (val: number) => `${round2(val || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
+  const formatCurrency = (val: number) => `${round2(val || 0).toLocaleString(displayLocale(isRTL), { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${state.data.company.currencySymbol}`;
 
   const branchScopedState = useMemo(() => scopeFinancials(state.data), [state.data]);
   const journalEntries = branchScopedState.journalEntries;
@@ -133,13 +134,13 @@ export function Reports() {
       const to = dateTo < monthEnd ? dateTo : monthEnd;
       const report = generateIncomeStatement(branchScopedState, from, `${to}T23:59:59.999Z`);
       result.push({
-        name: new Date(`${monthStart}T00:00:00Z`).toLocaleDateString(i18n.language, { month: 'short', ...(dateFrom.slice(0, 4) !== dateTo.slice(0, 4) ? { year: 'numeric' } : {}), timeZone: 'UTC' }),
+        name: new Date(`${monthStart}T00:00:00Z`).toLocaleDateString(displayLocale(isRTL), { month: 'short', ...(dateFrom.slice(0, 4) !== dateTo.slice(0, 4) ? { year: 'numeric' } : {}), timeZone: 'UTC' }),
         sales: report.totalSalesRevenue,
         purchases: round2(branchPurchases.filter(p => isPosted(p) && inDateRange(getDocumentDate(p), from, to)).reduce((sum, p) => sum + p.total, 0)),
       });
     }
     return result;
-  }, [dateFrom, dateTo, branchScopedState, branchPurchases, i18n.language]);
+  }, [dateFrom, dateTo, branchScopedState, branchPurchases, isRTL]);
 
   // Top selling items (net of returns and exchanges)
   const itemSalesMap: Record<string, { name: string; nameAr: string; quantity: number; revenue: number }> = {};

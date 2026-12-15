@@ -938,15 +938,17 @@ export function createDesignerSampleInvoice(
   qrImageData?: string,
 ): NormalizedInvoice {
   const companySnapshot = {
-    name: company.name || 'Al-Madar Modern Trading Co.',
-    nameAr: company.nameAr || 'شركة المدار للتجارة الحديثة',
-    address: company.address || (isRTL ? 'الرياض — حي العليا، طريق الملك فهد' : 'Riyadh — Al-Olaya, King Fahd Rd'),
-    phone: company.phone || '0114829000',
-    email: company.email || 'info@company.local',
-    commercialRegistration: company.commercialRegistration || '1010482910',
-    taxId: company.taxId || '310482910400003',
-    currency: company.currency || 'SAR',
-    currencySymbol: company.currencySymbol || (isRTL ? 'ر.س' : 'SAR'),
+    name: company.name || company.nameAr,
+    nameAr: company.nameAr || company.name,
+    address: company.address,
+    phone: company.phone,
+    email: company.email,
+    commercialRegistration: company.commercialRegistration,
+    taxId: company.taxId,
+    currency: company.currency,
+    currencySymbol: company.currencySymbol,
+    ownerName1: company.ownerName1,
+    ownerName2: company.ownerName2,
   };
 
   const baseItems: NormalizedInvoice['items'] = [
@@ -1063,6 +1065,7 @@ export function createDesignerSampleInvoice(
 
   return {
     id: `preview-${type}-${preset}`,
+    sampleWatermark: isRTL ? 'نموذج معاينة تجريبي • SAMPLE' : 'SAMPLE PREVIEW • NOT OFFICIAL',
     type,
     mode: 'original',
     lifecycleStatus: 'posted',

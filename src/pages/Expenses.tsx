@@ -1,3 +1,4 @@
+import { displayLocale } from '@/lib/displayLocale';
 import { useState, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
@@ -40,7 +41,7 @@ export function Expenses() {
   });
 
   const formatCurrency = (n: number) =>
-    `${currency} ${n.toLocaleString(isRTL ? 'ar-EG' : 'en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    `${currency} ${n.toLocaleString(displayLocale(isRTL), { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
   const activeBranchId = state.data.activeBranchId;
   const selectableAccounts = useMemo(
@@ -257,7 +258,7 @@ export function Expenses() {
                 {filtered.map(tr => (
                   <tr key={tr.id} className="hover:bg-surface-container-low transition-colors">
                     <td className="px-4 py-3 font-mono text-xs text-muted-foreground whitespace-nowrap">
-                      <bdi dir="ltr" className="bidi-isolate">{new Date(tr.date).toLocaleDateString(isRTL ? 'ar-EG' : 'en-US')}</bdi>
+                      <bdi dir="ltr" className="bidi-isolate">{new Date(tr.date).toLocaleDateString(displayLocale(isRTL))}</bdi>
                     </td>
                     <td className="px-4 py-3">
                       <StatusBadge tone="neutral" label={translateCategory(tr.category)} />

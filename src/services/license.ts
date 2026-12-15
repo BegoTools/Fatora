@@ -10,8 +10,9 @@
 
 import { isTauri } from '@/db/fileStore';
 import { APP_VERSION } from '@/services/updateCatalog';
+import { getTeamTrial } from './teamTrial';
 
-export type LicenseStatus = 'trial' | 'active' | 'expired';
+export type LicenseStatus = 'trial' | 'active' | 'expired' | 'unverified';
 export type LicenseScope = 'device' | 'team' | 'unbound';
 export type RemoteLicenseStatus = 'active' | 'suspended' | 'revoked' | 'expired' | 'device_reset';
 
@@ -25,6 +26,7 @@ export interface LicenseInfo {
   activatedAt?: string;
   expiryAt?: string;       // تاريخ انتهاء الصلاحية (active / محدود المدة)
   trialStartedAt?: string; // بداية فترة التجربة
+  trialClockOffset?: number;
   trialEndsAt?: string;    // نهاية فترة التجربة (14 يومًا)
   licenseKey?: string;
   customerName?: string;
@@ -500,10 +502,10 @@ export async function activateLicense(
 // مزامنة الحالة وفتح التطبيق والموقع الجغرافي مع مركز التحكم
 // ============================================================
 export async function syncLicenseHeartbeat(
-  options?: LicenseQueryContext & { recordOpen?: boolean },
+  options?: LicenseQueryContext & { recordOpen?: boolean; current?: LicenseInfo },
 ): Promise<{ changed: boolean }> {
   if (!isSupabaseConfigured()) return { changed: false };
-  const current = await getLicenseInfo(options);
+  const current = options?.current ?? await getLicenseInfo(options);
   if (!current.licenseKey && !options?.teamId) return { changed: false };
 
   const telemetry = await getDeviceTelemetry();
@@ -614,7 +616,15 @@ export async function getLicenseInfo(options?: LicenseQueryContext): Promise<Lic
     }
   }
 
-  // 3. فترة التجربة (14 يومًا)
+  // A cloud team never falls back to a fresh device-local trial.
+  if (teamId) {
+    const trial = await getTeamTrial(teamId);
+    if (!trial) return { status: 'unverified', deviceFingerprint: device, isReadOnly: true };
+    return { ...trial, teamId, status: trial.isReadOnly ? 'expired' : 'trial', deviceFingerprint: device };
+  }
+  if (isSupabaseConfigured()) return { status: 'unverified', deviceFingerprint: device, isReadOnly: true };
+
+  // Standalone installations without a cloud account.
   const trialStart = startTrialIfNeeded();
   const trialEnd = trialEndsAt(trialStart);
   const now = Date.now();
@@ -646,7 +656,7 @@ export function _resetTrialForTesting(): void {
 
 export function getTrialDaysRemaining(info: LicenseInfo): number {
   if (info.status !== 'trial' || !info.trialEndsAt) return 0;
-  const ms = new Date(info.trialEndsAt).getTime() - Date.now();
+  const ms = new Date(info.trialEndsAt).getTime() - Date.now() - (info.trialClockOffset || 0);
   return Math.max(0, Math.ceil(ms / (1000 * 60 * 60 * 24)));
 }
 
