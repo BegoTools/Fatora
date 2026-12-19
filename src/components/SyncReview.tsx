@@ -2,8 +2,8 @@ import { useState } from 'react';
 import type { SyncConflictSummary } from '@/services/saleReplay';
 import type { Warehouse } from '@/services/warehouse';
 import type { Strategy } from '@/db/syncLedger';
-import { readSyncRecovery, readUnverifiedEvidence } from '@/db/fileStore';
-import { createSignedBackup } from '@/db/backup';
+import { buildSyncRecoveryExport } from '@/db/fileStore';
+import { saveFile } from '@/services/saveFile';
 import { toast } from 'sonner';
 
 const issues = {
@@ -33,31 +33,53 @@ export function conflictMessage(summary: SyncConflictSummary | null, ar: boolean
 }
 
 export function RecoveryDownload({ ar }: { ar: boolean }) {
-  const [format, setFormat] = useState('record');
+  const [format, setFormat] = useState<'record' | 'local' | 'cloud' | 'proof'>('record');
+  const [downloading, setDownloading] = useState(false);
+
   const download = async () => {
-    const result = format === 'proof' ? null : await readSyncRecovery().catch(() => null);
-    const proof = format === 'proof' ? await readUnverifiedEvidence().catch(() => null) : null;
-    if (!result && !proof) {
-      toast.error(ar ? 'لا توجد نسخة متاحة لهذا الحساب على الجهاز.' : 'No copy available for this account on this device.');
-      return;
+    if (downloading) return;
+    setDownloading(true);
+    try {
+      const exported = await buildSyncRecoveryExport(format).catch(() => null);
+      if (!exported) {
+        toast.error(ar ? 'لا توجد نسخة متاحة لهذا الحساب على الجهاز.' : 'No copy available for this account on this device.');
+        return;
+      }
+      const saved = await saveFile(
+        new Blob([exported.content], { type: 'application/json' }),
+        exported.fileName,
+      );
+      if (saved) {
+        toast.success(
+          ar
+            ? `تم تنزيل ملف الاستعادة (${exported.fileName}).`
+            : `Recovery file downloaded (${exported.fileName}).`,
+        );
+      }
+    } catch {
+      toast.error(ar ? 'تعذر تصدير ملف الاستعادة. حاول مجدداً.' : 'Could not export the recovery file. Please try again.');
+    } finally {
+      setDownloading(false);
     }
-    const state = format === 'local' ? result?.record.local : format === 'cloud' ? result?.record.cloud : null;
-    const content = state ? await createSignedBackup(state) : JSON.stringify(result ?? proof);
-    const link = document.createElement('a');
-    link.href = URL.createObjectURL(new Blob([content], { type: 'application/json' }));
-    link.download = 'sync-' + format + '-' + (result?.record.id ?? 'unverified') + (state ? '.esbak' : '.json');
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
   };
+
   return <div className="flex flex-wrap items-center gap-2 text-xs">
     <select className="rounded-[10px] border border-input bg-surface-container-low px-2.5 py-2 text-foreground" value={format}
-      aria-label={ar ? 'ملفات الرجوع' : 'Recovery files'} onChange={e => setFormat(e.target.value)}>
+      aria-label={ar ? 'ملفات الرجوع' : 'Recovery files'} onChange={e => setFormat(e.target.value as 'record' | 'local' | 'cloud' | 'proof')}>
       <option value="record">{ar ? 'آخر نسخة رجوع وسجل القرارات' : 'Latest recovery copy and decisions'}</option>
-      <option value="local">{ar ? 'الجهاز قبل آخر قرار' : 'Device before last decision'}</option>
-      <option value="cloud">{ar ? 'السحابة قبل آخر قرار' : 'Cloud before last decision'}</option>
+      <option value="local">{ar ? 'نسخة هذا الجهاز' : 'This device snapshot'}</option>
+      <option value="cloud">{ar ? 'النسخة السحابية' : 'Cloud snapshot'}</option>
       <option value="proof">{ar ? 'أدلة محجوبة تحتاج مراجعة' : 'Redacted evidence for review'}</option>
     </select>
-    <button type="button" onClick={() => void download()} className="text-primary underline">{ar ? 'تنزيل' : 'Download'}</button>
+    <button
+      type="button"
+      data-sync-download
+      disabled={downloading}
+      onClick={() => void download()}
+      className="h-9 rounded-[10px] border border-primary/30 bg-primary/10 px-3 font-semibold text-primary hover:bg-primary/20 disabled:opacity-50 transition-colors"
+    >
+      {downloading ? (ar ? 'جارٍ التنزيل...' : 'Downloading...') : (ar ? 'تنزيل' : 'Download')}
+    </button>
   </div>;
 }
 

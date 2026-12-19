@@ -11,10 +11,48 @@ export interface PrintDocumentOptions {
   onPrintError?: (error: unknown) => void;
 }
 
+const PRINT_ASSET_TIMEOUT_MS = 1500;
+
 let closePreview: (() => void) | undefined;
 
 export function closePrintPreview() {
   closePreview?.();
+}
+
+async function waitForPrintAssets(
+  needsFonts: boolean,
+  pendingImgs: HTMLImageElement[],
+  timeoutMs = PRINT_ASSET_TIMEOUT_MS,
+): Promise<void> {
+  const tasks: Promise<unknown>[] = [];
+  if (needsFonts && document.fonts?.ready) {
+    tasks.push(document.fonts.ready.catch(() => undefined));
+  }
+  for (const img of pendingImgs) {
+    if (typeof img.decode === 'function') {
+      tasks.push(img.decode().catch(() => undefined));
+    } else {
+      tasks.push(
+        new Promise<void>(resolve => {
+          img.addEventListener('load', () => resolve(), { once: true });
+          img.addEventListener('error', () => resolve(), { once: true });
+        }),
+      );
+    }
+  }
+  if (tasks.length === 0) return;
+
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.all(tasks),
+      new Promise<void>(resolve => {
+        timerId = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timerId !== undefined) clearTimeout(timerId);
+  }
 }
 
 /** Print the main webview: popup windows and hidden frame printing are unreliable on desktop. */
@@ -47,11 +85,13 @@ export function printDocument(
   const shadow = host.attachShadow({ mode: 'open' });
   // Packaged Tauri adds a per-document style nonce. Without it WebView2
   // rejects the overlay CSS and leaves the preview behind the invoice.
-  const nonce = document.head.querySelector<HTMLStyleElement>('style[nonce]')?.nonce;
+  const nonceEl = document.head.querySelector<HTMLStyleElement>('style[nonce]');
+  const nonce = nonceEl?.nonce || nonceEl?.getAttribute('nonce') || undefined;
   const layout = document.createElement('style');
   if (nonce) layout.nonce = nonce;
   layout.textContent = `:host{position:fixed;inset:0;z-index:2147483647;display:block;background:#eef1f6;color:#191B21;overflow:auto;font:14px "IBM Plex Sans Arabic",Arial,sans-serif}
     .toolbar{position:sticky;top:0;background:#ffffff;padding:12px 18px;display:flex;align-items:center;flex-wrap:wrap;gap:10px;z-index:2;border-bottom:1px solid #C3C6D4;box-shadow:0 1px 3px rgba(0,0,0,.06)}
+    .preview-badge{font-size:12px;font-weight:700;color:#00377D;background:#E8F0FE;border:1px solid #C3C6D4;border-radius:6px;padding:4px 10px}
     button{padding:9px 16px;cursor:pointer;border:1px solid #00377D;border-radius:8px;background:#00377D;color:#ffffff;font:600 13px "IBM Plex Sans Arabic",Arial,sans-serif;transition:opacity 120ms ease}
     button:hover:not(:disabled){opacity:.92}
     button:focus-visible{outline:2px solid #0A4DA6;outline-offset:2px}
@@ -61,11 +101,15 @@ export function printDocument(
     .hint{color:#434752;font-size:12.5px}
     .hint.error{color:#BA1A1A;font-weight:600}
     .paper{background:transparent;margin:20px auto;padding:0 16px 24px;max-width:960px;min-height:70vh}
-    @media print{:host{position:static!important;overflow:visible!important;background:#ffffff}.toolbar{display:none!important}.paper{margin:0;padding:0;max-width:none;min-height:0}}`;
+    @media print{:host{position:static!important;overflow:visible!important;background:#ffffff;visibility:visible!important}.toolbar{display:none!important}.paper,.paper *{visibility:visible!important}.paper{margin:0;padding:0;max-width:none;min-height:0}}`;
 
   const toolbar = document.createElement('div');
   toolbar.className = 'toolbar';
   toolbar.dir = arabic ? 'rtl' : 'ltr';
+
+  const badge = document.createElement('span');
+  badge.className = 'preview-badge';
+  badge.textContent = arabic ? 'معاينة الطباعة' : 'Print Preview';
 
   const printBtn = document.createElement('button');
   printBtn.type = 'button';
@@ -87,15 +131,21 @@ export function printDocument(
   closeBtn.setAttribute('data-action', 'close');
   closeBtn.textContent = arabic ? 'إغلاق' : 'Close';
 
+  const defaultHintText = savePdfBtn
+    ? (arabic
+        ? 'اختر الطابعة أو استخدم «حفظ PDF مباشرة» لحفظ نسخة A4 دون نافذة الطباعة.'
+        : 'Choose your printer or use Save PDF for a direct A4 file.')
+    : (arabic
+        ? 'اضغط «طباعة» لاختيار الطابعة أو حفظ نسخة PDF من نافذة الطباعة.'
+        : 'Click Print to choose your printer or select "Save as PDF" in the print dialog.');
+
   const hint = document.createElement('span');
   hint.className = 'hint';
   hint.setAttribute('role', 'status');
-  hint.textContent = arabic
-    ? 'اختر الطابعة أو استخدم «حفظ PDF مباشرة» لحفظ نسخة A4 دون نافذة الطباعة.'
-    : 'Choose your printer or use Save PDF for a direct A4 file.';
+  hint.textContent = defaultHintText;
 
-  if (savePdfBtn) toolbar.append(printBtn, savePdfBtn, closeBtn, hint);
-  else toolbar.append(printBtn, closeBtn, hint);
+  if (savePdfBtn) toolbar.append(badge, printBtn, savePdfBtn, closeBtn, hint);
+  else toolbar.append(badge, printBtn, closeBtn, hint);
 
   const paper = document.createElement('div');
   paper.className = 'paper';
@@ -178,14 +228,29 @@ export function printDocument(
   window.addEventListener('keydown', onKey, true);
 
   printBtn.onclick = async () => {
+    if (printBtn.disabled) return;
     printBtn.disabled = true;
     hint.className = 'hint';
+    hint.textContent = defaultHintText;
     try {
-      await document.fonts.ready;
-      await Promise.all(Array.from(paper.querySelectorAll('img')).map(img => img.decode().catch(() => undefined)));
+      const needsFonts = Boolean(document.fonts && document.fonts.status !== 'loaded' && document.fonts.ready);
+      const pendingImgs = Array.from(paper.querySelectorAll('img')).filter(
+        img => Boolean(img.getAttribute('src')) && (!img.complete || img.naturalWidth === 0),
+      );
+      // Only yield asynchronously when fonts or images still need decoding;
+      // otherwise call window.print() synchronously inside the user gesture.
+      if (needsFonts || pendingImgs.length > 0) {
+        await waitForPrintAssets(needsFonts, pendingImgs);
+      }
       if (closed) return;
-      if (isTauri()) await invoke('print_document');
-      else window.print();
+      if (isTauri()) {
+        await invoke('print_document');
+      } else {
+        if (typeof window.print !== 'function') {
+          throw new Error('Browser print dialog is unavailable.');
+        }
+        window.print();
+      }
     } catch (error) {
       options?.onPrintError?.(error);
       const msg = arabic
@@ -202,7 +267,7 @@ export function printDocument(
 
   if (savePdfBtn && options?.onSavePdf) {
     savePdfBtn.onclick = async () => {
-      if (!savePdfBtn) return;
+      if (!savePdfBtn || savePdfBtn.disabled) return;
       savePdfBtn.disabled = true;
       hint.className = 'hint';
       try {

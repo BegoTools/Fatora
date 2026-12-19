@@ -8,8 +8,10 @@ import { normalizeInvoice } from '@/components/invoice/invoiceModel';
 import { BUILTIN_SECTORS } from '@/services/sectors';
 import { MAIN_WAREHOUSE_ID } from '@/services/warehouse';
 import { generateBalanceSheet, generateIncomeStatement, previewExchangeTotals } from '@/services/financials';
+import { generateSequentialNumber, parseSequentialSuffix } from '@/services/idAndNumbering';
+import { deduplicateJournalEntryNumbers, nextJournalEntryNumber } from '@/services/journal';
 import { computeNextInvoiceNumbers } from '@/services/saleReplay';
-import { getInvoiceEffectiveRemaining, postEquityVoucher } from '@/services/treasuryControls';
+import { backfillTreasuryOpeningJournals, getInvoiceEffectiveRemaining, postEquityVoucher } from '@/services/treasuryControls';
 import type {
   AppState,
   Customer,
@@ -547,5 +549,67 @@ describe('Fatora ERP QA v1.0.6 -> v1.0.7 Regression Suite', () => {
     ctx = appReducer(ctx, { type: 'DELETE_BRANCH', payload: 'br-spare' });
     expect(ctx.data.branches?.some(b => b.id === 'br-active')).toBe(true);
     expect(ctx.data.branches?.some(b => b.id === 'br-spare')).toBe(false);
+  });
+
+  it('F13 & F6 edge cases: deduplicates colliding JV numbers above max, ignores UUID/timestamp suffixes, and skips redacted backfill while handling zero-balance spent opening', () => {
+    // 1. parseSequentialSuffix / generateSequentialNumber must ignore UUIDs, Date.now() timestamps, and foreign prefixes
+    expect(parseSequentialSuffix('CAP', 'CAP-61ea6b8e-6584-4630-a160-f0370cc69399')).toBe(0);
+    expect(parseSequentialSuffix('RV', 'RV-1734567890123')).toBe(0);
+    expect(parseSequentialSuffix('JV', 'JR-OPEN-0001')).toBe(0);
+    expect(generateSequentialNumber('CAP', ['CAP-61ea6b8e-6584-4630-a160-f0370cc69399', 'CAP-00004'])).toBe('CAP-00005');
+
+    // 2. deduplicateJournalEntryNumbers keeps earliest entry per number and renumbers collisions above max JV-00080
+    const mkJv = (id: string, entryNumber: string, createdAt: string) => ({
+      id, entryNumber, sourceType: 'sale' as const, sourceId: id, date: '2026-12-04',
+      description: id, totalDebit: 10, totalCredit: 10, createdAt,
+      lines: [
+        { accountId: 'acc-1', accountName: 'Main Safe', debit: 10, credit: 0 },
+        { accountId: 'acc-sales-revenue', accountName: 'Sales', debit: 0, credit: 10 },
+      ],
+    });
+    const collided = [
+      mkJv('jv-dup-b', 'JV-00001', '2026-12-04T11:00:00Z'),
+      mkJv('jv-owner-80', 'JV-00080', '2026-12-04T10:30:00Z'),
+      mkJv('jv-orig-1', 'JV-00001', '2026-12-04T09:00:00Z'),
+      mkJv('jv-dup-c', 'JV-00001', '2026-12-04T12:00:00Z'),
+    ];
+    const deduped = deduplicateJournalEntryNumbers(collided);
+    expect(deduped.renumbered).toEqual([
+      { id: 'jv-dup-b', from: 'JV-00001', to: 'JV-00081' },
+      { id: 'jv-dup-c', from: 'JV-00001', to: 'JV-00082' },
+    ]);
+    expect(deduped.entries.find(e => e.id === 'jv-orig-1')?.entryNumber).toBe('JV-00001');
+    expect(new Set(deduped.entries.map(e => e.entryNumber)).size).toBe(4);
+    expect(nextJournalEntryNumber(deduped.entries)).toBe('JV-00083');
+
+    // 3. Redacted POS state must NOT receive synthetic opening backfill
+    const redacted = getDefaultState();
+    redacted.treasuryAccounts[0].balance = 200000;
+    redacted.items = [{ ...makeItem('i-red'), costRedacted: true }];
+    redacted.journalEntries = [];
+    expect(backfillTreasuryOpeningJournals(redacted, { includeEmptyLedger: true }).journalEntries).toEqual([]);
+
+    // 4. Spent-down safe (200,000 opening fully spent -> balance 0, nonOpeningTxNet -200,000) still backfills 200,000
+    const spent = getDefaultState();
+    spent.treasuryAccounts[0].balance = 0;
+    spent.transactions = [{
+      id: 'tr-po', accountId: 'acc-1', accountName: 'Main Safe', type: 'expense', amount: 200000,
+      description: 'Purchase PO-00001', referenceNumber: 'PO-00001', category: 'Purchases',
+      date: '2026-12-04', createdAt: TS, createdBy: 'Owner',
+    }];
+    spent.journalEntries = [{
+      id: 'jv-po', entryNumber: 'JV-00001', sourceType: 'purchase', sourceId: 'po-1',
+      date: '2026-12-04', description: 'PO-00001', totalDebit: 200000, totalCredit: 200000, createdAt: TS,
+      lines: [
+        { accountId: 'acc-inventory', accountName: 'Inventory', debit: 200000, credit: 0 },
+        { accountId: 'acc-1', accountName: 'Main Safe', debit: 0, credit: 200000 },
+      ],
+    }];
+    const fixedSpent = backfillTreasuryOpeningJournals(spent);
+    const bsSpent = generateBalanceSheet(fixedSpent, '2026-12-31');
+    expect(bsSpent.treasuryIntegrity.hasDiscrepancy).toBe(false);
+    expect(bsSpent.treasuryIntegrity.totalGlCashBalance).toBe(0);
+    expect(bsSpent.totalAssets).toBe(200000);
+    expect(bsSpent.totalLiabilitiesAndEquity).toBe(200000);
   });
 });

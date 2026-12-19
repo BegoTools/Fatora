@@ -305,6 +305,23 @@ export function createSyncEngine<T>(
       }
 
       if (envelope.version !== operation.baseVersion) {
+        // If remote already contains the exact same payload snapshot, advance
+        // cleanly instead of surfacing a false-positive conflict.
+        if (envelope.state !== null && envelope.state !== undefined) {
+          const remoteHash = payloadFingerprint(JSON.stringify(envelope.state));
+          const localHash = payloadFingerprint(JSON.stringify(operation.payload));
+          if (remoteHash === localHash) {
+            runtime.queue.shift();
+            runtime.knownVersion = Math.max(runtime.knownVersion, envelope.version);
+            runtime.lastPayloadHash = remoteHash;
+            runtime.lastError = null;
+            runtime.conflict = null;
+            runtime.legacyMigrationApproved = false;
+            syncedVersion = runtime.knownVersion;
+            save();
+            continue;
+          }
+        }
         const conflict: SyncConflict<T> = { operation, remoteVersion: envelope.version, detectedAt: now(), reason: 'remote_version_advanced' };
         runtime.conflict = conflict;
         runtime.lastError = 'Remote data changed on another device; choose how to resolve the conflict.';
@@ -365,7 +382,17 @@ export function createSyncEngine<T>(
     save();
   };
 
-  return { enqueueSnapshot, flush, resolveConflict, getState: snapshot, ready };
+  const clearConflict = (acceptedPayload?: T): void => {
+    runtime.conflict = null;
+    runtime.lastError = null;
+    if (acceptedPayload !== undefined) {
+      runtime.queue = [];
+      runtime.lastPayloadHash = payloadFingerprint(JSON.stringify(acceptedPayload));
+    }
+    save();
+  };
+
+  return { enqueueSnapshot, flush, resolveConflict, clearConflict, getState: snapshot, ready };
 }
 
 export function emptyEnvelope<T>(): SyncEnvelope<T> {

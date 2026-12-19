@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
-import { Barcode, ImagePlus, Package, Printer, Ruler, Tag, Upload, X } from 'lucide-react';
+import { AlertTriangle, Barcode, Download, ImagePlus, Package, Printer, Ruler, Tag, Upload, X } from 'lucide-react';
 import { printDocument } from '@/services/printDocument';
 import type { Category, Item, ItemSubUnit, Supplier } from '@/types';
 import type { Warehouse } from '@/services/warehouse';
@@ -112,12 +112,16 @@ interface InventoryModalsProps {
   // Import Modal
   importModal: boolean;
   importRows: ValidatedImportRow[];
+  importUnmappedHeaders: string[];
+  importWarehouseId: string;
   validImportRows: ValidatedImportRow[];
   invalidImportCount: number;
   totalImportOpeningValue: number;
   importPostOpeningJournal: boolean;
   onCloseImportModal: () => void;
   onImportFileChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
+  onImportWarehouseIdChange: (v: string) => void;
+  onDownloadImportTemplate: (format: 'xlsx' | 'csv') => void;
   onImportPostOpeningJournalChange: (v: boolean) => void;
   onConfirmImport: () => void;
 
@@ -131,6 +135,7 @@ interface InventoryModalsProps {
 
 export function InventoryModals(props: InventoryModalsProps) {
   const { t } = useTranslation();
+  const barcodeContainerRef = useRef<HTMLDivElement>(null);
   const {
     isRTL,
     currency,
@@ -193,12 +198,16 @@ export function InventoryModals(props: InventoryModalsProps) {
     onApplyBulkPrice,
     importModal,
     importRows,
+    importUnmappedHeaders,
+    importWarehouseId,
     validImportRows,
     invalidImportCount,
     totalImportOpeningValue,
     importPostOpeningJournal,
     onCloseImportModal,
     onImportFileChange,
+    onImportWarehouseIdChange,
+    onDownloadImportTemplate,
     onImportPostOpeningJournalChange,
     onConfirmImport,
     barcodeModal,
@@ -618,6 +627,11 @@ export function InventoryModals(props: InventoryModalsProps) {
         open={importModal}
         onClose={onCloseImportModal}
         title={`${t('common.import')} (${t('common.items')})`}
+        subtitle={
+          isRTL
+            ? 'يدعم ملفات Excel (.xlsx, .xls) و CSV (.csv) بما فيها ملفات التصدير من الجرد مباشرة.'
+            : 'Supports Excel (.xlsx, .xls) and CSV (.csv), including workbooks exported directly from Inventory.'
+        }
         icon={<Upload size={18} />}
         size="3xl"
         footer={
@@ -636,12 +650,91 @@ export function InventoryModals(props: InventoryModalsProps) {
         }
       >
         <div className="space-y-4">
-          <input
-            type="file"
-            accept=".xlsx,.xls,.csv"
-            onChange={onImportFileChange}
-            className="w-full text-sm text-muted-foreground file:me-3 file:px-3 file:py-1.5 file:rounded-[10px] file:border-0 file:text-sm file:font-medium file:bg-primary file:text-primary-foreground hover:file:opacity-90 cursor-pointer"
-          />
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-surface-container-low p-3">
+            <div className="text-xs text-muted-foreground space-y-0.5">
+              <p className="font-medium text-foreground">
+                {isRTL ? 'الأعمدة المدعومة للاستيراد:' : 'Supported import columns:'}
+              </p>
+              <p>
+                {isRTL
+                  ? 'الباركود / الكود، الاسم، الفئة، الوحدة، سعر الشراء، سعر البيع، سعر الجملة، الكمية / المخزون الافتتاحي / المخزون الحالي، الحد الأدنى.'
+                  : 'Barcode / Code, Name, Category, Unit, Purchase Price, Sale Price, Wholesale Price, Stock / Current Stock / Opening Stock / Qty, Min Stock.'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => onDownloadImportTemplate('xlsx')}
+                className="gap-1.5 text-xs"
+              >
+                <Download size={13} />
+                <span>{isRTL ? 'قالب Excel' : 'Excel Template'}</span>
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => onDownloadImportTemplate('csv')}
+                className="gap-1.5 text-xs"
+              >
+                <Download size={13} />
+                <span>{isRTL ? 'قالب CSV' : 'CSV Template'}</span>
+              </Button>
+            </div>
+          </div>
+
+          <div className={`grid grid-cols-1 ${authorizedWarehouses.length > 1 ? 'sm:grid-cols-2' : ''} gap-3 items-end`}>
+            <div>
+              <label className="block text-xs font-medium text-muted-foreground mb-1">
+                {isRTL ? 'ملف Excel أو CSV' : 'Excel (.xlsx, .xls) or CSV (.csv) file'}
+              </label>
+              <input
+                type="file"
+                accept=".xlsx,.xls,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
+                onChange={onImportFileChange}
+                className="w-full text-sm text-muted-foreground file:me-3 file:px-3 file:py-1.5 file:rounded-[10px] file:border-0 file:text-sm file:font-medium file:bg-primary file:text-primary-foreground hover:file:opacity-90 cursor-pointer"
+              />
+            </div>
+            {authorizedWarehouses.length > 1 && (
+              <div>
+                <label className="block text-xs font-medium text-muted-foreground mb-1">
+                  {isRTL ? 'مخزن الرصيد الافتتاحي' : 'Opening Stock Warehouse'}
+                </label>
+                <select
+                  value={importWarehouseId}
+                  onChange={e => onImportWarehouseIdChange(e.target.value)}
+                  className={inp}
+                >
+                  {authorizedWarehouses.map(wh => (
+                    <option key={wh.id} value={wh.id}>
+                      {isRTL ? wh.nameAr : wh.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+
+          {importUnmappedHeaders.length > 0 && (
+            <div
+              role="alert"
+              data-testid="import-unmapped-headers-warning"
+              className="flex items-start gap-2.5 rounded-xl border border-amber-600/40 bg-amber-500/12 p-3 text-xs text-amber-900 dark:text-amber-200"
+            >
+              <AlertTriangle size={16} className="shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+              <div className="space-y-1">
+                <p className="font-semibold">
+                  {isRTL
+                    ? 'توجد أعمدة غير معروفة في الملف وسيتم تجاهلها:'
+                    : 'Unrecognized columns in this file will be ignored:'}
+                </p>
+                <p className="font-mono break-words">{importUnmappedHeaders.join(', ')}</p>
+              </div>
+            </div>
+          )}
+
           {importRows.length > 0 && (
             <div className="flex flex-col gap-3">
               <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -722,10 +815,14 @@ export function InventoryModals(props: InventoryModalsProps) {
             <Button
               type="button"
               onClick={() => {
-                const labels = document.querySelector('.print-barcodes');
-                if (labels) {
-                  printDocument(`<!doctype html><html><head><title>Barcodes</title><style>body{font-family:Arial}.labels{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.labels>div{border:1px solid #ddd;text-align:center;padding:12px;break-inside:avoid}svg{max-width:100%;height:60px}</style></head><body><div class="labels">${labels.innerHTML}</div></body></html>`);
+                const labels = barcodeContainerRef.current || document.querySelector('.print-barcodes');
+                if (!labels || selectedItems.length === 0) {
+                  toast.error(isRTL ? 'لا توجد ملصقات باركود جاهزة للطباعة.' : 'No barcode labels ready to print.');
+                  return;
                 }
+                const dir = isRTL ? 'rtl' : 'ltr';
+                const title = isRTL ? 'طباعة الباركود' : 'Barcodes';
+                printDocument(`<!doctype html><html dir="${dir}"><head><meta charset="utf-8" /><title>${title}</title><style>body{font-family:"IBM Plex Sans Arabic",Arial,sans-serif;margin:0;padding:12px;color:#191B21}.labels{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.labels>div{background:#fff;border:1px solid #C3C6D4;border-radius:8px;text-align:center;padding:12px;break-inside:avoid;page-break-inside:avoid}p{margin:4px 0 0;font-size:12px;color:#191B21}svg{max-width:100%;height:60px}@media print{body{padding:0}}</style></head><body><div class="labels">${labels.innerHTML}</div></body></html>`);
               }}
             >
               <Printer size={16} />
@@ -734,7 +831,7 @@ export function InventoryModals(props: InventoryModalsProps) {
           </>
         }
       >
-        <div className="print-barcodes grid grid-cols-2 sm:grid-cols-3 gap-3">
+        <div ref={barcodeContainerRef} className="print-barcodes grid grid-cols-2 sm:grid-cols-3 gap-3">
           {selectedItems.map(item => (
             <div key={item.id} className="border border-border rounded-xl p-3 text-center bg-surface-container-low">
               <BarcodeLabel value={item.barcode} />

@@ -18,7 +18,7 @@ import type {
   UniversalBlockZone,
   UniversalFieldId,
 } from '@/types';
-import { type NormalizedInvoice } from './invoiceModel';
+import { formatMoney, type NormalizedInvoice } from './invoiceModel';
 import { A4_WIDTH_PX } from './invoicePagination';
 import { matchesDisplayRule } from './invoiceDesignSchema';
 import {
@@ -987,6 +987,26 @@ export function InvoiceUniversalDocument({
                           </span>
                         </div>
                       ))}
+                      {!vm.tendersCard && (invoice.payments?.changeAmount ?? 0) > 0 && (
+                        <>
+                          <div className="flex items-center justify-between gap-3 text-[13.5px] leading-[20px] pt-2 mt-0.5 border-t" style={{ borderColor: u.colors.borderColor }}>
+                            <span style={{ color: u.colors.mutedColor }}>
+                              {isRTL ? 'المبلغ المُسلَّم من العميل' : 'Amount Tendered'}
+                            </span>
+                            <span className="tabular-nums whitespace-nowrap font-medium" style={{ color: u.colors.textColor }}>
+                              <bdi dir="ltr">{formatMoney(invoice.payments!.tenderedAmount, vm.currencySymbol)}</bdi>
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-3 text-[13.5px] leading-[20px]">
+                            <span style={{ color: u.colors.mutedColor }}>
+                              {isRTL ? 'المتبقي للعميل (فكّة)' : 'Change Returned'}
+                            </span>
+                            <span className="tabular-nums whitespace-nowrap font-semibold text-[#006C47]">
+                              <bdi dir="ltr">{formatMoney(invoice.payments!.changeAmount, vm.currencySymbol)}</bdi>
+                            </span>
+                          </div>
+                        </>
+                      )}
                     </div>
                   )}
 

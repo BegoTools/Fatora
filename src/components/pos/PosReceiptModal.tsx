@@ -5,6 +5,7 @@ import { Printer } from 'lucide-react';
 import type { SaleInvoice } from '@/types';
 import { CodeToken } from '@/components/ui/CodeToken';
 import { Button } from '@/components/ui/button';
+import { computeReceiptPaymentDisplay } from './posSession';
 
 interface PosReceiptModalProps {
   isRTL: boolean;
@@ -47,6 +48,8 @@ export function PosReceiptModal({
       : receiptStatus === 'conflict'
         ? 'bg-amber-500/15 text-amber-900 dark:text-amber-200 border-amber-600/40'
         : 'bg-primary/10 text-primary border-primary/25';
+
+  const paymentDisplay = computeReceiptPaymentDisplay(invoice);
 
   return (
     <div data-sale-id={invoice.id} role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-[1px]">
@@ -134,6 +137,34 @@ export function PosReceiptModal({
           <div className="flex justify-between text-lg font-bold pt-1">
             <span className="font-headline">{t('sales.total')}</span>
             <bdi dir="ltr" className="font-headline text-primary tabular-nums">{formatCurrency(invoice.total)}</bdi>
+          </div>
+          <div className="border-t border-dashed border-border mt-2 pt-2 space-y-1 text-sm">
+            <div className="flex justify-between">
+              <span className="text-muted-foreground">{t('sales.amountPaid')}</span>
+              <bdi
+                dir="ltr"
+                data-testid="receipt-amount-paid"
+                className={`font-mono font-medium tabular-nums ${paymentDisplay.amountPaidDisplay > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground'}`}
+              >
+                {formatCurrency(paymentDisplay.amountPaidDisplay)}
+              </bdi>
+            </div>
+            {paymentDisplay.change > 0 && (
+              <div className="flex justify-between font-semibold text-emerald-600 dark:text-emerald-400">
+                <span>{t('sales.change')}</span>
+                <bdi dir="ltr" data-testid="receipt-change" className="font-mono tabular-nums">
+                  {formatCurrency(paymentDisplay.change)}
+                </bdi>
+              </div>
+            )}
+            {paymentDisplay.remaining > 0 && (
+              <div className="flex justify-between font-semibold text-amber-600 dark:text-amber-400">
+                <span>{t('common.remaining')}</span>
+                <bdi dir="ltr" data-testid="receipt-remaining" className="font-mono tabular-nums">
+                  {formatCurrency(paymentDisplay.remaining)}
+                </bdi>
+              </div>
+            )}
           </div>
         </div>
 

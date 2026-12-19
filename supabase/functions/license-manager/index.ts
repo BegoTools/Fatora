@@ -754,18 +754,25 @@ Deno.serve(async (req: Request) => {
   const deviceFp = cleanText(body.deviceFingerprint, 128);
   const teamId = cleanText(body.teamId, 64);
   if (action === "trial") {
-    if (!caller.userId || !isUuid(teamId)) return jsonResponse({ ok: false }, 403);
-    const member = await serviceClient.from("team_members").select("id")
-      .eq("team_id", teamId).eq("user_id", caller.userId).eq("status", "active").maybeSingle();
-    if (member.error) return jsonResponse({ ok: false }, 503);
-    if (!member.data) return jsonResponse({ ok: false }, 403);
+    if (!caller.userId) {
+      return jsonResponse({ ok: false, reason: "auth_required", error: "Authentication session expired or missing" }, 401);
+    }
+    if (!isUuid(teamId)) {
+      return jsonResponse({ ok: false, reason: "invalid_team", error: "Invalid team identifier" }, 400);
+    }
+    const member = await serviceClient.from("team_members").select("id, status")
+      .eq("team_id", teamId).eq("user_id", caller.userId).maybeSingle();
+    if (member.error) return jsonResponse({ ok: false, reason: "service_unavailable" }, 503);
+    if (!member.data || (member.data.status != null && member.data.status !== "active")) {
+      return jsonResponse({ ok: false, reason: "membership_denied" }, 403);
+    }
     const team = await serviceClient.from("teams").select("created_at").eq("id", teamId).single();
-    if (team.error || !team.data?.created_at) return jsonResponse({ ok: false }, 503);
+    if (team.error || !team.data?.created_at) return jsonResponse({ ok: false, reason: "service_unavailable" }, 503);
     try {
       const result = await issueTeamTrial(teamId, team.data.created_at, Deno.env.get("TRIAL_PRIVATE_KEY"));
       return jsonResponse({ ok: true, ...result });
     } catch {
-      return jsonResponse({ ok: false }, 503);
+      return jsonResponse({ ok: false, reason: "service_unavailable" }, 503);
     }
   }
   const geo = await resolveGeo(req);

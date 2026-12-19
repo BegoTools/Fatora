@@ -22,6 +22,8 @@ import { CodeToken } from '@/components/ui/CodeToken';
 import { Button } from '@/components/ui/button';
 import { ModalShell } from '@/components/ui/ModalShell';
 
+const ATTENDANCE_TOAST_ID = 'hr-attendance-saved';
+
 export function HR() {
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
@@ -123,11 +125,10 @@ export function HR() {
       salary: round2(salary),
       commissionRate: round2(commissionRate),
     };
-    if (editingEmployee) {
-      dispatch({ type: 'UPDATE_EMPLOYEE', payload: { ...editingEmployee, ...payload } as Employee });
-    } else {
-      dispatch({ type: 'ADD_EMPLOYEE', payload: { ...payload, id: generateId('emp'), createdAt: new Date().toISOString() } as Employee });
-    }
+    const saved = editingEmployee
+      ? dispatch({ type: 'UPDATE_EMPLOYEE', payload: { ...editingEmployee, ...payload } as Employee })
+      : dispatch({ type: 'ADD_EMPLOYEE', payload: { ...payload, id: generateId('emp'), createdAt: new Date().toISOString() } as Employee });
+    if (!saved) return;
     setShowEmployeeModal(false);
     setEditingEmployee(null);
     setNewUserPassword('');
@@ -231,12 +232,10 @@ export function HR() {
     const emp = employees.find(e => e.id === advanceForm.employeeId);
     const normalized = { ...advanceForm, amount: round2(amount), repaidAmount: round2(repaid) } as EmployeeAdvance;
     const status = advanceStatusOf(normalized);
-    if (editingAdvance) {
-      dispatch({ type: 'UPDATE_EMPLOYEE_ADVANCE', payload: { ...editingAdvance, ...normalized, employeeName: emp?.name || '', status } as EmployeeAdvance });
-    } else {
-      const newAdvance = { ...normalized, id: generateId('adv'), employeeName: emp?.name || '', status, createdAt: new Date().toISOString() } as EmployeeAdvance;
-      dispatch({ type: 'ADD_EMPLOYEE_ADVANCE', payload: newAdvance });
-    }
+    const saved = editingAdvance
+      ? dispatch({ type: 'UPDATE_EMPLOYEE_ADVANCE', payload: { ...editingAdvance, ...normalized, employeeName: emp?.name || '', status } as EmployeeAdvance })
+      : dispatch({ type: 'ADD_EMPLOYEE_ADVANCE', payload: { ...normalized, id: generateId('adv'), employeeName: emp?.name || '', status, createdAt: new Date().toISOString() } as EmployeeAdvance });
+    if (!saved) return;
     setShowAdvanceModal(false);
     setEditingAdvance(null);
     toast.success(t('notifications.saved'));
@@ -244,7 +243,7 @@ export function HR() {
 
   const handleDeleteAdvance = (id: string) => {
     if (confirm(t('notifications.confirmDelete'))) {
-      dispatch({ type: 'DELETE_EMPLOYEE_ADVANCE', payload: id });
+      if (!dispatch({ type: 'DELETE_EMPLOYEE_ADVANCE', payload: id })) return;
       toast.success(isRTL ? 'تم حذف السلفة.' : 'Advance deleted.');
     }
   };
@@ -267,7 +266,7 @@ export function HR() {
           : `Confirm advance repayment of ${formatCurrency(remaining)} into ${safeLabel}?`,
       );
       if (!confirmed) return;
-      dispatch({ type: 'UPDATE_EMPLOYEE_ADVANCE', payload: { ...a, repaidAmount: a.amount, status: 'repaid' } as EmployeeAdvance });
+      if (!dispatch({ type: 'UPDATE_EMPLOYEE_ADVANCE', payload: { ...a, repaidAmount: a.amount, status: 'repaid' } as EmployeeAdvance })) return;
       toast.success(isRTL ? `تم تسجيل سداد السلفة (${formatCurrency(remaining)}).` : `Advance repaid (${formatCurrency(remaining)}).`);
     } finally {
       repayingAdvanceRef.current.delete(a.id);
@@ -278,43 +277,59 @@ export function HR() {
   const handleCheckIn = (employeeId: string) => {
     const today = toLocalDateKey();
     if (selectedDate > today) {
-      toast.error(isRTL ? 'لا يمكن تسجيل حضور لتاريخ مستقبلي.' : 'Cannot record attendance for a future date.');
+      toast.error(isRTL ? 'لا يمكن تسجيل حضور لتاريخ مستقبلي.' : 'Cannot record attendance for a future date.', {
+        id: ATTENDANCE_TOAST_ID,
+      });
       return;
     }
+    const emp = employees.find(e => e.id === employeeId);
+    const empLabel = emp ? (isRTL ? (emp.nameAr || emp.name) : (emp.name || emp.nameAr)) : '';
     const existing = todayAttendance.find(a => a.employeeId === employeeId);
-    if (existing) {
-      dispatch({ type: 'UPDATE_ATTENDANCE', payload: { ...existing, checkIn: new Date().toTimeString().substring(0, 5) } });
-    } else {
-      const emp = employees.find(e => e.id === employeeId);
-      const newRecord: AttendanceRecord = {
-        id: generateId('att'), employeeId, employeeName: emp?.name || '',
-        date: selectedDate, checkIn: new Date().toTimeString().substring(0, 5), checkOut: '',
-        status: 'present', notes: '',
-      };
-      dispatch({ type: 'ADD_ATTENDANCE', payload: newRecord });
-    }
-    toast.success(t('notifications.saved'));
+    const saved = existing
+      ? dispatch({ type: 'UPDATE_ATTENDANCE', payload: { ...existing, checkIn: new Date().toTimeString().substring(0, 5) } })
+      : dispatch({
+          type: 'ADD_ATTENDANCE',
+          payload: {
+            id: generateId('att'), employeeId, employeeName: emp?.name || '',
+            date: selectedDate, checkIn: new Date().toTimeString().substring(0, 5), checkOut: '',
+            status: 'present', notes: '',
+          },
+        });
+    if (!saved) return;
+    toast.success(t('notifications.saved'), {
+      id: ATTENDANCE_TOAST_ID,
+      description: empLabel ? `${empLabel} — ${t('hr.checkIn')}` : undefined,
+    });
   };
 
   const handleCheckOut = (employeeId: string) => {
     const existing = todayAttendance.find(a => a.employeeId === employeeId);
     if (existing) {
-      dispatch({ type: 'UPDATE_ATTENDANCE', payload: { ...existing, checkOut: new Date().toTimeString().substring(0, 5) } });
-      toast.success(t('notifications.saved'));
+      const emp = employees.find(e => e.id === employeeId);
+      const empLabel = emp ? (isRTL ? (emp.nameAr || emp.name) : (emp.name || emp.nameAr)) : existing.employeeName;
+      if (!dispatch({ type: 'UPDATE_ATTENDANCE', payload: { ...existing, checkOut: new Date().toTimeString().substring(0, 5) } })) return;
+      toast.success(t('notifications.saved'), {
+        id: ATTENDANCE_TOAST_ID,
+        description: empLabel ? `${empLabel} — ${t('hr.checkOut')}` : undefined,
+      });
     }
   };
 
   const handleDeleteAttendance = (record: AttendanceRecord) => {
     if (!window.confirm(t('notifications.confirmDelete'))) return;
-    dispatch({ type: 'DELETE_ATTENDANCE', payload: record.id });
-    toast.success(isRTL ? 'تم حذف سجل الحضور.' : 'Attendance record deleted.');
+    if (!dispatch({ type: 'DELETE_ATTENDANCE', payload: record.id })) return;
+    toast.success(isRTL ? 'تم حذف سجل الحضور.' : 'Attendance record deleted.', {
+      id: ATTENDANCE_TOAST_ID,
+    });
   };
 
   const handleSaveAttendanceEdit = () => {
     if (!editingAttendance) return;
-    dispatch({ type: 'UPDATE_ATTENDANCE', payload: editingAttendance });
+    if (!dispatch({ type: 'UPDATE_ATTENDANCE', payload: editingAttendance })) return;
     setEditingAttendance(null);
-    toast.success(t('notifications.saved'));
+    toast.success(t('notifications.saved'), {
+      id: ATTENDANCE_TOAST_ID,
+    });
   };
 
   const getStatusIcon = (status: string) => {
@@ -428,7 +443,7 @@ export function HR() {
           : `Pay salary for ${pay.employeeName} of ${formatCurrency(pay.netSalary)} from ${safeLabel}?`,
       );
       if (!confirmed) return;
-      dispatch({ type: 'UPDATE_PAYROLL', payload: { ...pay, status: 'paid' } });
+      if (!dispatch({ type: 'UPDATE_PAYROLL', payload: { ...pay, status: 'paid' } })) return;
       toast.success(isRTL ? `تم صرف راتب ${pay.employeeName} (${formatCurrency(pay.netSalary)}).` : `Paid ${pay.employeeName} (${formatCurrency(pay.netSalary)}).`);
     } finally {
       payingPayrollRef.current.delete(pay.id);
@@ -707,7 +722,7 @@ export function HR() {
                                     return;
                                   }
                                   if (!confirm(t('notifications.confirmDelete'))) return;
-                                  if (emp.userId) dispatch({ type: 'UPDATE_EMPLOYEE', payload: { ...emp, userId: undefined } as Employee });
+                                  if (emp.userId && !dispatch({ type: 'UPDATE_EMPLOYEE', payload: { ...emp, userId: undefined } as Employee })) return;
                                   dispatch({ type: 'DELETE_EMPLOYEE', payload: emp.id });
                                 }}
                               >

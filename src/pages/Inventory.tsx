@@ -36,8 +36,14 @@ import {
 } from '@/services/warehouse';
 import { PageAIInput } from '@/components/ai/PageAIInput';
 import { exportInventoryToExcel } from '@/services/exportInventory';
-import { MAX_IMPORT_ROWS, sanitizeWorkbookRows } from '@/services/excel';
-import { parseStrictNumber } from '@/lib/validation';
+import {
+  MAX_WORKBOOK_BYTES,
+  buildInventoryImportTemplateCsv,
+  buildInventoryImportTemplateExcel,
+  readSpreadsheetInput,
+  validateInventoryImportRows,
+} from '@/services/excel';
+import { saveFile } from '@/services/saveFile';
 import { round2 } from '@/lib/money';
 import { PageHeader } from '@/components/ui/PageHeader';
 import { StatCard } from '@/components/ui/StatCard';
@@ -47,13 +53,12 @@ import { CodeToken } from '@/components/ui/CodeToken';
 import { StateFeedback } from '@/components/ui/StateFeedback';
 import { InventoryWarehousesTab } from '@/components/inventory/InventoryWarehousesTab';
 import { InventoryTransfersTab } from '@/components/inventory/InventoryTransfersTab';
-import { InventoryCountsTab } from '@/components/inventory/InventoryCountsTab';
+import { InventoryCountsTab, resolveStockCountLinesForSave } from '@/components/inventory/InventoryCountsTab';
 import { InventoryCatalogTab } from '@/components/inventory/InventoryCatalogTab';
 import { InventoryModals, type StockAction, type ValidatedImportRow } from '@/components/inventory/InventoryModals';
 
 const NEW_CATEGORY_VALUE = '__new__';
 const CATEGORY_COLORS = ['#00377D', '#0A4DA6', '#006C47', '#D97706', '#BA1A1A', '#434752', '#01A870'];
-const MAX_IMPORT_FILE_BYTES = 10 * 1024 * 1024;
 
 type FilterStatus = 'all' | 'in_stock' | 'low_stock' | 'out_of_stock';
 type InventoryTab = 'items' | 'warehouses' | 'transfers' | 'counts' | 'catalog';
@@ -115,10 +120,12 @@ export function Inventory() {
   const [priceCategory, setPriceCategory] = useState<string>('all');
   const [pricePreviewConfirm, setPricePreviewConfirm] = useState(false);
 
-  // excel import & barcode printing
+  // excel & csv import & barcode printing
   const [importModal, setImportModal] = useState(false);
   const [importRows, setImportRows] = useState<ValidatedImportRow[]>([]);
-  const [importPostOpeningJournal, setImportPostOpeningJournal] = useState(true);
+  const [importUnmappedHeaders, setImportUnmappedHeaders] = useState<string[]>([]);
+  const [importWarehouseId, setImportWarehouseId] = useState(defaultWarehouseId);
+  const [importPostOpeningJournal, setImportPostOpeningJournal] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [barcodeModal, setBarcodeModal] = useState(false);
 
@@ -264,7 +271,7 @@ export function Inventory() {
     }
   };
 
-  const resolveCategoryId = (): string => {
+  const resolveCategoryId = (): string | null => {
     if (formData.categoryId !== NEW_CATEGORY_VALUE) return formData.categoryId || '';
     const en = newCategoryName.trim();
     const ar = newCategoryNameAr.trim();
@@ -277,7 +284,7 @@ export function Inventory() {
       color: CATEGORY_COLORS[categories.length % CATEGORY_COLORS.length],
       createdAt: new Date().toISOString(),
     };
-    dispatch({ type: 'ADD_CATEGORY', payload: newCategory });
+    if (!dispatch({ type: 'ADD_CATEGORY', payload: newCategory })) return null;
     return newCategory.id;
   };
 
@@ -315,6 +322,7 @@ export function Inventory() {
       return;
     }
     const categoryId = resolveCategoryId();
+    if (categoryId === null) return;
     const payload: Item = {
       ...emptyForm(categoryId),
       ...formData,
@@ -457,16 +465,16 @@ export function Inventory() {
       toast.warning(isRTL ? 'لا توجد أصناف مطابقة للتحديث' : 'No matching items to update');
       return;
     }
-    bulkPricePreview.forEach(({ item, nextPrice }) => {
-      dispatch({
+    for (const { item, nextPrice } of bulkPricePreview) {
+      if (!dispatch({
         type: 'UPDATE_ITEM',
         payload: {
           ...item,
           ...(priceMode === 'margin' ? { profitMargin: val } : {}),
           salePrice: nextPrice,
         },
-      });
-    });
+      })) return;
+    }
     toast.success(
       isRTL
         ? `تم تحديث أسعار ${bulkPricePreview.length} صنف بنجاح`
@@ -491,124 +499,81 @@ export function Inventory() {
     }
   };
 
+  const handleDownloadImportTemplate = async (format: 'xlsx' | 'csv') => {
+    try {
+      const saved = format === 'xlsx'
+        ? await saveFile(
+            new Blob([buildInventoryImportTemplateExcel(isRTL)], {
+              type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            }),
+            'inventory_import_template.xlsx',
+          )
+        : await saveFile(
+            new Blob([buildInventoryImportTemplateCsv(isRTL)], { type: 'text/csv;charset=utf-8' }),
+            'inventory_import_template.csv',
+          );
+      if (saved) {
+        toast.success(
+          isRTL
+            ? `تم تحميل قالب الاستيراد (${format.toUpperCase()})`
+            : `Import template (${format.toUpperCase()}) downloaded`,
+        );
+      }
+    } catch {
+      toast.error(isRTL ? 'تعذر إنشاء قالب الاستيراد.' : 'Could not generate import template.');
+    }
+  };
+
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > MAX_IMPORT_FILE_BYTES) {
+    if (file.size > MAX_WORKBOOK_BYTES) {
       toast.error(isRTL ? 'ملف الاستيراد كبير جدًا. الحد الأقصى 10 ميجابايت.' : 'Import file too large. Max 10 MB.');
       e.target.value = '';
       return;
     }
     const isCsv = file.name.toLowerCase().endsWith('.csv');
     const reader = new FileReader();
-    reader.onload = async (ev) => {
+    reader.onload = (ev) => {
       try {
-        const XLSX = await import('xlsx');
-        const wb = isCsv
-          ? XLSX.read(String(ev.target?.result || ''), {
-              type: 'string', raw: true, cellFormula: false, cellHTML: false, sheetRows: MAX_IMPORT_ROWS + 1,
-            })
-          : XLSX.read(ev.target?.result as ArrayBuffer, {
-              type: 'array', raw: true, cellFormula: false, cellHTML: false, bookVBA: false, WTF: false, sheetRows: MAX_IMPORT_ROWS + 1,
-            });
-        const ws = wb.Sheets[wb.SheetNames[0]];
-        const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { raw: true, defval: '' });
-        const rows = sanitizeWorkbookRows(rawRows);
-        const pick = (row: Record<string, unknown>, ...prefixes: string[]): unknown => {
-          for (const key of prefixes) {
-            if (row[key] !== undefined && row[key] !== '') return row[key];
-          }
-          for (const [k, v] of Object.entries(row)) {
-            if (v !== undefined && v !== '' && prefixes.some(p => k.toLowerCase().startsWith(p.toLowerCase()))) return v;
-          }
-          return undefined;
-        };
-
-        const existingBarcodes = new Set(items.map(i => i.barcode.trim().toLowerCase()).filter(Boolean));
-        const fileBarcodes = new Set<string>();
-
-        const validated: ValidatedImportRow[] = rows.map((r, idx) => {
-          const errors: string[] = [];
-          const nameEn = String(pick(r, 'name', 'Item Name (EN)', 'اسم الصنف') || '').trim();
-          const nameAr = String(pick(r, 'nameAr', 'اسم الصنف (AR) / Item Name', 'اسم الصنف (AR)') || nameEn).trim();
-          const barcode = String(pick(r, 'barcode', 'الكود / Code', 'Code', 'الكود') || '').trim();
-          const categoryLabel = String(pick(r, 'category', 'categoryId', 'الفئة / Category', 'الفئة') || '').trim();
-          const matchedCat = categories.find(c =>
-            c.id === categoryLabel ||
-            c.name.toLowerCase() === categoryLabel.toLowerCase() ||
-            c.nameAr.toLowerCase() === categoryLabel.toLowerCase() ||
-            getCategoryName(c.id).toLowerCase() === categoryLabel.toLowerCase(),
-          );
-
-          if (!nameEn && !nameAr) errors.push(isRTL ? 'اسم الصنف مطلوب' : 'Name required');
-          if (!barcode) {
-            errors.push(isRTL ? 'الباركود مطلوب' : 'Barcode required');
-          } else {
-            const normBc = barcode.toLowerCase();
-            if (existingBarcodes.has(normBc)) errors.push(isRTL ? 'الباركود موجود مسبقًا في المخزون' : 'Duplicate barcode (already exists)');
-            else if (fileBarcodes.has(normBc)) errors.push(isRTL ? 'باركود مكرر داخل الملف' : 'Duplicate barcode in file');
-            else fileBarcodes.add(normBc);
-          }
-
-          const parseField = (raw: unknown, labelAr: string, labelEn: string, max?: number) => {
-            const res = parseStrictNumber(raw, { allowNegative: false, max, defaultWhenEmpty: 0 });
-            if (!res.ok) {
-              const reasonLabel = res.reason === 'negative'
-                ? (isRTL ? 'سالب' : 'negative')
-                : res.reason === 'exceeds_max'
-                  ? (isRTL ? `يتجاوز الحد (${max})` : `exceeds max (${max})`)
-                  : (isRTL ? 'قيمة رقمية غير صالحة' : 'invalid number');
-              errors.push(`${isRTL ? labelAr : labelEn}: ${reasonLabel}`);
-              return 0;
-            }
-            return res.value;
-          };
-
-          const purchasePrice = parseField(pick(r, 'purchasePrice', 'سعر الشراء / Purchase Price', 'Purchase Price'), 'سعر الشراء', 'Purchase price');
-          const salePrice = parseField(pick(r, 'salePrice', 'سعر البيع / Sale Price', 'Sale Price'), 'سعر البيع', 'Sale price');
-          const wholesalePrice = parseField(pick(r, 'wholesalePrice', 'سعر الجملة / Wholesale Price', 'Wholesale Price'), 'سعر الجملة', 'Wholesale price');
-          const stockQuantity = parseField(pick(r, 'stockQuantity', 'الكمية / Qty', 'Qty', 'الكمية'), 'الكمية', 'Stock qty', 1_000_000);
-          const minStockLevel = parseField(pick(r, 'minStockLevel', 'الحد الأدنى / Min Stock', 'Min Stock'), 'الحد الأدنى', 'Min stock');
-          const profitMargin = parseField(pick(r, 'profitMargin', 'هامش الربح'), 'هامش الربح', 'Margin');
-
-          return {
-            rowIndex: idx + 1,
-            valid: errors.length === 0,
-            errors,
-            data: {
-              barcode,
-              name: nameEn || nameAr,
-              nameAr: nameAr || nameEn,
-              categoryId: matchedCat?.id || '',
-              unit: String(pick(r, 'unit', 'الوحدة / Unit', 'الوحدة') || 'piece'),
-              purchasePrice, salePrice, wholesalePrice, stockQuantity, minStockLevel,
-              size: pick(r, 'size', 'المقاس') ? String(pick(r, 'size', 'المقاس')) : '',
-              color: pick(r, 'color', 'اللون') ? String(pick(r, 'color', 'اللون')) : '',
-              manufacturer: pick(r, 'manufacturer', 'الشركة المصنعة') ? String(pick(r, 'manufacturer', 'الشركة المصنعة')) : '',
-              batchNumber: String(pick(r, 'batchNumber', 'التشغيلة / Batch #', 'رقم التشغيلة', 'Batch #') ?? ''),
-              expiryDate: pick(r, 'expiryDate', 'تاريخ الانتهاء', 'Expiry Date') ? String(pick(r, 'expiryDate', 'تاريخ الانتهاء', 'Expiry Date')) : '',
-              profitMargin,
-              barcodes: r.barcodes ? String(r.barcodes).split(';').map((s: string) => s.trim()).filter(Boolean) : [],
-              subUnits: [],
-              ...(categoryLabel ? { _categoryLabel: categoryLabel } : {}),
-            },
-          };
+        const rawInput = isCsv ? String(ev.target?.result || '') : (ev.target?.result as ArrayBuffer);
+        const rows = readSpreadsheetInput(rawInput, file.name);
+        const result = validateInventoryImportRows(rows, {
+          existingItems: items,
+          categories,
+          isRTL,
+          getCategoryLabel: getCategoryName,
         });
-        setImportRows(validated);
+        setImportRows(result.rows);
+        setImportUnmappedHeaders(result.unmappedHeaders);
         setImportPostOpeningJournal(false);
-        if (validated.length === 0) toast.warning(isRTL ? 'لم يتم العثور على صفوف في الملف.' : 'No rows found in file.');
+        if (result.rows.length === 0) {
+          toast.warning(isRTL ? 'لم يتم العثور على صفوف في الملف.' : 'No rows found in file.');
+        } else if (result.unmappedHeaders.length > 0) {
+          toast.warning(
+            isRTL
+              ? `تم تجاهل أعمدة غير معروفة: ${result.unmappedHeaders.join('، ')}`
+              : `Unrecognized columns ignored: ${result.unmappedHeaders.join(', ')}`,
+          );
+        }
       } catch (err) {
+        setImportRows([]);
+        setImportUnmappedHeaders([]);
         toast.error(err instanceof Error ? err.message : (isRTL ? 'تعذر قراءة ملف الاستيراد.' : 'Failed to parse import file.'));
       }
     };
+    reader.onerror = () => {
+      toast.error(isRTL ? 'تعذر قراءة ملف الاستيراد.' : 'Failed to read import file.');
+    };
     if (isCsv) reader.readAsText(file, 'utf-8');
     else reader.readAsArrayBuffer(file);
+    e.target.value = '';
   };
 
   const validImportRows = useMemo(() => importRows.filter(r => r.valid), [importRows]);
   const invalidImportCount = importRows.length - validImportRows.length;
   const totalImportOpeningValue = useMemo(
-    () => round2(validImportRows.reduce((s, r) => s + (r.data.purchasePrice || 0) * (r.data.stockQuantity || 0), 0)),
+    () => round2(validImportRows.reduce((s, r) => round2(s + round2((r.data.purchasePrice || 0) * (r.data.stockQuantity || 0))), 0)),
     [validImportRows],
   );
 
@@ -621,6 +586,11 @@ export function Inventory() {
       toast.warning(isRTL ? 'يرجى تأكيد ترحيل قيمة المخزون الافتتاحي إلى حقوق الملكية أولاً.' : 'Please confirm posting opening inventory value to Owner Equity.');
       return;
     }
+    const targetWarehouseId = (
+      importWarehouseId && authorizedWarehouses.some(w => w.id === importWarehouseId)
+        ? importWarehouseId
+        : defaultWarehouseId
+    ) || MAIN_WAREHOUSE_ID;
     for (const entry of validImportRows) {
       const r = entry.data;
       const catLabel = String(r._categoryLabel ?? '');
@@ -628,9 +598,21 @@ export function Inventory() {
         c.id === r.categoryId ||
         (catLabel && (c.name.toLowerCase() === catLabel.toLowerCase() || c.nameAr.toLowerCase() === catLabel.toLowerCase() || getCategoryName(c.id).toLowerCase() === catLabel.toLowerCase())),
       );
-      const resolvedCatId = matched?.id || r.categoryId || categories[0]?.id || NEW_CATEGORY_VALUE;
+      const resolvedCatId = matched?.id || r.categoryId || categories[0]?.id || '';
       const { _categoryLabel: _drop, ...cleanRow } = r;
-      if (!tryCommit({ type: 'ADD_ITEM', payload: { ...emptyForm(resolvedCatId), ...cleanRow, categoryId: resolvedCatId, id: generateId('item'), createdAt: new Date().toISOString() } as Item })) return;
+      const stockQuantity = roundStock(Math.max(0, Number(cleanRow.stockQuantity) || 0));
+      const purchasePrice = Number(cleanRow.purchasePrice) || 0;
+      const payload: Item = {
+        ...emptyForm(resolvedCatId),
+        ...cleanRow,
+        categoryId: resolvedCatId,
+        stockQuantity,
+        stockByWarehouse: [{ warehouseId: targetWarehouseId, quantity: stockQuantity }],
+        ...(purchasePrice > 0 ? { averageCost: purchasePrice } : {}),
+        id: generateId('item'),
+        createdAt: new Date().toISOString(),
+      } as Item;
+      if (!tryCommit({ type: 'ADD_ITEM', payload })) return;
     }
     toast.success(
       isRTL
@@ -638,6 +620,7 @@ export function Inventory() {
         : `Imported ${validImportRows.length} items${invalidImportCount > 0 ? `, skipped ${invalidImportCount} invalid rows` : ''}.`,
     );
     setImportRows([]);
+    setImportUnmappedHeaders([]);
     setImportPostOpeningJournal(false);
     setImportModal(false);
   };
@@ -791,30 +774,69 @@ export function Inventory() {
     }
   };
 
+  const handleCntWarehouseIdChange = (nextWarehouseId: string) => {
+    setCntWarehouseId(nextWarehouseId);
+    setCntLines(prev =>
+      prev.map(line => ({
+        ...line,
+        expectedQuantity: getWarehouseStock(nextWarehouseId, line.itemId),
+      })),
+    );
+  };
+
   const handleAddCountLine = () => {
-    if (!cntItemId || cntQty === '' || Number(cntQty) < 0) return;
+    if (!cntItemId) {
+      toast.warning(isRTL ? 'اختر صنفًا أولاً لإضافته إلى الجرد' : 'Select an item first to add to the count', { id: 'stock-count-line' });
+      return;
+    }
+    const parsedQty = Number(cntQty);
+    if (cntQty.trim() === '' || !Number.isFinite(parsedQty) || parsedQty < 0) {
+      toast.warning(isRTL ? 'أدخل كمية فعلية صالحة (0 أو أكثر)' : 'Enter a valid non-negative counted quantity', { id: 'stock-count-line' });
+      return;
+    }
     const expectedQuantity = getWarehouseStock(cntWarehouseId, cntItemId);
-    const countedQuantity = Number(cntQty);
+    const countedQuantity = roundStock(parsedQty);
+    const itemName = getItemNameById(cntItemId);
+    const alreadyExists = cntLines.some(l => l.itemId === cntItemId);
     setCntLines(prev => {
       const filtered = prev.filter(l => l.itemId !== cntItemId);
       return [...filtered, { itemId: cntItemId, expectedQuantity, countedQuantity, reason: cntReason.trim() || undefined }];
     });
     setCntItemId(''); setCntQty(''); setCntReason('');
+    toast.success(
+      isRTL
+        ? `${alreadyExists ? 'تم تحديث' : 'تمت إضافة'} «${itemName}» في قائمة الجرد`
+        : `${alreadyExists ? 'Updated' : 'Added'} "${itemName}" to count list`,
+      { id: 'stock-count-line' },
+    );
   };
 
   const handleCreateStockCount = () => {
-    if (cntLines.length === 0) {
-      toast.error(isRTL ? 'أضف صنفًا واحدًا على الأقل للجرد' : 'Add at least one item to count');
+    const resolved = resolveStockCountLinesForSave({
+      stagedLines: cntLines,
+      pendingItemId: cntItemId,
+      pendingQty: cntQty,
+      pendingReason: cntReason,
+      getExpectedQuantity: itemId => getWarehouseStock(cntWarehouseId, itemId),
+    });
+    if (!resolved.ok) {
+      if (resolved.reason === 'invalid_qty') {
+        toast.error(isRTL ? 'أدخل كمية فعلية صالحة (0 أو أكثر)' : 'Enter a valid non-negative counted quantity');
+      } else if (resolved.reason === 'missing_qty_for_selected') {
+        toast.error(isRTL ? 'أدخل الكمية الفعلية للصنف المختار قبل الحفظ' : 'Enter the counted quantity for the selected item before saving');
+      } else {
+        toast.error(isRTL ? 'أضف صنفًا واحدًا على الأقل للجرد' : 'Add at least one item to count');
+      }
       return;
     }
     try {
       const payload = {
-        warehouseId: cntWarehouseId, lines: cntLines, notes: cntNotes.trim() || undefined,
+        warehouseId: cntWarehouseId, lines: resolved.lines, notes: cntNotes.trim() || undefined,
         date: businessDay(state.data), createdBy: operatorName, createdById: user?.id, branchId: activeBranchId,
       };
       const preview = createStockCount(state.data, payload, user ?? undefined);
       if (!tryCommit({ type: 'CREATE_STOCK_COUNT', payload })) return;
-      setCntLines([]); setCntNotes('');
+      setCntLines([]); setCntNotes(''); setCntItemId(''); setCntQty(''); setCntReason('');
       toast.success(isRTL ? `تم إنشاء مسودة الجرد ${preview.countRecord.countNumber}` : `Stock count ${preview.countRecord.countNumber} created`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : (isRTL ? 'تعذر إنشاء الجرد' : 'Failed to create stock count'));
@@ -867,7 +889,7 @@ export function Inventory() {
       if (!tryCommit({ type: 'UPDATE_CATEGORY', payload: { ...existing, name, nameAr } })) return;
       toast.success(isRTL ? 'تم تحديث الفئة' : 'Category updated');
     } else {
-      dispatch({ type: 'ADD_CATEGORY', payload: { id: generateId('cat'), name, nameAr, parentId: null, color: '#00377D', createdAt: new Date().toISOString() } });
+      if (!dispatch({ type: 'ADD_CATEGORY', payload: { id: generateId('cat'), name, nameAr, parentId: null, color: '#00377D', createdAt: new Date().toISOString() } })) return;
       toast.success(isRTL ? 'تمت إضافة الفئة' : 'Category added');
     }
     setEditingCatId(null); setCatName(''); setCatNameAr('');
@@ -1004,7 +1026,15 @@ export function Inventory() {
                 <Download size={14} /> <span className="hidden sm:inline">{t('common.export')}</span>
               </Button>
               {canImportInventory && (
-                <Button type="button" variant="outline" size="sm" onClick={() => setImportModal(true)}>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setImportWarehouseId(defaultWarehouseId);
+                    setImportModal(true);
+                  }}
+                >
                   <Upload size={14} /> <span className="hidden sm:inline">{t('common.import')}</span>
                 </Button>
               )}
@@ -1263,7 +1293,7 @@ export function Inventory() {
           recountingCount={recountingCount}
           recountQtys={recountQtys}
           recountNotes={recountNotes}
-          onCntWarehouseIdChange={setCntWarehouseId}
+          onCntWarehouseIdChange={handleCntWarehouseIdChange}
           onCntItemIdChange={setCntItemId}
           onCntQtyChange={setCntQty}
           onCntReasonChange={setCntReason}
@@ -1369,12 +1399,16 @@ export function Inventory() {
         onApplyBulkPrice={applyBulkPrice}
         importModal={importModal}
         importRows={importRows}
+        importUnmappedHeaders={importUnmappedHeaders}
+        importWarehouseId={importWarehouseId}
         validImportRows={validImportRows}
         invalidImportCount={invalidImportCount}
         totalImportOpeningValue={totalImportOpeningValue}
         importPostOpeningJournal={importPostOpeningJournal}
-        onCloseImportModal={() => { setImportRows([]); setImportPostOpeningJournal(false); setImportModal(false); }}
+        onCloseImportModal={() => { setImportRows([]); setImportUnmappedHeaders([]); setImportPostOpeningJournal(false); setImportModal(false); }}
         onImportFileChange={handleImportFile}
+        onImportWarehouseIdChange={setImportWarehouseId}
+        onDownloadImportTemplate={handleDownloadImportTemplate}
         onImportPostOpeningJournalChange={setImportPostOpeningJournal}
         onConfirmImport={confirmImport}
         barcodeModal={barcodeModal}

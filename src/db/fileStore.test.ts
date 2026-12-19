@@ -27,8 +27,15 @@ vi.mock('@/services/auth', () => ({
   getCurrentUser: vi.fn(async () => currentUserMock),
 }));
 
+const broadcastEvents: Array<{ channel: string; event: string; payload: Record<string, unknown> }> = [];
 vi.mock('@/services/supabase', () => ({
   supabase: {
+    channel: vi.fn((channelName: string) => ({
+      send: vi.fn((msg: { event: string; payload: Record<string, unknown> }) => {
+        broadcastEvents.push({ channel: channelName, event: msg.event, payload: msg.payload });
+        return Promise.resolve('ok');
+      }),
+    })),
     from: vi.fn(() => {
       let mode: 'select' | 'update' = 'select';
       let hasVersionFilter = false;
@@ -58,6 +65,7 @@ vi.mock('@/services/supabase', () => ({
 import {
   applyRemoteStateToCache,
   awaitLatestCloudSync,
+  buildSyncRecoveryExport,
   clearTenantLocalCache,
   canDiscardTenantCache,
   flushDurableLocalState,
@@ -65,8 +73,11 @@ import {
   getActiveTeamId,
   getFileCache,
   getKnownRemoteVersion,
+  inspectLocalConflictStatus,
   inspectTenantSyncConflict,
+  notifyOwnerOfSyncConflict,
   readSyncRecovery,
+  refreshCleanConflictFromCloud,
   forceOverwriteTenantState,
   getSyncStatus,
   loadFromFile,
@@ -86,6 +97,7 @@ import {
 describe('fileStore tenant isolation & versioned sync', () => {
   beforeEach(() => {
     idbStore.clear();
+    broadcastEvents.length = 0;
     resetFileStoreSession();
     currentUserMock = null;
     supabaseHandler = {
@@ -627,5 +639,375 @@ describe('phase 02 · durable sync review', () => {
     expect(getFileCache()?.invoiceDesign.version).toBe(2);
     expect((idbStore.get('state:team-a') as typeof updated)?.invoiceDesign.accentColor).toBe('#006C47');
     await okWrite.cloud;
+  });
+
+  it('F14a: permanently auto-heals a stuck behind-cloud conflict on reload when local has zero unsynced work', async () => {
+    const base = getDefaultState();
+    base.treasuryAccounts[0].balance = 1000;
+    const sharedTxn = {
+      id: 'tx-1',
+      type: 'expense' as const,
+      amount: 100,
+      accountId: 'acc-1',
+      accountName: 'Main Safe',
+      category: 'Utilities',
+      description: 'Electric',
+      referenceNumber: 'EXP-1',
+      date: '2026-12-15',
+      createdAt: '2026-12-15T08:00:00.000Z',
+      createdBy: 'Accountant',
+    };
+    const localState = structuredClone(base);
+    localState.transactions.push(sharedTxn);
+    localState.treasuryAccounts[0].balance = 900;
+
+    // Cloud is many versions ahead (v147 vs v139) and ALREADY contains sharedTxn plus newer txns.
+    const cloudState = structuredClone(localState);
+    cloudState.transactions.push({
+      ...sharedTxn,
+      id: 'tx-2',
+      referenceNumber: 'EXP-2',
+      description: 'Rent',
+      amount: 250,
+    });
+    cloudState.treasuryAccounts[0].balance = 650;
+
+    // Simulate a stuck persisted conflict from an earlier false positive on v139.
+    currentUserMock = { id: 'cashier-1', teamId: team, role: 'cashier', isActive: true };
+    idbStore.set('state:team-a', localState);
+    idbStore.set('stateVersion:team-a', 139);
+    idbStore.set('syncBase:team-a', { version: 139, state: base });
+    idbStore.set('hasPendingSync:team-a', true);
+    idbStore.set('syncOutbox:team-a', {
+      deviceId: 'dev-cashier-1',
+      userId: 'cashier-1',
+      role: 'cashier',
+      conflict: true,
+      operations: [{ id: 'op-1', kind: 'ADD_TRANSACTION', baseVersion: 139, createdAt: '2026-12-15T08:00:00.000Z', attempts: 1, reason: 'conflict', dependsOn: [] }],
+    });
+
+    supabaseHandler.selectResult = { data: { state_json: cloudState, version: 147 }, error: null };
+    resetFileStoreSession();
+    broadcastEvents.length = 0;
+
+    const loaded = await loadFromFile(team);
+    expect(loaded?.transactions).toHaveLength(2);
+    expect(loaded?.treasuryAccounts[0].balance).toBe(650);
+    expect(getKnownRemoteVersion()).toBe(147);
+    expect(getSyncStatus()).toBe('success');
+    expect(idbStore.get('hasPendingSync:team-a')).toBe(false);
+    expect((idbStore.get('syncOutbox:team-a') as { conflict?: boolean; operations: unknown[] }).conflict).toBeUndefined();
+    expect((idbStore.get('syncOutbox:team-a') as { operations: unknown[] }).operations).toHaveLength(0);
+    expect(broadcastEvents.some(e => e.event === 'device_conflict_cleared')).toBe(true);
+  });
+
+  it('F14a: auto-merges concurrent disjoint expense onto advanced cloud sale without conflict and deduplicates JV numbers', async () => {
+    const { appReducer } = await import('@/context/appReducer');
+    const { registerExpenseReplayHandler } = await import('@/services/saleReplay');
+    registerExpenseReplayHandler((cloudState, unsyncedExpenses) => {
+      let current: import('@/context/appReducer').AppContextState = {
+        data: cloudState,
+        ui: { currentModule: 'expenses', sidebarOpen: true, isLoading: false, toast: null },
+      };
+      for (const exp of unsyncedExpenses) {
+        const next = appReducer(current, { type: 'ADD_TRANSACTION', payload: exp });
+        if (next === current) throw new Error('Expense replay failed');
+        current = next;
+      }
+      return current.data;
+    });
+
+    const { migrate } = await import('@/db');
+    const rawBase = getDefaultState();
+    rawBase.company.vatRate = 0;
+    rawBase.treasuryAccounts[0].balance = 1000;
+    rawBase.items.push({
+      id: 'item-1', name: 'Widget', nameAr: 'منتج', barcode: '111', barcodes: [], subUnits: [],
+      categoryId: 'cat-1', unit: 'pcs', purchasePrice: 50, salePrice: 150, wholesalePrice: 0,
+      description: '', stockQuantity: 10, minStockLevel: 1, isActive: true, createdAt: '2026-12-15T07:00:00.000Z',
+    });
+    const base = migrate(rawBase);
+
+    // Load base v10 on Accountant device
+    currentUserMock = { id: 'owner-1', teamId: team, role: 'owner', isActive: true };
+    supabaseHandler.selectResult = { data: { state_json: base, version: 10 }, error: null };
+    resetFileStoreSession();
+    await loadFromFile(team);
+
+    // Meanwhile Device B (Cashier) committed Sale S1 -> cloud is now v11 with JV-00001 and Main Safe = 1300
+    const saleState = appReducer(
+      { data: structuredClone(base), ui: { currentModule: 'sales', sidebarOpen: true, isLoading: false, toast: null } },
+      {
+        type: 'ADD_SALE',
+        payload: {
+          id: 'sale-remote-1', invoiceNumber: 'INV-00001', customerId: null, customerName: 'Walk-in',
+          items: [{ itemId: 'item-1', itemName: 'Widget', quantity: 2, unitPrice: 150, discount: 0, total: 300 }],
+          subtotal: 300, discount: 0, total: 300, paid: 300, remaining: 0,
+          paymentMethod: 'cash', paymentStatus: 'paid', notes: '', extraCharges: [],
+          createdAt: '2026-12-15T09:00:00.000Z', createdBy: 'Cashier', createdById: 'cashier-1',
+        },
+      },
+    ).data;
+
+    // Accountant concurrently creates Expense E1 (-150) on base v10 (also gets JV-00001 locally!)
+    const expenseState = appReducer(
+      { data: structuredClone(base), ui: { currentModule: 'expenses', sidebarOpen: true, isLoading: false, toast: null } },
+      {
+        type: 'ADD_TRANSACTION',
+        payload: {
+          id: 'exp-local-1', type: 'expense', amount: 150, accountId: 'acc-1', accountName: 'Main Safe',
+          category: 'Utilities', description: 'Internet bill', referenceNumber: 'EXP-00001',
+          date: '2026-12-15', createdAt: '2026-12-15T09:00:05.000Z', createdBy: 'Accountant',
+        },
+      },
+    ).data;
+
+    expect(saleState.salesInvoices).toHaveLength(1);
+    expect(expenseState.transactions).toHaveLength(1);
+
+    // First CAS attempt (v10) conflicts with v11; second CAS attempt (v11 -> v12) succeeds!
+    const { supabase } = await import('@/services/supabase');
+    const prevFromImpl = vi.mocked(supabase.from).getMockImplementation();
+    let pushedMergedState: ReturnType<typeof getDefaultState> | null = null;
+    let updateCalls = 0;
+    try {
+      vi.mocked(supabase.from).mockImplementation(() => {
+        let mode: 'select' | 'update' = 'select';
+        let expectedVer: number | null = null;
+        let updatePayload: { state_json?: ReturnType<typeof getDefaultState> } | null = null;
+        const chain: Record<string, unknown> = {
+          select: vi.fn(() => chain),
+          update: vi.fn((payload: { state_json?: ReturnType<typeof getDefaultState> }) => {
+            mode = 'update';
+            updatePayload = payload;
+            return chain;
+          }),
+          eq: vi.fn((col: string, val: unknown) => {
+            if (col === 'version') expectedVer = Number(val);
+            return chain;
+          }),
+          single: vi.fn(async () => ({ data: { state_json: saleState, version: 11 }, error: null })),
+          maybeSingle: vi.fn(async () => {
+            if (mode === 'update') {
+              updateCalls += 1;
+              if (expectedVer === 10) return { data: null, error: null }; // CAS conflict vs v11
+              if (expectedVer === 11) {
+                pushedMergedState = updatePayload?.state_json ?? null;
+                return { data: { version: 12 }, error: null };
+              }
+            }
+            return { data: { version: 11 }, error: null };
+          }),
+        };
+        return chain as never;
+      });
+
+      await saveToFile(expenseState, team, { kind: 'ADD_TRANSACTION', documentId: 'exp-local-1' });
+    } finally {
+      if (prevFromImpl) vi.mocked(supabase.from).mockImplementation(prevFromImpl);
+    }
+
+    expect(updateCalls).toBe(2);
+    expect(getSyncStatus()).toBe('success');
+    expect(getKnownRemoteVersion()).toBe(12);
+    expect(idbStore.get('hasPendingSync:team-a')).toBe(false);
+    expect(pushedMergedState).not.toBeNull();
+    expect(pushedMergedState!.salesInvoices.some(s => s.id === 'sale-remote-1')).toBe(true);
+    expect(pushedMergedState!.transactions.some(t => t.id === 'exp-local-1')).toBe(true);
+    // Treasury reflects BOTH Sale (+300) and Expense (-150): 1000 + 300 - 150 = 1150
+    expect(pushedMergedState!.treasuryAccounts[0].balance).toBe(1150);
+    // Journal numbers are strictly deduplicated (opening + sale + expense, zero duplicate JV numbers)
+    const jvNums = (pushedMergedState!.journalEntries ?? []).map(j => j.entryNumber);
+    expect(jvNums.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(jvNums).size).toBe(jvNums.length);
+  });
+
+  it('F14a: restricted writer adopts newer cloud version without false conflict when another device writes immediately after accept', async () => {
+    const base = getDefaultState();
+    currentUserMock = { id: 'cashier-1', teamId: team, role: 'cashier', isActive: true };
+    supabaseHandler.selectResult = { data: { state_json: base, version: 10 }, error: null };
+    resetFileStoreSession();
+    await loadFromFile(team);
+
+    const cashierState = checkoutSnapshot('cashier-post-accept-1');
+    const cloudAfterRace = structuredClone(cashierState);
+    // Another device saved an expense at v12 right after cashier's write was accepted at v11!
+    cloudAfterRace.transactions.push({
+      id: 'exp-race-1', type: 'expense', amount: 50, accountId: 'acc-1', accountName: 'Main Safe',
+      category: 'Supplies', description: 'Paper', referenceNumber: 'EXP-R1',
+      date: '2026-12-15', createdAt: '2026-12-15T10:00:00.000Z', createdBy: 'Accountant',
+    });
+    cloudAfterRace.journalEntries = [];
+    cloudAfterRace.auditLogs = [];
+
+    supabaseHandler.updateResult = { data: { version: 11 }, error: null };
+    supabaseHandler.selectResult = { data: { state_json: cloudAfterRace, version: 12 }, error: null };
+
+    const write = saveCheckout(cashierState, cashierState.salesInvoices[0], team);
+    expect(await write.cloud).toBe('synced');
+    expect(getSyncStatus()).toBe('success');
+    expect(getKnownRemoteVersion()).toBe(12);
+    expect(idbStore.get('hasPendingSync:team-a')).toBe(false);
+    expect(getFileCache()?.transactions.some(t => t.id === 'exp-race-1')).toBe(true);
+  });
+
+  it('F14b & F14c: exports live conflict recovery file for cashier, refuses unsafe discard, heals when clean, and broadcasts alerts', async () => {
+    const base = getDefaultState();
+    currentUserMock = { id: 'cashier-1', teamId: team, role: 'cashier', isActive: true };
+    supabaseHandler.selectResult = { data: { state_json: base, version: 5 }, error: null };
+    resetFileStoreSession();
+    await loadFromFile(team);
+
+    // Simulate cashier offline sale while remote advances with an unrelated sale
+    const localSale = checkoutSnapshot('cashier-sale-1');
+    const cloudSale = checkoutSnapshot('remote-sale-1');
+    currentUserMock = null;
+    await saveCheckout(localSale, localSale.salesInvoices[0], team).cloud;
+
+    currentUserMock = { id: 'cashier-1', teamId: team, role: 'cashier', isActive: true };
+    supabaseHandler.selectResult = { data: { state_json: cloudSale, version: 8 }, error: null };
+    resetFileStoreSession();
+    broadcastEvents.length = 0;
+    await loadFromFile(team);
+
+    expect(getSyncStatus()).toBe('conflict');
+    // F14c: markConflict broadcasts conflict alert to Owner
+    expect(broadcastEvents.some(e => e.event === 'device_conflict_reported')).toBe(true);
+
+    // F14b: Inspect status shows unsynced local work; safe refresh REFUSES to discard cashier's sale
+    const status = await inspectLocalConflictStatus();
+    expect(status.hasConflict).toBe(true);
+    expect(status.hasUnsyncedWork).toBe(true);
+    const blockedHeal = await refreshCleanConflictFromCloud();
+    expect(blockedHeal.ok).toBe(false);
+    expect(blockedHeal.hasUnsyncedWork).toBe(true);
+
+    // F14b: Download export works even BEFORE any conflict resolution archive exists, and for cashiers!
+    const recordExport = await buildSyncRecoveryExport('record');
+    expect(recordExport).not.toBeNull();
+    expect(recordExport!.fileName).toMatch(/\.json$/);
+    expect(JSON.parse(recordExport!.content)).toMatchObject({
+      teamId: team,
+      hasConflict: true,
+    });
+
+    const localExport = await buildSyncRecoveryExport('local');
+    expect(localExport).not.toBeNull();
+    expect(localExport!.fileName).toMatch(/\.esbak$/);
+    expect(JSON.parse(localExport!.content)).toMatchObject({ app: 'fatora-erp', version: 1 });
+
+    // F14c: Explicit Notify Owner button broadcasts conflict alert
+    broadcastEvents.length = 0;
+    expect(await notifyOwnerOfSyncConflict()).toBe(true);
+    expect(broadcastEvents.some(e => e.event === 'device_conflict_reported')).toBe(true);
+
+    // Once cloud contains the cashier's sale too (zero unsynced work remaining), safe refresh heals!
+    const syncedCloud = structuredClone(cloudSale);
+    syncedCloud.salesInvoices.push(localSale.salesInvoices[0]);
+    supabaseHandler.selectResult = { data: { state_json: syncedCloud, version: 9 }, error: null };
+    const healed = await refreshCleanConflictFromCloud();
+    expect(healed.ok).toBe(true);
+    expect(healed.healed).toBe(true);
+    expect(getSyncStatus()).toBe('success');
+    expect(getKnownRemoteVersion()).toBe(9);
+  });
+
+  it('F14a: never discards offline edits to coupons or marginPolicy when cloud has moved ahead', async () => {
+    const base = getDefaultState();
+    currentUserMock = { id: 'owner-1', teamId: team, role: 'owner', isActive: true };
+    supabaseHandler.selectResult = { data: { state_json: base, version: 20 }, error: null };
+    resetFileStoreSession();
+    await loadFromFile(team);
+
+    // Owner edits marginPolicy & adds a coupon while offline
+    const localEdited = structuredClone(base);
+    localEdited.marginPolicy = { minimumMarginPercent: 18 };
+    localEdited.coupons = [{
+      id: 'coup-1',
+      code: 'SAVE10',
+      status: 'active',
+      discount: { kind: 'percentage', value: 10 },
+      usedOperationIds: [],
+    }];
+    currentUserMock = null;
+    await saveToFile(localEdited, team, { kind: 'UPDATE_COMPANY' });
+
+    // Meanwhile cloud advanced to v25 with an unrelated sale
+    const cloudAhead = checkoutSnapshot('cloud-sale-25');
+    currentUserMock = { id: 'owner-1', teamId: team, role: 'owner', isActive: true };
+    supabaseHandler.selectResult = { data: { state_json: cloudAhead, version: 25 }, error: null };
+    resetFileStoreSession();
+    const loaded = await loadFromFile(team);
+
+    expect(getSyncStatus()).toBe('conflict');
+    expect(loaded?.marginPolicy?.minimumMarginPercent).toBe(18);
+    expect(loaded?.coupons?.some(c => c.code === 'SAVE10')).toBe(true);
+
+    // Safe refresh must also refuse to discard the offline coupon/marginPolicy edit
+    const healRes = await refreshCleanConflictFromCloud();
+    expect(healRes.ok).toBe(false);
+    expect(healRes.hasUnsyncedWork).toBe(true);
+  });
+
+  it('F14a: escalates to Sync Review when concurrent offline sales collide on invoice number (no silent renumbering)', async () => {
+    const { appReducer } = await import('@/context/appReducer');
+    const { planAutoMerge, registerConflictReplayHandler } = await import('@/services/saleReplay');
+    const { migrate } = await import('@/db');
+    registerConflictReplayHandler((cloudState, unsyncedSales, unsyncedReturns, unsyncedExchanges) => {
+      let current: import('@/context/appReducer').AppContextState = {
+        data: migrate(cloudState),
+        ui: { currentModule: 'sales', sidebarOpen: true, isLoading: false, toast: null },
+      };
+      for (const payload of unsyncedSales) current = appReducer(current, { type: 'ADD_SALE', payload });
+      for (const payload of unsyncedReturns) current = appReducer(current, { type: 'ADD_RETURN', payload });
+      for (const payload of unsyncedExchanges) current = appReducer(current, { type: 'ADD_EXCHANGE', payload });
+      return current.data;
+    });
+
+    const rawBase = getDefaultState();
+    rawBase.company.vatRate = 0;
+    rawBase.items.push({
+      id: 'item-1', name: 'Widget', nameAr: 'منتج', barcode: '111', barcodes: [], subUnits: [],
+      categoryId: 'cat-1', unit: 'pcs', purchasePrice: 50, salePrice: 150, wholesalePrice: 0,
+      description: '', stockQuantity: 10, minStockLevel: 1, isActive: true, createdAt: '2026-12-15T07:00:00.000Z',
+    });
+    const base = migrate(rawBase);
+
+    const makeSale = (id: string, invoiceNumber: string, createdAt: string) => appReducer(
+      { data: structuredClone(base), ui: { currentModule: 'sales', sidebarOpen: true, isLoading: false, toast: null } },
+      {
+        type: 'ADD_SALE',
+        payload: {
+          id, invoiceNumber, customerId: null, customerName: 'Walk-in',
+          items: [{ itemId: 'item-1', itemName: 'Widget', quantity: 1, unitPrice: 150, discount: 0, total: 150 }],
+          subtotal: 150, discount: 0, total: 150, paid: 150, remaining: 0,
+          paymentMethod: 'cash', paymentStatus: 'paid', notes: '', extraCharges: [],
+          createdAt, createdBy: 'Cashier',
+        },
+      },
+    ).data;
+
+    // Colliding invoice number INV-00001 on both devices -> must NOT silently auto-merge
+    const cloudColliding = makeSale('sale-cloud-1', 'INV-00001', '2026-12-15T09:00:00.000Z');
+    const localColliding = makeSale('sale-local-1', 'INV-00001', '2026-12-15T09:00:05.000Z');
+    expect(planAutoMerge(localColliding, cloudColliding, base, 2, 1)).toBeNull();
+
+    // Disjoint invoice numbers (e.g. cloud has expense only, local has INV-00001) -> cleanly auto-merges
+    const cloudExpense = appReducer(
+      { data: structuredClone(base), ui: { currentModule: 'expenses', sidebarOpen: true, isLoading: false, toast: null } },
+      {
+        type: 'ADD_TRANSACTION',
+        payload: {
+          id: 'exp-cloud-1', type: 'income', amount: 200, accountId: 'acc-1', accountName: 'Main Safe',
+          category: 'Other', description: 'Float', referenceNumber: 'INC-00001',
+          date: '2026-12-15', createdAt: '2026-12-15T09:00:00.000Z', createdBy: 'Accountant',
+        },
+      },
+    ).data;
+    const mergedClean = planAutoMerge(localColliding, cloudExpense, base, 2, 1);
+    expect(mergedClean).not.toBeNull();
+    expect(mergedClean!.corrections).toEqual([]);
+    expect(mergedClean!.merged.salesInvoices.some(s => s.id === 'sale-local-1')).toBe(true);
+    expect(mergedClean!.merged.transactions.some(t => t.id === 'exp-cloud-1')).toBe(true);
   });
 });

@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { createPhase00CompanyState } from '@/test-utils/phase00BaselineHarness';
 import { dailyNetSales, productBreakdown, salesSeries } from '@/services/dashboard';
-import { restoredPayment, validateSplitTender } from './pos/posSession';
+import { previewExchangeTotals } from '@/services/financials';
+import { buildUnifiedInvoiceModel, ensureUnifiedInvoice, normalizeInvoice } from './invoice/invoiceModel';
+import { buildInvoicePrintHtml } from './invoice/invoicePrint';
+import { computeDefaultReturnQuantities, restoredPayment, validateSplitTender } from './pos/posSession';
 import { getAuthorizedWarehouses, getItemWarehouseQuantity, isItemSellableInWarehouse } from '@/services/warehouse';
 
 describe('Phase 06 Dashboard parity & POS component invariants', () => {
@@ -101,5 +104,96 @@ describe('Phase 06 Dashboard parity & POS component invariants', () => {
     expect(getItemWarehouseQuantity(state.items[0], 'wh-main', 0)).toBe(0);
     expect(isItemSellableInWarehouse(state, state.items[0], 'wh-main')).toBe(false);
     expect(isItemSellableInWarehouse(state, state.items[0], 'wh-branch')).toBe(true);
+  });
+
+  it('F5 & F3: auto-defaults single-item exchange qty (4,999 -> 18,999 = 14,000 diff) and surfaces tendered/change/remaining in unified invoice models', () => {
+    const state = createPhase00CompanyState({ companyId: 'company-a' });
+    state.company.vatRate = 0;
+
+    // F5: Exchanging a 4,999 item for an 18,999 item defaults returned qty to 1 so price difference is 14,000 (not 18,999)
+    const originalSale = {
+      id: 'sale-f5',
+      invoiceNumber: 'INV-00010',
+      customerId: null,
+      customerName: 'Walk-in',
+      items: [{ itemId: state.items[0].id, itemName: state.items[0].name, quantity: 1, unitPrice: 4999, discount: 0, total: 4999 }],
+      subtotal: 4999,
+      discount: 0,
+      taxRate: 0,
+      taxAmount: 0,
+      total: 4999,
+      paid: 4999,
+      remaining: 0,
+      paymentMethod: 'cash' as const,
+      paymentStatus: 'paid' as const,
+      lifecycleStatus: 'posted' as const,
+      createdAt: '2026-12-19T10:00:00Z',
+      createdBy: 'Cashier',
+      notes: '',
+      extraCharges: [],
+    };
+    const defaultQtys = computeDefaultReturnQuantities(originalSale, [], []);
+    expect(defaultQtys[`0:${state.items[0].id}`]).toBe(1);
+    const returnedItems = originalSale.items.map((li, idx) => ({
+      ...li,
+      quantity: defaultQtys[`${idx}:${li.itemId}`] || 0,
+    }));
+    const newItems = [{ itemId: state.items[1].id, itemName: state.items[1].name, quantity: 1, unitPrice: 18999, discount: 0, total: 18999 }];
+    const exTotals = previewExchangeTotals(state, originalSale, returnedItems, newItems);
+    expect(exTotals.returnedTotal).toBe(4999);
+    expect(exTotals.newTotal).toBe(18999);
+    expect(exTotals.priceDifference).toBe(14000);
+
+    // F3: Cash overpayment sale (30,000 tendered for 26,499) preserves tenderedAmount, changeAmount, and remaining across unified/legacy models & print HTML
+    const overpaidSale = {
+      ...originalSale,
+      id: 'sale-f3',
+      invoiceNumber: 'INV-00011',
+      items: [{ itemId: state.items[0].id, itemName: state.items[0].name, quantity: 1, unitPrice: 26499, discount: 0, total: 26499 }],
+      subtotal: 26499,
+      total: 26499,
+      paid: 26499,
+      paidAtIssue: 26499,
+      tenderedAmount: 30000,
+      changeAmount: 3501,
+      remaining: 0,
+      tenders: [{ id: 'tnd-f3', accountId: state.treasuryAccounts[0].id, accountName: state.treasuryAccounts[0].name, method: 'cash' as const, amount: 26499, createdAt: '2026-12-19T10:05:00Z', createdBy: 'Cashier' }],
+    };
+    const unified = buildUnifiedInvoiceModel(state, overpaidSale, 'sale', { mode: 'original', isRTL: false });
+    expect(unified.tenderedAmount).toBe(30000);
+    expect(unified.changeAmount).toBe(3501);
+    expect(unified.remaining).toBe(0);
+    expect(unified.payments.tenderedAmount).toBe(30000);
+    expect(unified.payments.changeAmount).toBe(3501);
+    expect(unified.payments.invoiceRemaining).toBe(0);
+
+    const legacyNorm = normalizeInvoice({ ...overpaidSale, changeAmount: undefined });
+    expect(legacyNorm.tenderedAmount).toBe(30000);
+    expect(legacyNorm.changeAmount).toBe(3501);
+    expect(legacyNorm.remaining).toBe(0);
+
+    const ensured = ensureUnifiedInvoice({
+      invoiceNumber: 'INV-LEGACY',
+      partyName: 'Walk-in',
+      createdBy: 'Cashier',
+      createdAt: '2026-12-19T10:05:00Z',
+      items: [],
+      subtotal: 26499,
+      discount: 0,
+      extraCharges: [],
+      total: 26499,
+      paid: 26499,
+      tenderedAmount: 30000,
+      changeAmount: 3501,
+      remaining: 0,
+      previousBalance: 0,
+    }, 'sale');
+    expect(ensured.payments.tenderedAmount).toBe(30000);
+    expect(ensured.payments.changeAmount).toBe(3501);
+
+    const html = buildInvoicePrintHtml(unified, state.company, state.invoiceDesign, 'sale', false);
+    expect(html).toContain('30,000.00');
+    expect(html).toContain('3,501.00');
+    expect(html).toContain('26,499.00');
   });
 });

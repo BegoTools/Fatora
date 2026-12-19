@@ -102,6 +102,187 @@ export function validateSplitTender(
   return { paid, tendered, change };
 }
 
+export interface PosPaymentSummary {
+  due: number;
+  paid: number;
+  tendered: number;
+  change: number;
+  remaining: number;
+  paymentStatus: 'paid' | 'partial' | 'credit';
+  error?: 'over-total';
+}
+
+/**
+ * Single source of truth for POS live checkout math (Paid applied, Tendered,
+ * Cash change, Remaining on account, and payment status) shared by UI and save.
+ */
+export function computePosPaymentSummary(params: {
+  totalDue: number;
+  paymentMethod: PosPaymentMethod;
+  amountPaid: string | number;
+  splitTenders: PosSplitTender[];
+}): PosPaymentSummary {
+  const due = roundMoney(Math.max(0, Number(params.totalDue) || 0));
+  const split = validateSplitTender(params.splitTenders, due);
+  const rawInput = Number(params.amountPaid);
+  const inputAmount = Number.isFinite(rawInput) && rawInput > 0 ? roundMoney(rawInput) : 0;
+
+  if (split.error === 'over-total') {
+    const paid = roundMoney(Math.min(split.tendered, due));
+    const remaining = roundMoney(Math.max(0, due - paid));
+    return {
+      due,
+      paid,
+      tendered: split.tendered,
+      change: 0,
+      remaining,
+      paymentStatus: remaining <= 0 ? 'paid' : paid > 0 ? 'partial' : 'credit',
+      error: 'over-total',
+    };
+  }
+
+  let paid: number;
+  let tendered: number;
+  let change: number;
+  let error: 'over-total' | undefined;
+
+  if (params.paymentMethod === 'credit' && split.tendered === 0) {
+    paid = 0;
+    tendered = 0;
+    change = 0;
+  } else if (split.tendered > 0) {
+    paid = split.paid;
+    tendered = split.tendered;
+    change = split.change;
+  } else {
+    tendered = inputAmount;
+    if (params.paymentMethod !== 'cash' && params.paymentMethod !== 'credit' && tendered > due) {
+      paid = due;
+      change = 0;
+      error = 'over-total';
+    } else {
+      paid = roundMoney(Math.min(tendered, due));
+      change = params.paymentMethod === 'cash' ? roundMoney(Math.max(0, tendered - due)) : 0;
+    }
+  }
+
+  const remaining = roundMoney(Math.max(0, due - paid));
+  const paymentStatus: PosPaymentSummary['paymentStatus'] =
+    remaining <= 0 ? 'paid' : paid > 0 ? 'partial' : 'credit';
+
+  return { due, paid, tendered, change, remaining, paymentStatus, error };
+}
+
+export interface ReceiptPaymentDisplay {
+  total: number;
+  paidApplied: number;
+  tendered: number;
+  amountPaidDisplay: number;
+  change: number;
+  remaining: number;
+}
+
+/** Computes consistent post-checkout receipt payment, change, and remaining values. */
+export function computeReceiptPaymentDisplay(invoice: {
+  total: number;
+  paid?: number;
+  paidAtIssue?: number;
+  tenderedAmount?: number;
+  changeAmount?: number;
+  remaining?: number;
+}): ReceiptPaymentDisplay {
+  const total = roundMoney(Math.max(0, Number(invoice.total) || 0));
+  const paidApplied = roundMoney(Math.max(0, Number(invoice.paidAtIssue ?? invoice.paid) || 0));
+  const tendered = roundMoney(Math.max(paidApplied, Number(invoice.tenderedAmount ?? paidApplied) || 0));
+  const change = typeof invoice.changeAmount === 'number' && Number.isFinite(invoice.changeAmount)
+    ? roundMoney(Math.max(0, invoice.changeAmount))
+    : roundMoney(Math.max(0, tendered - paidApplied));
+  const remaining = typeof invoice.remaining === 'number' && Number.isFinite(invoice.remaining)
+    ? roundMoney(Math.max(0, invoice.remaining))
+    : roundMoney(Math.max(0, total - paidApplied));
+  const amountPaidDisplay = change > 0 ? tendered : paidApplied;
+  return { total, paidApplied, tendered, amountPaidDisplay, change, remaining };
+}
+
+interface ReturnableInvoiceLine {
+  itemId: string;
+  quantity: number;
+}
+
+interface ReturnableInvoiceLike {
+  id: string;
+  items: ReturnableInvoiceLine[];
+}
+
+interface PriorAdjustmentDocLike {
+  originalInvoiceId?: string | null;
+  items?: ReturnableInvoiceLine[];
+  returnedItems?: ReturnableInvoiceLine[];
+}
+
+function roundReturnQty(value: number): number {
+  return Math.round((value + Number.EPSILON) * 1_000_000) / 1_000_000;
+}
+
+/** Computes remaining returnable quantity per invoice line (`${index}:${itemId}`). */
+export function computeReturnableLineAvailability(
+  invoice: ReturnableInvoiceLike,
+  priorReturns: PriorAdjustmentDocLike[],
+  priorExchanges: PriorAdjustmentDocLike[],
+): Array<{ lineKey: string; itemId: string; available: number }> {
+  const priorByItem = new Map<string, number>();
+  for (const doc of [...priorReturns, ...priorExchanges]) {
+    if (doc.originalInvoiceId !== invoice.id) continue;
+    const rows = doc.items ?? doc.returnedItems ?? [];
+    for (const row of rows) {
+      priorByItem.set(row.itemId, roundReturnQty((priorByItem.get(row.itemId) || 0) + Math.max(0, Number(row.quantity) || 0)));
+    }
+  }
+  const consumedPriorByItem = new Map<string, number>();
+  return invoice.items.map((li, index) => {
+    const lineKey = `${index}:${li.itemId}`;
+    const totalPrior = priorByItem.get(li.itemId) || 0;
+    const alreadyDeducted = consumedPriorByItem.get(li.itemId) || 0;
+    const priorLeft = Math.max(0, roundReturnQty(totalPrior - alreadyDeducted));
+    const deductHere = Math.min(li.quantity, priorLeft);
+    consumedPriorByItem.set(li.itemId, roundReturnQty(alreadyDeducted + deductHere));
+    const available = Math.max(0, roundReturnQty(li.quantity - deductHere));
+    return { lineKey, itemId: li.itemId, available };
+  });
+}
+
+/**
+ * Defaults returned quantities safely when an invoice is selected:
+ * if exactly one line item has returnable quantity > 0, pre-fills it with its
+ * remaining returnable quantity so exchanges/returns never accidentally submit 0.
+ */
+export function computeDefaultReturnQuantities(
+  invoice: ReturnableInvoiceLike,
+  priorReturns: PriorAdjustmentDocLike[],
+  priorExchanges: PriorAdjustmentDocLike[],
+): Record<string, number> {
+  const availability = computeReturnableLineAvailability(invoice, priorReturns, priorExchanges);
+  const returnable = availability.filter(line => line.available > 0);
+  if (returnable.length === 1) {
+    return { [returnable[0].lineKey]: returnable[0].available };
+  }
+  return {};
+}
+
+/** Selects all remaining returnable quantities across every line of an invoice. */
+export function computeAllReturnQuantities(
+  invoice: ReturnableInvoiceLike,
+  priorReturns: PriorAdjustmentDocLike[],
+  priorExchanges: PriorAdjustmentDocLike[],
+): Record<string, number> {
+  const availability = computeReturnableLineAvailability(invoice, priorReturns, priorExchanges);
+  const next: Record<string, number> = {};
+  for (const line of availability) {
+    if (line.available > 0) next[line.lineKey] = line.available;
+  }
+  return next;
+}
+
 function parseSuspendedArray(raw: string | null): SuspendedSale[] {
   if (!raw) return [];
   const parsed: unknown = JSON.parse(raw);

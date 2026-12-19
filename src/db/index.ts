@@ -32,6 +32,7 @@ import {
 } from './fileStore';
 import { z } from 'zod';
 import { getDefaultWarehouses } from '@/services/warehouse';
+import { generateSequentialNumber } from '@/services/idAndNumbering';
 
 const defaultCompany: CompanySettings = {
   name: 'My Store',
@@ -472,19 +473,5 @@ export function generateId(prefix: string): string {
 }
 
 export function generateInvoiceNumber(prefix: string, existingNumbers: string[] | number): string {
-  let count = 0;
-  if (Array.isArray(existingNumbers)) {
-    if (existingNumbers.length === 0) {
-      count = 0;
-    } else {
-      const numbers = existingNumbers.map(n => {
-        const match = n.match(/\d+$/);
-        return match ? parseInt(match[0], 10) : 0;
-      });
-      count = Math.max(...numbers);
-    }
-  } else {
-    count = existingNumbers;
-  }
-  return `${prefix}-${String(count + 1).padStart(5, '0')}`;
+  return generateSequentialNumber(prefix, existingNumbers);
 }

@@ -186,4 +186,33 @@ describe('operation based synchronization', () => {
     await expect(upgrader.flush()).resolves.toEqual({ kind: 'synced', version: 1 });
     expect(upgradedTransport.envelope?.state).toEqual({ sale: 'local' });
   });
+
+  it('F14: auto-advances without false conflict when remote is ahead with an identical payload', async () => {
+    const storage = new MemoryStorage();
+    const transport = new MemoryTransport<{ sale: string }>();
+    const engine = createSyncEngine(storage, transport, { deviceId: 'device-a' });
+    engine.enqueueSnapshot({ sale: 'same-state' });
+    transport.envelope = { ...emptyEnvelope(), version: 5, state: { sale: 'same-state' } };
+
+    const result = await engine.flush();
+    expect(result).toEqual({ kind: 'synced', version: 5 });
+    expect(engine.getState().conflict).toBeNull();
+    expect(engine.getState().knownVersion).toBe(5);
+    expect(transport.writes).toBe(0);
+  });
+
+  it('F14: clearConflict permanently clears conflict state on backup restore or external sync', async () => {
+    const storage = new MemoryStorage();
+    const transport = new MemoryTransport<{ sale: string }>();
+    const engine = createSyncEngine(storage, transport, { deviceId: 'device-a' });
+    engine.enqueueSnapshot({ sale: 'local' });
+    transport.envelope = { ...emptyEnvelope(), version: 3, state: { sale: 'remote' } };
+    expect((await engine.flush()).kind).toBe('conflict');
+    expect(engine.getState().conflict).not.toBeNull();
+
+    engine.clearConflict({ sale: 'restored-backup' });
+    expect(engine.getState().conflict).toBeNull();
+    expect(engine.getState().lastError).toBeNull();
+    expect(engine.getState().queue).toHaveLength(0);
+  });
 });

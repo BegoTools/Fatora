@@ -19,6 +19,53 @@ import { WarehousePermissionsCard } from '@/components/inventory/WarehousePermis
 const inp =
   'w-full px-3 py-2 border border-border rounded-[10px] text-sm focus:outline-none focus:ring-2 focus:ring-primary bg-card text-foreground';
 
+export interface StagedStockCountLine {
+  itemId: string;
+  expectedQuantity: number;
+  countedQuantity: number;
+  reason?: string;
+}
+
+export type ResolveStockCountSaveResult =
+  | { ok: true; lines: StagedStockCountLine[] }
+  | { ok: false; reason: 'invalid_qty' | 'missing_qty_for_selected' | 'empty' };
+
+/**
+ * Merges an item+qty typed in the Stock Count entry row into staged lines if the user
+ * clicks Save Count directly without pressing "+ Add Line" first.
+ */
+export function resolveStockCountLinesForSave(params: {
+  stagedLines: StagedStockCountLine[];
+  pendingItemId: string;
+  pendingQty: string;
+  pendingReason: string;
+  getExpectedQuantity: (itemId: string) => number;
+}): ResolveStockCountSaveResult {
+  const { stagedLines, pendingItemId, pendingQty, pendingReason, getExpectedQuantity } = params;
+  let effectiveLines = [...stagedLines];
+  if (pendingItemId) {
+    if (pendingQty.trim() !== '') {
+      const parsedQty = Number(pendingQty);
+      if (!Number.isFinite(parsedQty) || parsedQty < 0) {
+        return { ok: false, reason: 'invalid_qty' };
+      }
+      const pendingLine: StagedStockCountLine = {
+        itemId: pendingItemId,
+        expectedQuantity: getExpectedQuantity(pendingItemId),
+        countedQuantity: roundStock(parsedQty),
+        reason: pendingReason.trim() || undefined,
+      };
+      effectiveLines = [...effectiveLines.filter(l => l.itemId !== pendingItemId), pendingLine];
+    } else if (effectiveLines.length === 0) {
+      return { ok: false, reason: 'missing_qty_for_selected' };
+    }
+  }
+  if (effectiveLines.length === 0) {
+    return { ok: false, reason: 'empty' };
+  }
+  return { ok: true, lines: effectiveLines };
+}
+
 interface InventoryCountsTabProps {
   isRTL: boolean;
   canEdit: boolean;
@@ -100,6 +147,22 @@ export function InventoryCountsTab({
 }: InventoryCountsTabProps) {
   const { t } = useTranslation();
 
+  const selectedBookQty = cntItemId ? getWarehouseStock(cntWarehouseId, cntItemId) : null;
+  const parsedPendingQty = cntQty.trim() !== '' ? Number(cntQty) : Number.NaN;
+  const hasValidPendingLine = Boolean(cntItemId) && Number.isFinite(parsedPendingQty) && parsedPendingQty >= 0;
+  const pendingVariance = hasValidPendingLine && selectedBookQty !== null
+    ? roundStock(parsedPendingQty - selectedBookQty)
+    : null;
+  const stagedVarianceCount = cntLines.filter(l => Math.abs(roundStock(l.countedQuantity - l.expectedQuantity)) > 1e-6).length;
+  const stagedNetVariance = roundStock(cntLines.reduce((sum, l) => sum + (l.countedQuantity - l.expectedQuantity), 0));
+
+  const handleEntryKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      onAddCountLine();
+    }
+  };
+
   return (
     <div className="space-y-4">
       {canEdit && (
@@ -145,8 +208,11 @@ export function InventoryCountsTab({
               <input
                 type="number"
                 min={0}
+                step="any"
                 value={cntQty}
                 onChange={e => onCntQtyChange(e.target.value)}
+                onKeyDown={handleEntryKeyDown}
+                placeholder={selectedBookQty !== null ? String(selectedBookQty) : '0'}
                 className={`${inp} font-numeric`}
               />
             </div>
@@ -155,6 +221,7 @@ export function InventoryCountsTab({
               <input
                 value={cntReason}
                 onChange={e => onCntReasonChange(e.target.value)}
+                onKeyDown={handleEntryKeyDown}
                 placeholder={isRTL ? 'اختياري' : 'Optional'}
                 className={inp}
               />
@@ -164,29 +231,124 @@ export function InventoryCountsTab({
             </Button>
             <Button type="button" size="sm" onClick={onCreateStockCount}>
               {isRTL ? 'حفظ الجرد' : 'Save Count'}
+              {(cntLines.length + (hasValidPendingLine && !cntLines.some(l => l.itemId === cntItemId) ? 1 : 0)) > 0
+                ? ` (${cntLines.length + (hasValidPendingLine && !cntLines.some(l => l.itemId === cntItemId) ? 1 : 0)})`
+                : ''}
             </Button>
           </div>
 
-          {cntLines.length > 0 && (
-            <div className="flex flex-wrap gap-2 pt-1">
-              {cntLines.map(l => {
-                const variance = l.countedQuantity - l.expectedQuantity;
-                return (
-                  <span key={l.itemId} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[8px] bg-surface-container-low border border-border text-xs">
-                    <span>
-                      {getItemNameById(l.itemId)}: {l.expectedQuantity} → {l.countedQuantity} ({variance >= 0 ? `+${variance}` : variance})
+          {cntItemId && selectedBookQty !== null && (
+            <div
+              data-testid="stock-count-pending-preview"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary/5 px-3 py-2 text-xs"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-foreground">{getItemNameById(cntItemId)}</span>
+                <span className="text-muted-foreground font-numeric">
+                  {isRTL ? `الرصيد الدفتري: ${selectedBookQty}` : `Book Qty: ${selectedBookQty}`}
+                </span>
+                {pendingVariance !== null && (
+                  <>
+                    <span className="text-muted-foreground">→</span>
+                    <span className="font-semibold text-foreground font-numeric">
+                      {isRTL ? `الفعلي: ${roundStock(parsedPendingQty)}` : `Counted: ${roundStock(parsedPendingQty)}`}
                     </span>
-                    <button
-                      aria-label={isRTL ? 'إزالة من الجرد' : 'Remove count line'}
-                      type="button"
-                      onClick={() => onRemoveCountLine(l.itemId)}
-                      className="text-destructive hover:opacity-80"
-                    >
-                      <X size={12} />
-                    </button>
-                  </span>
-                );
-              })}
+                    <StatusBadge
+                      tone={pendingVariance === 0 ? 'success' : pendingVariance > 0 ? 'pending' : 'error'}
+                      label={
+                        isRTL
+                          ? `الفرق: ${pendingVariance > 0 ? `+${pendingVariance}` : pendingVariance}`
+                          : `Variance: ${pendingVariance > 0 ? `+${pendingVariance}` : pendingVariance}`
+                      }
+                    />
+                  </>
+                )}
+              </div>
+              <span className="text-[11px] text-muted-foreground">
+                {isRTL
+                  ? 'اضغط «+ إضافة للجرد» لإضافة أصناف أخرى، أو «حفظ الجرد» للحفظ مباشرة.'
+                  : 'Click "+ Add Line" to add more items, or "Save Count" to save directly.'}
+              </span>
+            </div>
+          )}
+
+          {cntLines.length > 0 && (
+            <div
+              data-testid="stock-count-staged-lines"
+              className="rounded-xl border border-border bg-surface-container-low overflow-hidden"
+            >
+              <div className="px-3.5 py-2 border-b border-border flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-foreground">
+                  {isRTL
+                    ? `بنود الجرد الجاهزة للحفظ (${cntLines.length})`
+                    : `Items Ready to Save (${cntLines.length})`}
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <StatusBadge
+                    tone={stagedVarianceCount > 0 ? 'warning' : 'success'}
+                    label={
+                      isRTL
+                        ? `أصناف بها فرق: ${stagedVarianceCount}`
+                        : `With variance: ${stagedVarianceCount}`
+                    }
+                  />
+                  <StatusBadge
+                    tone={stagedNetVariance === 0 ? 'neutral' : stagedNetVariance > 0 ? 'success' : 'error'}
+                    label={
+                      isRTL
+                        ? `صافي الفرق: ${stagedNetVariance > 0 ? `+${stagedNetVariance}` : stagedNetVariance}`
+                        : `Net variance: ${stagedNetVariance > 0 ? `+${stagedNetVariance}` : stagedNetVariance}`
+                    }
+                  />
+                </div>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead className="border-b border-border text-muted-foreground bg-card">
+                    <tr>
+                      <th className="py-2 px-3 text-start font-semibold">{isRTL ? 'الصنف' : 'Item'}</th>
+                      <th className="py-2 px-3 text-end font-semibold">{isRTL ? 'الرصيد الدفتري' : 'Book Qty'}</th>
+                      <th className="py-2 px-3 text-end font-semibold">{isRTL ? 'الكمية الفعلية' : 'Counted Qty'}</th>
+                      <th className="py-2 px-3 text-center font-semibold">{isRTL ? 'الفرق' : 'Variance'}</th>
+                      <th className="py-2 px-3 text-start font-semibold">{isRTL ? 'السبب' : 'Reason'}</th>
+                      <th className="py-2 px-3 text-center font-semibold">{t('common.actions')}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border bg-card">
+                    {cntLines.map(l => {
+                      const variance = roundStock(l.countedQuantity - l.expectedQuantity);
+                      return (
+                        <tr key={l.itemId} className="hover:bg-surface-container-low transition-colors">
+                          <td className="py-2 px-3 font-medium text-foreground">{getItemNameById(l.itemId)}</td>
+                          <td className="py-2 px-3 text-end font-numeric text-muted-foreground">
+                            <bdi dir="ltr" className="bidi-isolate">{l.expectedQuantity}</bdi>
+                          </td>
+                          <td className="py-2 px-3 text-end font-numeric font-semibold text-foreground">
+                            <bdi dir="ltr" className="bidi-isolate">{l.countedQuantity}</bdi>
+                          </td>
+                          <td className="py-2 px-3 text-center">
+                            <StatusBadge
+                              tone={variance === 0 ? 'success' : variance > 0 ? 'pending' : 'error'}
+                              label={variance > 0 ? `+${variance}` : String(variance)}
+                            />
+                          </td>
+                          <td className="py-2 px-3 text-muted-foreground">{l.reason || '—'}</td>
+                          <td className="py-2 px-3 text-center">
+                            <button
+                              aria-label={isRTL ? 'إزالة من الجرد' : 'Remove count line'}
+                              type="button"
+                              onClick={() => onRemoveCountLine(l.itemId)}
+                              className="p-1 rounded-[6px] text-destructive hover:bg-destructive/10 transition-colors"
+                            >
+                              <X size={13} />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
         </div>

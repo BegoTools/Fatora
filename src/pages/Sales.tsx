@@ -35,13 +35,13 @@ import { CollectPaymentModal, ManagerApprovalModal, QuickAddCustomerModal } from
 import {
   beginCheckout,
   clearPreUpdatePosDraft,
+  computePosPaymentSummary,
   endCheckout,
   readPreUpdatePosDraft,
   readSuspendedSales,
   restoredPayment,
   validCartSnapshot,
   savePreUpdatePosDraft,
-  validateSplitTender,
   writeSuspendedSales,
   type PosSessionScope,
   type PosSplitTender,
@@ -56,7 +56,7 @@ type PaymentMethod = 'cash' | 'card' | 'wallet' | 'credit';
 export function Sales() {
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
-  const { state, dispatch, tryCommit, checkout, getLatestData } = useApp();
+  const { state, dispatch, tryCommit, checkout, getLatestData, readOnly, mandatoryUpdateLock } = useApp();
   const { user, can, isOwner } = useAuth();
   const maxDiscountPct = (isOwner || user?.role === 'admin' || user?.role === 'manager' || can('settings', 'edit'))
     ? 100
@@ -65,16 +65,25 @@ export function Sales() {
   const { items, salesInvoices, customers, treasuryAccounts, activeBranchId } = state.data;
   const branchSalesInvoices = useMemo(() => salesInvoices.filter(invoice => !activeBranchId || !invoice.branchId || invoice.branchId === activeBranchId), [salesInvoices, activeBranchId]);
 
+  const canCreateSale = can('sales', 'create');
+  const canEditSale = can('sales', 'edit');
   const [searchQuery, setSearchQuery] = useState('');
-  const [view, setView] = useState<POSView>(state.ui.salesView ?? (can('sales', 'create') ? 'terminal' : 'invoices'));
+  const [view, setView] = useState<POSView>(state.ui.salesView ?? (canCreateSale ? 'terminal' : 'invoices'));
   useEffect(() => {
     const openTerminal = () => {
+      if (!can('sales', 'create')) {
+        toast.error(isRTL
+          ? 'ليست لديك صلاحية إنشاء فواتير بيع. صلاحيتك في قسم المبيعات للعرض فقط.'
+          : 'You do not have permission to create sales invoices. Your role has view-only access to Sales.');
+        setView('invoices');
+        return;
+      }
       setSearchQuery('');
       setView('terminal');
     };
     window.addEventListener('pos-open-terminal', openTerminal);
     return () => window.removeEventListener('pos-open-terminal', openTerminal);
-  }, []);
+  }, [can, isRTL]);
 
   const [cart, setCart] = useState<PosCartItem[]>([]);
   const [cartBranchId, setCartBranchId] = useState<string | undefined>(activeBranchId);
@@ -129,6 +138,15 @@ export function Sales() {
   const [extraChargeDesc, setExtraChargeDesc] = useState('');
   const [extraChargeAmount, setExtraChargeAmount] = useState('');
   const [editingInvoiceId, setEditingInvoiceId] = useState<string | null>(null);
+  const canOpenTerminal = canCreateSale || Boolean(editingInvoiceId && canEditSale) || cart.length > 0;
+  const visibleTabs: POSView[] = canOpenTerminal
+    ? ['terminal', 'invoices', 'customers']
+    : ['invoices', 'customers'];
+  useEffect(() => {
+    if (view === 'terminal' && !canOpenTerminal) {
+      setView('invoices');
+    }
+  }, [view, canOpenTerminal]);
   const [invoiceDate, setInvoiceDate] = useState<string>('');
   const [managerApproval, setManagerApproval] = useState<{ approverName: string; reason: string; approvedAt: string } | null>(null);
   const [showApprovalModal, setShowApprovalModal] = useState(false);
@@ -291,12 +309,14 @@ export function Sales() {
     }
   }, [selectedCustomer, paymentMethod, editingInvoiceId, isRTL]);
 
-  const paidAmount = Number(amountPaid) || 0;
-  const checkoutPayment = paidAmount;
-  const currentSplitSummary = validateSplitTender(splitTenders, grandTotalDue);
-  const change = currentSplitSummary.change > 0
-    ? currentSplitSummary.change
-    : Math.max(0, round2(paidAmount - grandTotalDue));
+  const paymentSummary = computePosPaymentSummary({
+    totalDue: grandTotalDue,
+    paymentMethod,
+    amountPaid,
+    splitTenders,
+  });
+  const checkoutPayment = paymentSummary.paid;
+  const change = paymentSummary.change;
 
   const allowNegStock = state.data.sectorProfile?.allowNegativeStock === true;
 
@@ -329,6 +349,12 @@ export function Sales() {
   }, [allowNegStock, cart, editingInvoiceId, isRTL, itemWarehouseQty, items, salesInvoices, selectedWarehouseId]);
 
   const addToCart = (item: Item) => {
+    if (!can('sales', editingInvoiceId ? 'edit' : 'create')) {
+      toast.error(isRTL
+        ? 'ليست لديك صلاحية إنشاء أو تعديل فواتير البيع. دورك الحالي للعرض فقط.'
+        : 'You do not have permission to create or edit sales invoices. Your role has view-only access.');
+      return;
+    }
     if (!selectedWarehouseId) {
       toast.error(isRTL ? 'لا يوجد مخزن مصرح به لتنفيذ البيع.' : 'No authorized warehouse is selected for this sale.');
       return;
@@ -524,7 +550,13 @@ export function Sales() {
   };
 
   const handleCheckout = async (targetStatus: 'posted' | 'draft' = 'posted') => {
-    if (cart.length === 0 || !can('sales', editingInvoiceId ? 'edit' : 'create')) return;
+    if (!can('sales', editingInvoiceId ? 'edit' : 'create')) {
+      toast.error(isRTL
+        ? 'ليست لديك صلاحية إنشاء أو تعديل فواتير البيع. تواصل مع المالك لتحديث صلاحيات دورك.'
+        : 'You do not have permission to create or edit sales invoices. Ask the owner to update your role permissions.');
+      return;
+    }
+    if (cart.length === 0) return;
     if (!beginCheckout(checkoutGuard.current)) return;
 
     setCheckingOut(true);
@@ -582,12 +614,18 @@ export function Sales() {
       }
     }
 
-    if (!Number.isFinite(paidAmount) || paidAmount < 0 || splitTenders.some(row => !Number.isFinite(row.amount) || row.amount < 0)) {
+    const rawEnteredPaid = amountPaid === '' ? 0 : Number(amountPaid);
+    if (!Number.isFinite(rawEnteredPaid) || rawEnteredPaid < 0 || splitTenders.some(row => !Number.isFinite(row.amount) || row.amount < 0)) {
       toast.error(isRTL ? 'راجع مبالغ الدفع.' : 'Check payment amounts.');
       return;
     }
-    const splitValidation = validateSplitTender(splitTenders, grandTotalDue);
-    if (splitValidation.error === 'over-total') {
+    const checkoutSummary = computePosPaymentSummary({
+      totalDue: grandTotalDue,
+      paymentMethod,
+      amountPaid,
+      splitTenders,
+    });
+    if (checkoutSummary.error === 'over-total') {
       toast.error(isRTL ? 'إجمالي الدفعات غير النقدية لا يجوز أن يتجاوز المستحق.' : 'Non-cash tenders cannot exceed the amount due.');
       return;
     }
@@ -647,13 +685,9 @@ export function Sales() {
       }
     }
     const previousBalance = round2((cust?.balance ?? 0) - (oldInv && oldInv.customerId === selectedCustomer ? oldInv.total - oldInv.paid : 0));
-    const fallbackPaid = round2(Math.max(0, Math.min(paidAmount, grandTotalDue)));
-    const paid = paymentMethod === 'credit' && splitValidation.tendered === 0
-      ? 0
-      : (splitValidation.tendered > 0 ? splitValidation.paid : fallbackPaid);
-    const remaining = round2(grandTotalDue - paid);
-    const paymentStatus: 'paid' | 'partial' | 'unpaid' | 'credit' =
-      remaining <= 0 ? 'paid' : paid > 0 ? 'partial' : 'credit';
+    const paid = checkoutSummary.paid;
+    const remaining = checkoutSummary.remaining;
+    const paymentStatus: 'paid' | 'partial' | 'unpaid' | 'credit' = checkoutSummary.paymentStatus;
 
     if (!selectedCustomer && remaining > 0) {
       toast.error(isRTL ? 'العميل النقدي يجب أن يسدد كامل الفاتورة — اختر عميلاً مسجلاً للبيع الآجل.' : 'Walk-in customers must pay in full. Select a customer for credit sales.');
@@ -683,7 +717,7 @@ export function Sales() {
     const nowObj = new Date();
     const now = nowObj.toISOString();
     const chosenDay = canEditInvoiceDate && invoiceDate ? invoiceDate : businessDay(current, now);
-    let cashChangeToTrim = splitValidation.change;
+    let cashChangeToTrim = checkoutSummary.change;
     const tenders: TenderAllocation[] = [];
     for (const tender of splitTenders) {
       if (tender.method === 'credit' || tender.amount <= 0) continue;
@@ -743,8 +777,8 @@ export function Sales() {
         extraCharges: checkoutExtraCharges,
         paid,
         paidAtIssue: paid,
-        tenderedAmount: splitValidation.tendered > 0 ? splitValidation.tendered : paid,
-        changeAmount: splitValidation.change,
+        tenderedAmount: checkoutSummary.tendered > 0 ? checkoutSummary.tendered : paid,
+        changeAmount: checkoutSummary.change,
         remaining,
         previousBalance: selectedCustomer ? previousBalance : undefined,
         previousBalanceInvoiceRef: previousInvoice?.invoiceNumber,
@@ -795,8 +829,8 @@ export function Sales() {
       extraCharges: checkoutExtraCharges,
       paid,
       paidAtIssue: paid,
-      tenderedAmount: splitValidation.tendered > 0 ? splitValidation.tendered : paid,
-      changeAmount: splitValidation.change,
+      tenderedAmount: checkoutSummary.tendered > 0 ? checkoutSummary.tendered : paid,
+      changeAmount: checkoutSummary.change,
       remaining,
       previousBalance: selectedCustomer ? previousBalance : undefined,
       previousBalanceInvoiceRef: previousInvoice?.invoiceNumber,
@@ -823,7 +857,9 @@ export function Sales() {
     const write = await checkout(newInvoice);
     if (!mounted.current || session !== getStoreSession()) return;
     if (!write) {
-      toast.error(isRTL ? 'لم تُسجّل العملية. راجع الصلاحيات والمخزون والأرصدة.' : 'Operation declined. Check permissions, stock and balances.');
+      if (!readOnly && !mandatoryUpdateLock) {
+        toast.error(isRTL ? 'لم تُسجّل العملية. راجع الصلاحيات والمخزون والأرصدة.' : 'Operation declined. Check permissions, stock and balances.');
+      }
       return;
     }
     clearCart();
@@ -872,7 +908,13 @@ export function Sales() {
   });
 
   const suspendCurrentSale = () => {
-    if (!cart.length || editingInvoiceId || !can('sales', 'create')) return;
+    if (!can('sales', 'create')) {
+      toast.error(isRTL
+        ? 'ليست لديك صلاحية تعليق أو إنشاء فواتير البيع.'
+        : 'You do not have permission to suspend or create sales invoices.');
+      return;
+    }
+    if (!cart.length || editingInvoiceId) return;
     const suspended = cartSnapshot(generateId('suspended-sale'));
     if (invalidCharge || !validCartSnapshot(suspended)) {
       toast.error(isRTL ? 'راجع المبالغ قبل التعليق.' : 'Check amounts before suspending.');
@@ -1146,7 +1188,7 @@ export function Sales() {
       void checkout({
         ...invoice, lifecycleStatus: 'posted', postedAt: new Date().toISOString(), postedBy: user?.name || 'System',
       }, true).then(write => {
-        if (!write) toast.error(isRTL ? 'تعذّر ترحيل الفاتورة' : 'Could not post invoice');
+        if (!write && !readOnly && !mandatoryUpdateLock) toast.error(isRTL ? 'تعذّر ترحيل الفاتورة' : 'Could not post invoice');
       });
       return;
     }
@@ -1255,21 +1297,31 @@ export function Sales() {
       )}
       <div className="space-y-4 pb-16" inert={checkingOut} aria-busy={checkingOut}>
         <div className="flex items-center justify-between gap-3 flex-wrap">
-          <div className="bg-surface-container-low rounded-xl border border-border p-1 inline-flex gap-1">
-            {(['terminal', 'invoices', 'customers'] as POSView[]).map(v => (
-              <button
-                key={v}
-                type="button"
-                onClick={() => { setView(v); setCurrentPage(1); }}
-                className={`px-4 py-2 rounded-[10px] text-sm font-medium transition-colors ${
-                  view === v
-                    ? 'bg-primary text-primary-foreground shadow-xs font-semibold'
-                    : 'text-muted-foreground hover:text-foreground hover:bg-card/70'
-                }`}
+          <div className="flex items-center gap-3 flex-wrap">
+            <div className="bg-surface-container-low rounded-xl border border-border p-1 inline-flex gap-1">
+              {visibleTabs.map(v => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => { setView(v); setCurrentPage(1); }}
+                  className={`px-4 py-2 rounded-[10px] text-sm font-medium transition-colors ${
+                    view === v
+                      ? 'bg-primary text-primary-foreground shadow-xs font-semibold'
+                      : 'text-muted-foreground hover:text-foreground hover:bg-card/70'
+                  }`}
+                >
+                  {t(`sales.${v}`)}
+                </button>
+              ))}
+            </div>
+            {!canCreateSale && !canEditSale && (
+              <span
+                data-testid="sales-view-only-badge"
+                className="inline-flex items-center rounded-full border border-border bg-surface-container-low px-3 py-1 text-xs font-medium text-muted-foreground"
               >
-                {t(`sales.${v}`)}
-              </button>
-            ))}
+                {isRTL ? 'عرض فقط — إنشاء الفواتير غير متاح لدورك' : 'View only — invoice creation restricted for your role'}
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
@@ -1379,16 +1431,17 @@ export function Sales() {
                 const numeric = Math.max(0, Number(nextValue) || 0);
                 setAmountPaidManuallyEdited(true);
                 setAmountPaid(nextValue);
-                setSplitTenders(splitTenders.map(tender => ({ ...tender, amount: tender.method === paymentMethod ? numeric : 0 })));
+                setSplitTenders(splitTenders.map(tender => ({ ...tender, amount: tender.method === paymentMethod && paymentMethod !== 'credit' ? numeric : 0 })));
               }}
               change={change}
               checkoutPayment={checkoutPayment}
+              paymentSummary={paymentSummary}
               splitTenders={splitTenders}
               onSplitTendersChange={setSplitTenderAmounts}
               cartShortfalls={cartShortfalls}
               editingInvoiceId={editingInvoiceId}
-              canCreateSale={can('sales', 'create')}
-              canEditSale={can('sales', 'edit')}
+              canCreateSale={canCreateSale}
+              canEditSale={canEditSale}
               onCheckout={targetStatus => void handleCheckout(targetStatus)}
               onCancelEdit={cancelEdit}
               onSuspend={suspendCurrentSale}
@@ -1423,7 +1476,7 @@ export function Sales() {
           <PosCustomersTab
             isRTL={isRTL}
             customers={customers}
-            canCreate={can('sales', 'create')}
+            canCreate={can('customers', 'create')}
             onAddCustomer={openAddCustomer}
             formatCurrency={formatCurrency}
           />

@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  Bell, Download, HelpCircle, KeyRound, LogOut, Menu, PlusCircle, Search, Settings,
+  AlertTriangle, Bell, Download, HelpCircle, KeyRound, LogOut, Menu, PlusCircle, RefreshCw, Search, Settings,
 } from 'lucide-react';
 import type { AppNotification, ModuleId } from '@/types';
-import type { SyncStatus } from '@/db/fileStore';
+import type { PeerSyncConflictAlert, SyncStatus } from '@/db/fileStore';
 import type { LicenseInfo } from '@/services/license';
 import type { ProductReleaseEntry } from '@/services/updateCatalog';
 
@@ -17,12 +17,14 @@ interface TopHeaderProps {
   visibleModules: Exclude<ModuleId, 'support'>[];
   licenseInfo: LicenseInfo | null;
   trialDaysLeft: number;
+  retryingLicense?: boolean;
   availableRelease: ProductReleaseEntry | null;
   syncStatus: SyncStatus;
   manualPulling: boolean;
   syncTitle: string;
   syncLabel: string;
   conflictAlertText: string;
+  peerSyncAlerts?: PeerSyncConflictAlert[];
   notifications: AppNotification[];
   totalUnreadCount: number;
   displayName: string;
@@ -31,9 +33,12 @@ interface TopHeaderProps {
   roleLabel: string;
   onOpenMobileMenu: () => void;
   onNavigateModule: (mod: ModuleId) => void;
+  onRetryLicense?: () => void;
   onOpenWhatsNew: () => void;
   onSyncClick: () => void;
   onOpenConflictModal: () => void;
+  onRequestPeerRecheck?: (deviceId?: string) => void;
+  onDismissPeerAlert?: (deviceId: string) => void;
   onOpenHelp: () => void;
   onMarkNotificationRead: (id: string) => void;
   onNewSale: () => void;
@@ -49,12 +54,14 @@ export function TopHeader({
   visibleModules,
   licenseInfo,
   trialDaysLeft,
+  retryingLicense = false,
   availableRelease,
   syncStatus,
   manualPulling,
   syncTitle,
   syncLabel,
   conflictAlertText,
+  peerSyncAlerts = [],
   notifications,
   totalUnreadCount,
   displayName,
@@ -63,9 +70,12 @@ export function TopHeader({
   roleLabel,
   onOpenMobileMenu,
   onNavigateModule,
+  onRetryLicense,
   onOpenWhatsNew,
   onSyncClick,
   onOpenConflictModal,
+  onRequestPeerRecheck,
+  onDismissPeerAlert,
   onOpenHelp,
   onMarkNotificationRead,
   onNewSale,
@@ -151,24 +161,43 @@ export function TopHeader({
         {/* End side: status pills, utilities, direct New Sale, profile */}
         <div className="flex flex-wrap items-center gap-2 max-w-full min-w-0">
           {licenseInfo && licenseInfo.status !== 'active' && (
-            <button
-              type="button"
-              onClick={() => onNavigateModule(canViewSettings ? 'settings' : 'support')}
-              className={`hidden sm:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-full border text-xs font-medium transition-colors ${
-                licenseInfo.status === 'expired' || licenseInfo.isReadOnly
-                  ? 'border-destructive/35 bg-destructive/12 text-destructive hover:bg-destructive/20'
-                  : 'border-amber-600/30 bg-amber-500/12 text-amber-900 dark:text-amber-200 hover:bg-amber-500/20'
-              }`}
-            >
-              <KeyRound size={13} aria-hidden="true" />
-              <span>
-                {licenseInfo.status === 'unverified'
-                  ? (isRTL ? 'تعذّر التحقق' : 'Verification needed')
-                  : licenseInfo.status === 'expired' || licenseInfo.isReadOnly
-                  ? (isRTL ? 'منتهي — فعّل الآن' : 'Expired — Activate')
-                  : (isRTL ? `تجريبي: ${trialDaysLeft} يوم` : `Trial: ${trialDaysLeft}d left`)}
-              </span>
-            </button>
+            <div className="inline-flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => onNavigateModule(canViewSettings ? 'settings' : 'support')}
+                className={`${licenseInfo.status === 'unverified' ? 'inline-flex' : 'hidden sm:inline-flex'} items-center gap-1.5 h-8 px-2.5 rounded-full border text-xs font-medium transition-colors ${
+                  licenseInfo.status === 'expired' || licenseInfo.isReadOnly
+                    ? 'border-destructive/35 bg-destructive/12 text-destructive hover:bg-destructive/20'
+                    : 'border-amber-600/30 bg-amber-500/12 text-amber-900 dark:text-amber-200 hover:bg-amber-500/20'
+                }`}
+              >
+                <KeyRound size={13} aria-hidden="true" />
+                <span>
+                  {licenseInfo.status === 'unverified'
+                    ? (isRTL ? 'تعذّر التحقق' : 'Verification needed')
+                    : licenseInfo.status === 'expired' || licenseInfo.isReadOnly
+                    ? (isRTL ? 'منتهي — فعّل الآن' : 'Expired — Activate')
+                    : (isRTL ? `تجريبي: ${trialDaysLeft} يوم` : `Trial: ${trialDaysLeft}d left`)}
+                </span>
+              </button>
+              {(licenseInfo.status === 'unverified' || licenseInfo.isReadOnly) && onRetryLicense && (
+                <button
+                  type="button"
+                  data-license-retry-header
+                  disabled={retryingLicense}
+                  onClick={onRetryLicense}
+                  title={isRTL ? 'إعادة التحقق من حالة الترخيص الآن' : 'Retry license verification now'}
+                  className="inline-flex items-center gap-1 h-8 px-2.5 rounded-full border border-destructive/40 bg-destructive text-destructive-foreground hover:opacity-90 disabled:opacity-60 text-xs font-semibold transition-opacity"
+                >
+                  <RefreshCw size={12} className={retryingLicense ? 'animate-spin' : ''} aria-hidden="true" />
+                  <span>
+                    {retryingLicense
+                      ? (isRTL ? 'جاري التحقق...' : 'Verifying...')
+                      : (isRTL ? 'إعادة الاتصال' : 'Reconnect')}
+                  </span>
+                </button>
+              )}
+            </div>
           )}
 
           {availableRelease && (
@@ -324,6 +353,47 @@ export function TopHeader({
                       {conflictAlertText}
                     </button>
                   )}
+                  {peerSyncAlerts.map(alert => (
+                    <div
+                      key={alert.deviceId}
+                      data-peer-sync-alert
+                      className="p-3.5 border-b border-border bg-amber-500/10 text-xs space-y-2"
+                    >
+                      <div className="flex items-start gap-2 text-amber-900 dark:text-amber-200">
+                        <AlertTriangle size={14} className="shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                        <div className="min-w-0 flex-1">
+                          <p className="font-semibold">
+                            {isRTL
+                              ? `تعارض مزامنة على جهاز آخر: ${alert.userName || alert.role || 'نقطة بيع'}`
+                              : `Terminal sync conflict: ${alert.userName || alert.role || 'Staff terminal'}`}
+                          </p>
+                          <p className="text-[11px] text-muted-foreground font-mono mt-0.5" dir="ltr">
+                            {`v${alert.localVersion ?? '?'} / cloud v${alert.remoteVersion ?? '?'} · ${alert.pendingOps} ops`}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {onRequestPeerRecheck && (
+                          <button
+                            type="button"
+                            onClick={() => onRequestPeerRecheck(alert.deviceId)}
+                            className="h-7 px-2.5 rounded-md bg-amber-600 text-white text-[11px] font-semibold hover:bg-amber-700 transition-colors"
+                          >
+                            {isRTL ? 'طلب إعادة فحص' : 'Request Sync Check'}
+                          </button>
+                        )}
+                        {onDismissPeerAlert && (
+                          <button
+                            type="button"
+                            onClick={() => onDismissPeerAlert(alert.deviceId)}
+                            className="h-7 px-2 rounded-md border border-border text-[11px] text-muted-foreground hover:bg-surface-container-low"
+                          >
+                            {isRTL ? 'تجاهل' : 'Dismiss'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
                   {availableRelease && (
                     <button
                       type="button"
@@ -347,7 +417,7 @@ export function TopHeader({
                       </div>
                     </button>
                   )}
-                  {notifications.length === 0 && !availableRelease && syncStatus !== 'conflict' ? (
+                  {notifications.length === 0 && !availableRelease && syncStatus !== 'conflict' && peerSyncAlerts.length === 0 ? (
                     <p className="p-4 text-sm text-muted-foreground text-center">{t('notifications.empty')}</p>
                   ) : (
                     notifications.slice(0, allNotifications ? undefined : 5).map(notif => (

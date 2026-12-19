@@ -1,14 +1,15 @@
 import { mayDispatchDocument } from '@/context/appCommands';
 import { businessDay } from './reporting';
 import { customerLedger } from './customerStatement';
-import { reconcileDocuments, scopeFinancials } from './reconciliation';
-import { closeTreasuryShift, reopenTreasuryShift, postPartyVoucher } from './treasuryControls';
+import { findDuplicateJournalEntryNumbers, reconcileDocuments, scopeFinancials } from './reconciliation';
+import { backfillTreasuryOpeningJournals, closeTreasuryShift, createTreasuryAccountWithOpeningBalance, reopenTreasuryShift, postPartyVoucher } from './treasuryControls';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { appReducer, type AppContextState } from '@/context/appReducer';
+import { migrate } from '@/db';
 import { createPhase00Environment } from '@/test-utils/phase00BaselineHarness';
 import type { SaleInvoice } from '@/types';
 import * as journal from './journal';
-import { generateBalanceSheet, generateIncomeStatement, generateTrialBalance } from './financials';
+import { checkTreasuryGlIntegrity, generateBalanceSheet, generateIncomeStatement, generateTrialBalance } from './financials';
 import { dailyNetSales } from './dashboard';
 
 const stamp = '2026-12-31T22:01:00.000Z';
@@ -216,5 +217,107 @@ describe('Phase 04', () => {
     expect(appReducer(ctx,action,roles.cashier)).toBe(ctx);
     delete data.marginPolicy;
     expect(appReducer(ctx,action,roles.cashier).data.salesInvoices[0].costPending).toBe(true);
+  });
+
+  it('F6: includes clean pre-ledger safe opening balances in statements without mutating migrate(), backfills idempotently on demand, and flags real Treasury vs GL mismatches', () => {
+    const { post } = setup();
+    // Main Safe starts with 1000 pre-existing opening balance (no opening journal); sale adds +70 cash -> 1070 in Treasury, 70 in raw GL
+    let state = post().data;
+    // Create a new CIB Bank with 50,000 opening balance (properly posted to Opening Balance Equity)
+    state = createTreasuryAccountWithOpeningBalance(state, {
+      id: 'acc-cib', name: 'CIB Bank', nameAr: 'بنك CIB', type: 'bank', balance: 50000,
+      isActive: true, createdAt: stamp, branchId: 'branch-main',
+    }, 'owner');
+
+    // migrate() must NOT silently inject synthetic entries into state.journalEntries
+    const migrated = migrate(state);
+    expect(migrated.journalEntries).toHaveLength(state.journalEntries!.length);
+
+    // Financial statements incorporate the clean pre-ledger opening balances without double-posting CIB Bank
+    const bsClean = generateBalanceSheet(migrated, '2027-01-31');
+    expect(bsClean.treasuryIntegrity.hasDiscrepancy).toBe(false);
+    expect(bsClean.treasuryIntegrity.totalDifference).toBe(0);
+    expect(bsClean.totalAssets).toBe(bsClean.totalLiabilitiesAndEquity);
+    expect(bsClean.assets.find(a => a.accountName === 'Main Safe')?.netBalance).toBe(1070);
+    expect(bsClean.assets.find(a => a.accountName === 'CIB Bank')?.netBalance).toBe(50000);
+
+    // Explicit backfillTreasuryOpeningJournals materializes opening journals idempotently without double-posting CIB Bank
+    const backfilled = backfillTreasuryOpeningJournals(migrated);
+    const cibOpeningCount = (backfilled.journalEntries || []).filter(
+      j => j.lines.some(l => l.accountId === 'acc-cib' && l.debit > 0),
+    ).length;
+    expect(cibOpeningCount).toBe(1);
+    expect(backfillTreasuryOpeningJournals(backfilled).journalEntries).toEqual(backfilled.journalEntries);
+    const bsBackfilled = generateBalanceSheet(backfilled, '2027-01-31');
+    expect(bsBackfilled.assets.find(a => a.accountName === 'Main Safe')?.netBalance).toBe(1070);
+    expect(bsBackfilled.assets.find(a => a.accountName === 'CIB Bank')?.netBalance).toBe(50000);
+    expect(bsBackfilled.treasuryIntegrity.hasDiscrepancy).toBe(false);
+
+    // A REAL Treasury vs GL mismatch (unjournaled cash expense reducing Main Safe by 250) MUST be flagged
+    const corrupted = structuredClone(migrated);
+    corrupted.treasuryAccounts = corrupted.treasuryAccounts.map(a =>
+      a.id === 'acc-safe' ? { ...a, balance: a.balance - 250 } : a,
+    );
+    corrupted.transactions.push({
+      id: 'tr-unjournaled-rent', accountId: 'acc-safe', accountName: 'Main Safe', type: 'expense',
+      amount: 250, description: 'Unjournaled rent', referenceNumber: 'EXP-UNJ', category: 'Rent',
+      date: '2027-01-01', createdAt: stamp, createdBy: 'owner', branchId: 'branch-main',
+    });
+    const bsCorrupted = generateBalanceSheet(corrupted, '2027-01-31');
+    expect(bsCorrupted.treasuryIntegrity.hasDiscrepancy).toBe(true);
+    expect(bsCorrupted.treasuryIntegrity.mismatchedAccounts.map(a => a.accountId)).toContain('acc-safe');
+    expect(checkTreasuryGlIntegrity(corrupted, '2027-01-31').hasDiscrepancy).toBe(true);
+  });
+
+  it('F13: assigns JV numbers from max existing suffix (never resets to 1), avoids redacted-cashier JV-00001 collisions, and flags duplicate JV numbers in reconciliation', () => {
+    const { data, post } = setup();
+    // Pre-seed ledger with high JV-00080 (only 1 entry in array -> length+1 would wrongly emit JV-00002)
+    data.journalEntries = [{
+      id: 'jv-owner-80', entryNumber: 'JV-00080', sourceType: 'manual', sourceId: 'seed-80',
+      date: '2026-12-30', description: 'Seed', totalDebit: 10, totalCredit: 10, createdAt: '2026-12-30T10:00:00Z',
+      branchId: 'branch-main',
+      lines: [
+        { accountId: 'acc-safe', accountName: 'Main Safe', debit: 10, credit: 0 },
+        { accountId: 'acc-capital-equity', accountName: 'Owner Equity', debit: 0, credit: 10 },
+      ],
+    }];
+    const afterSale = post().data;
+    expect(afterSale.journalEntries![0].entryNumber).toBe('JV-00081');
+
+    // Redacted POS session (costRedacted + empty journalEntries) must NOT emit colliding JV-00001
+    const redactedSetup = setup();
+    Object.assign(redactedSetup.data.items[0], { costRedacted: true, averageCost: 0, purchasePrice: 0 });
+    redactedSetup.data.journalEntries = [];
+    const redactedSale = redactedSetup.post().data;
+    expect(redactedSale.journalEntries![0].entryNumber).not.toBe('JV-00001');
+    expect(redactedSale.journalEntries![0].entryNumber).toBe('JV-INV-004');
+
+    // Duplicate JV entry numbers across distinct entries MUST be detected and NEVER silently marked "matched"
+    const s1 = setup().post().data;
+    const dupState = {
+      ...s1,
+      journalEntries: [
+        { ...s1.journalEntries![0], id: 'jv-a', entryNumber: 'JV-00001' },
+        {
+          id: 'jv-b', entryNumber: 'JV-00001', sourceType: 'manual' as const, sourceId: 'manual-dup',
+          date: '2027-01-01', description: 'Colliding entry', totalDebit: 50, totalCredit: 50,
+          createdAt: '2027-01-01T12:00:00Z', branchId: 'branch-main',
+          lines: [
+            { accountId: 'acc-safe', accountName: 'Main Safe', debit: 50, credit: 0 },
+            { accountId: 'acc-capital-equity', accountName: 'Owner Equity', debit: 0, credit: 50 },
+          ],
+        },
+      ],
+    };
+    const dupGroups = findDuplicateJournalEntryNumbers(dupState.journalEntries);
+    expect(dupGroups).toEqual([{ entryNumber: 'JV-00001', count: 2, entryIds: ['jv-a', 'jv-b'] }]);
+
+    const reconciled = reconcileDocuments(dupState, '', '');
+    const saleRow = reconciled.find(r => r.ref === 'INV-004');
+    const manualRow = reconciled.find(r => r.ref === 'manual-dup');
+    expect(saleRow?.status).toBe('duplicate');
+    expect(saleRow?.differences).toContain('duplicate-entry-number JV-00001 (x2)');
+    expect(manualRow?.status).toBe('duplicate');
+    expect(manualRow?.differences).toContain('duplicate-entry-number JV-00001 (x2)');
   });
 });

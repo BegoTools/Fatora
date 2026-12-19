@@ -9,6 +9,7 @@ import { useAuth } from '@/context/AuthContext';
 import { generateId, generateInvoiceNumber } from '@/db';
 import { round2 } from '@/lib/money';
 import { previewExchangeTotals } from '@/services/financials';
+import { computeAllReturnQuantities, computeDefaultReturnQuantities } from '@/components/pos/posSession';
 import {
   MAIN_WAREHOUSE_ID,
   getAuthorizedWarehouses,
@@ -116,6 +117,11 @@ export function Exchange() {
   const returnedTotal = exchangeTotals.returnedTotal;
   const newTotal = exchangeTotals.newTotal;
   const priceDifference = exchangeTotals.priceDifference;
+  const totalReturnedQty = roundStock(returnedItems.reduce((sum, li) => sum + li.quantity, 0));
+  const totalAvailableToReturn = selectedInvoice
+    ? roundStock(Object.values(computeAllReturnQuantities(selectedInvoice, state.data.returns || [], exchanges)).reduce((sum, q) => sum + q, 0))
+    : 0;
+  const hasValidReturnedItems = returnedItems.length > 0 && totalReturnedQty > 0 && returnedTotal > 0;
   const isWalkIn = !selectedInvoice?.customerId;
   const maxRefundAvailable = priceDifference < 0
     ? round2(Math.min(Math.abs(priceDifference), selectedInvoice ? cashAvailableForSale(state.data, selectedInvoice) : 0))
@@ -186,8 +192,16 @@ export function Exchange() {
   };
 
   const save = () => {
-    if (returnedItems.length === 0) {
-      toast.error(isRTL ? 'يجب اختيار صنف مرتجع واحد على الأقل لإتمام الاستبدال.' : 'Select at least one returned item to create an exchange.');
+    if (!selectedInvoice) {
+      toast.error(isRTL ? 'اختر الفاتورة الأصلية أولاً لإتمام الاستبدال.' : 'Select the original invoice first to create an exchange.');
+      return;
+    }
+    if (!hasValidReturnedItems) {
+      toast.error(
+        isRTL
+          ? 'يجب اختيار صنف مرتجع واحد على الأقل بكمية وقيمة أكبر من صفر لإتمام الاستبدال.'
+          : 'Select at least one returned item with quantity and value greater than zero to create an exchange.',
+      );
       return;
     }
     if (newRows.length === 0) {
@@ -365,7 +379,7 @@ export function Exchange() {
             <Button
               type="button"
               onClick={save}
-              disabled={returnedItems.length === 0 || newRows.length === 0 || !hasReturnWarehouseAccess || !hasReplacementWarehouseAccess}
+              disabled={!selectedInvoice || !hasValidReturnedItems || newRows.length === 0 || !hasReturnWarehouseAccess || !hasReplacementWarehouseAccess}
             >
               {t('common.save')}
             </Button>
@@ -380,8 +394,9 @@ export function Exchange() {
               onChange={e => {
                 const nextInvId = e.target.value;
                 setInvoiceId(nextInvId);
-                setReturnedQtys({});
+                setPaidManuallyEdited(false);
                 const inv = eligibleInvoices.find(i => i.id === nextInvId);
+                setReturnedQtys(inv ? computeDefaultReturnQuantities(inv, state.data.returns || [], exchanges) : {});
                 if (inv?.warehouseId && hasWarehouseAccess(state.data, inv.warehouseId, user, activeBranchId)) {
                   setReplacementWarehouseId(inv.warehouseId);
                 }
@@ -447,34 +462,89 @@ export function Exchange() {
 
           {selectedInvoice && (
             <div>
-              <p className="text-xs font-semibold text-muted-foreground mb-1.5">{t('exchange.returnedItems')}</p>
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <p className="text-xs font-semibold text-muted-foreground">{t('exchange.returnedItems')}</p>
+                {totalAvailableToReturn > 0 && (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setReturnedQtys(computeAllReturnQuantities(selectedInvoice, state.data.returns || [], exchanges))}
+                      className="text-xs font-medium text-primary hover:underline"
+                    >
+                      {isRTL ? 'تحديد الكل' : 'Select All'}
+                    </button>
+                    {totalReturnedQty > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setReturnedQtys({})}
+                        className="text-xs font-medium text-muted-foreground hover:text-foreground hover:underline"
+                      >
+                        {isRTL ? 'مسح' : 'Clear'}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
               <div className="border border-border rounded-xl divide-y divide-border overflow-hidden">
                 {selectedInvoice.items.map((li, index) => {
                   const lineKey = `${index}:${li.itemId}`;
                   const prevBefore = selectedInvoice.items.slice(0, index).reduce((s, p, pi) => p.itemId === li.itemId ? s + Math.max(0, returnedQtys[`${pi}:${p.itemId}`] ?? 0) : s, 0);
-                  const available = Math.max(0, li.quantity - (returnedQuantityByItem.get(li.itemId) || 0) - prevBefore);
+                  const available = Math.max(0, roundStock(li.quantity - (returnedQuantityByItem.get(li.itemId) || 0) - prevBefore));
+                  const currentQty = Math.max(0, Math.min(available, returnedQtys[lineKey] ?? returnedQtys[li.itemId] ?? 0));
+                  const isSelected = currentQty > 0;
                   const unitNet = li.quantity > 0 ? round2(li.total / li.quantity) : li.unitPrice;
                   return (
-                    <div key={lineKey} className="flex items-center justify-between gap-3 p-3 bg-card">
-                      <div className="flex-1 min-w-0">
-                        <p className="text-sm font-medium text-foreground truncate">{li.itemName}</p>
-                        <p className="text-xs text-muted-foreground font-mono tabular-nums mt-0.5">
-                          <bdi dir="ltr" className="bidi-isolate">{formatCurrency(unitNet)} × {li.quantity}</bdi> ({isRTL ? 'متاح' : 'Avail'}: {available})
-                        </p>
-                      </div>
+                    <div key={lineKey} className={`flex items-center justify-between gap-3 p-3 transition-colors ${isSelected ? 'bg-primary/5' : 'bg-card'}`}>
+                      <label className="flex items-center gap-2.5 flex-1 min-w-0 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          disabled={available <= 0}
+                          onChange={e => setReturnedQtys({
+                            ...returnedQtys,
+                            [lineKey]: e.target.checked ? available : 0,
+                          })}
+                          aria-label={`${isRTL ? 'إرجاع' : 'Return'} ${li.itemName}`}
+                          className="h-4 w-4 rounded border-border accent-primary shrink-0 disabled:opacity-40"
+                        />
+                        <div className="flex-1 min-w-0">
+                          <p className="text-sm font-medium text-foreground truncate">{li.itemName}</p>
+                          <p className="text-xs text-muted-foreground font-mono tabular-nums mt-0.5">
+                            <bdi dir="ltr" className="bidi-isolate">{formatCurrency(unitNet)} × {li.quantity}</bdi> ({isRTL ? 'متاح' : 'Avail'}: {available})
+                          </p>
+                        </div>
+                      </label>
                       <input
                         type="number"
                         min={0}
                         max={available}
-                        value={returnedQtys[lineKey] ?? returnedQtys[li.itemId] ?? 0}
-                        onChange={e => setReturnedQtys({ ...returnedQtys, [lineKey]: Math.max(0, Math.min(available, Number(e.target.value))) })}
+                        disabled={available <= 0}
+                        value={currentQty}
+                        onChange={e => {
+                          const parsed = Number(e.target.value);
+                          const safeVal = Number.isFinite(parsed) ? Math.max(0, Math.min(available, parsed)) : 0;
+                          setReturnedQtys({ ...returnedQtys, [lineKey]: safeVal });
+                        }}
                         aria-label={`${li.itemName} ${t('common.quantity')}`}
-                        className="w-20 text-center text-sm font-mono tabular-nums border border-border rounded-[10px] py-1.5 bg-surface-container-low text-foreground focus:ring-2 focus:ring-primary focus:outline-none"
+                        className="w-20 text-center text-sm font-mono tabular-nums border border-border rounded-[10px] py-1.5 bg-surface-container-low text-foreground focus:ring-2 focus:ring-primary focus:outline-none disabled:opacity-40"
                       />
                     </div>
                   );
                 })}
               </div>
+              {totalAvailableToReturn <= 0 ? (
+                <p role="alert" className="mt-2 text-xs text-destructive bg-destructive/10 border border-destructive/30 rounded-[10px] px-3 py-2">
+                  {isRTL
+                    ? 'تم إرجاع أو استبدال جميع أصناف هذه الفاتورة بالكامل — لا توجد كميات متاحة للاستبدال.'
+                    : 'All items on this invoice have already been returned or exchanged.'}
+                </p>
+              ) : !hasValidReturnedItems && (
+                <p role="alert" data-testid="exchange-zero-returned-warning" className="mt-2 text-xs text-amber-700 dark:text-amber-300 bg-amber-500/10 border border-amber-600/25 rounded-[10px] px-3 py-2">
+                  {isRTL
+                    ? 'حدد صنفاً مرتجعاً واحداً على الأقل (بكمية أكبر من صفر) ليُحتسب فارق السعر بشكل صحيح قبل الحفظ.'
+                    : 'Select at least one returned item (quantity > 0) so the price difference reflects the returned value before saving.'}
+                </p>
+              )}
             </div>
           )}
 

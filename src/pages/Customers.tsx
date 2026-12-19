@@ -116,7 +116,7 @@ export function Customers() {
         notes: form.notes.trim(),
         updatedAt: new Date().toISOString(),
       };
-      dispatch({ type: 'UPDATE_CUSTOMER', payload: updated });
+      if (!dispatch({ type: 'UPDATE_CUSTOMER', payload: updated })) return;
       const audit: AuditLogEntry = {
         id: generateId('audit'), action: 'customer.update', entityType: 'Customer', entityId: editing.id,
         description: `Edit Customer: ${updated.name}`,
@@ -139,7 +139,7 @@ export function Customers() {
         isActive: true,
         createdAt: new Date().toISOString(),
       };
-      dispatch({ type: 'ADD_CUSTOMER', payload: created });
+      if (!dispatch({ type: 'ADD_CUSTOMER', payload: created })) return;
     }
     setShowModal(false);
   };
@@ -150,7 +150,7 @@ export function Customers() {
       return;
     }
     if (!window.confirm(t('customers.confirmDelete'))) return;
-    dispatch({ type: 'DELETE_CUSTOMER', payload: c.id });
+    if (!dispatch({ type: 'DELETE_CUSTOMER', payload: c.id })) return;
     const audit: AuditLogEntry = {
       id: generateId('audit'), action: 'customer.delete', entityType: 'Customer', entityId: c.id,
       description: `${t('customers.deleteCustomer')}: ${c.name}`, before: JSON.stringify(c),
@@ -168,7 +168,7 @@ export function Customers() {
       id: generateId('adj'), customerId: adjustTarget.id, amount,
       reason: adjustReason.trim(), createdAt: new Date().toISOString(), createdBy: user?.name || 'System',
     };
-    dispatch({ type: 'ADD_CUSTOMER_ADJUSTMENT', payload: adj });
+    if (!dispatch({ type: 'ADD_CUSTOMER_ADJUSTMENT', payload: adj })) return;
     const audit: AuditLogEntry = {
       id: generateId('audit'), action: 'customer.balance_adjust', entityType: 'Customer', entityId: adjustTarget.id,
       description: `${t('customers.adjustBalance')}: ${adjustTarget.name} (${amount > 0 ? '+' : ''}${amount}) — ${adjustReason.trim()}`,
@@ -181,7 +181,19 @@ export function Customers() {
   const saveReceipt = async () => {
     if (!receiptTarget) return;
     if (readOnly) {
-      toast.warning(isRTL ? 'التطبيق في وضع القراءة فقط.' : 'Application is in read-only mode.');
+      toast.error(
+        isRTL
+          ? 'لم يتم حفظ التغييرات: يلزم التحقق من الترخيص (وضع القراءة فقط).'
+          : 'Changes were not saved: license verification is required (read-only mode).',
+        {
+          id: 'read-only-write-blocked',
+          duration: 6500,
+          action: {
+            label: isRTL ? 'إعادة التحقق' : 'Retry Verification',
+            onClick: () => window.dispatchEvent(new CustomEvent('license-retry-verification')),
+          },
+        },
+      );
       return;
     }
     try {

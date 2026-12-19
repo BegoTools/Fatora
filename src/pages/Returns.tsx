@@ -10,6 +10,7 @@ import { generateId, generateInvoiceNumber } from '@/db';
 import { round2 } from '@/lib/money';
 import { getInvoiceEffectiveRemaining } from '@/services/treasuryControls';
 import { getAuthorizedWarehouses, hasWarehouseAccess } from '@/services/warehouse';
+import { computeAllReturnQuantities, computeDefaultReturnQuantities } from '@/components/pos/posSession';
 import type { ReturnInvoice, SaleItem, AuditLogEntry } from '@/types';
 import { PageHeader } from '@/components/ui/PageHeader';
 import { StatCard } from '@/components/ui/StatCard';
@@ -80,7 +81,8 @@ export function Returns() {
   const selectedInvoice = pageInvoices.find(i => i.id === invoiceId);
   const selectInvoice = (id: string) => {
     setInvoiceId(id);
-    setQtys({});
+    const inv = pageInvoices.find(i => i.id === id) || eligibleInvoices.find(i => i.id === id);
+    setQtys(inv ? computeDefaultReturnQuantities(inv, returns, state.data.exchanges || []) : {});
     setRefundManuallyEdited(false);
   };
   const resolvedWarehouseId = selectedInvoice?.warehouseId
@@ -168,6 +170,11 @@ export function Returns() {
   const returnTotal = origTaxAmt > 0 && selectedInvoice && !selectedInvoice.pricesIncludeVat
     ? round2(merchandiseReturnTotal + returnTaxAmt)
     : merchandiseReturnTotal;
+  const totalReturnedQty = round2(returnItems.reduce((s, li) => s + li.quantity, 0));
+  const totalAvailableToReturn = selectedInvoice
+    ? round2(Object.values(computeAllReturnQuantities(selectedInvoice, returns, state.data.exchanges || [])).reduce((sum, q) => sum + q, 0))
+    : 0;
+  const hasValidReturnItems = returnItems.length > 0 && totalReturnedQty > 0 && returnTotal > 0;
   const maxCashRefund = selectedInvoice ? round2(Math.min(returnTotal, cashAvailableForSale(state.data, selectedInvoice))) : 0;
   const isUnpaidCreditInvoice = Boolean(
     selectedInvoice
@@ -189,7 +196,18 @@ export function Returns() {
   };
 
   const save = () => {
-    if (returnItems.length === 0) return;
+    if (!selectedInvoice) {
+      toast.error(isRTL ? 'اختر الفاتورة الأصلية أولاً.' : 'Select the original invoice first.');
+      return;
+    }
+    if (!hasValidReturnItems) {
+      toast.error(
+        isRTL
+          ? 'يجب تحديد صنف واحد على الأقل بكمية وقيمة أكبر من صفر لتسجيل المرتجع.'
+          : 'Select at least one item with quantity and value greater than zero to record a return.',
+      );
+      return;
+    }
     if (!resolvedWarehouseId || !hasReturnWarehouseAccess) {
       toast.error(isRTL
         ? 'اختر مخزناً مصرحاً به أو تأكد من صلاحيتك على مخزن الفاتورة الأصلية.'
@@ -329,7 +347,7 @@ export function Returns() {
             <Button
               type="button"
               onClick={save}
-              disabled={returnItems.length === 0 || !resolvedWarehouseId || !hasReturnWarehouseAccess}
+              disabled={!selectedInvoice || !hasValidReturnItems || !resolvedWarehouseId || !hasReturnWarehouseAccess}
             >
               {t('common.save')}
             </Button>
@@ -406,36 +424,94 @@ export function Returns() {
                 )}
               </div>
 
-              <div className="border border-border rounded-xl divide-y divide-border overflow-hidden">
-                {selectedInvoice.items.map((li, index) => {
-                  const lineKey = `${index}:${li.itemId}`;
-                  const returnedBeforeThisLine = selectedInvoice.items.slice(0, index)
-                    .reduce((sum, previous, previousIndex) => previous.itemId === li.itemId
-                      ? sum + Math.max(0, qtys[`${previousIndex}:${previous.itemId}`] || 0)
-                      : sum, 0);
-                  const available = Math.max(0, li.quantity - (returnedQuantityByItem.get(li.itemId) || 0) - returnedBeforeThisLine);
-                  return (
-                    <div key={lineKey} className="flex items-center justify-between gap-3 p-3 bg-card">
-                      <div className="flex-1 min-w-0">
-                        <p className="text-sm font-medium text-foreground truncate">{li.itemName}</p>
-                        <p className="text-xs text-muted-foreground font-mono tabular-nums mt-0.5">
-                          <bdi dir="ltr" className="bidi-isolate">{formatCurrency(li.unitPrice)} × {li.quantity}</bdi>
-                          {' · '}
-                          {isRTL ? 'المتاح للإرجاع' : 'Available'}: {available}
-                        </p>
-                      </div>
-                      <input
-                        type="number"
-                        min={0}
-                        max={available}
-                        value={qtys[lineKey] || 0}
-                        onChange={e => setQtys({ ...qtys, [lineKey]: Math.max(0, Math.min(available, Number(e.target.value))) })}
-                        aria-label={`${li.itemName} ${t('common.quantity')}`}
-                        className="w-20 text-center text-sm font-mono tabular-nums border border-border rounded-[10px] py-1.5 bg-surface-container-low text-foreground focus:ring-2 focus:ring-primary focus:outline-none"
-                      />
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label className="text-xs font-medium text-muted-foreground">{t('common.items')}</label>
+                  {totalAvailableToReturn > 0 && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setQtys(computeAllReturnQuantities(selectedInvoice, returns, state.data.exchanges || []))}
+                        className="text-xs font-medium text-primary hover:underline"
+                      >
+                        {isRTL ? 'تحديد الكل' : 'Select All'}
+                      </button>
+                      {totalReturnedQty > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setQtys({})}
+                          className="text-xs font-medium text-muted-foreground hover:text-foreground hover:underline"
+                        >
+                          {isRTL ? 'مسح' : 'Clear'}
+                        </button>
+                      )}
                     </div>
-                  );
-                })}
+                  )}
+                </div>
+                <div className="border border-border rounded-xl divide-y divide-border overflow-hidden">
+                  {selectedInvoice.items.map((li, index) => {
+                    const lineKey = `${index}:${li.itemId}`;
+                    const returnedBeforeThisLine = selectedInvoice.items.slice(0, index)
+                      .reduce((sum, previous, previousIndex) => previous.itemId === li.itemId
+                        ? sum + Math.max(0, qtys[`${previousIndex}:${previous.itemId}`] || 0)
+                        : sum, 0);
+                    const available = Math.max(0, round2(li.quantity - (returnedQuantityByItem.get(li.itemId) || 0) - returnedBeforeThisLine));
+                    const currentQty = Math.max(0, Math.min(available, qtys[lineKey] || 0));
+                    const isSelected = currentQty > 0;
+                    return (
+                      <div key={lineKey} className={`flex items-center justify-between gap-3 p-3 transition-colors ${isSelected ? 'bg-primary/5' : 'bg-card'}`}>
+                        <label className="flex items-center gap-2.5 flex-1 min-w-0 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            disabled={available <= 0}
+                            onChange={e => setQtys({
+                              ...qtys,
+                              [lineKey]: e.target.checked ? available : 0,
+                            })}
+                            aria-label={`${isRTL ? 'إرجاع' : 'Return'} ${li.itemName}`}
+                            className="h-4 w-4 rounded border-border accent-primary shrink-0 disabled:opacity-40"
+                          />
+                          <div className="flex-1 min-w-0">
+                            <p className="text-sm font-medium text-foreground truncate">{li.itemName}</p>
+                            <p className="text-xs text-muted-foreground font-mono tabular-nums mt-0.5">
+                              <bdi dir="ltr" className="bidi-isolate">{formatCurrency(li.unitPrice)} × {li.quantity}</bdi>
+                              {' · '}
+                              {isRTL ? 'المتاح للإرجاع' : 'Available'}: {available}
+                            </p>
+                          </div>
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={available}
+                          disabled={available <= 0}
+                          value={currentQty}
+                          onChange={e => {
+                            const parsed = Number(e.target.value);
+                            const safeVal = Number.isFinite(parsed) ? Math.max(0, Math.min(available, parsed)) : 0;
+                            setQtys({ ...qtys, [lineKey]: safeVal });
+                          }}
+                          aria-label={`${li.itemName} ${t('common.quantity')}`}
+                          className="w-20 text-center text-sm font-mono tabular-nums border border-border rounded-[10px] py-1.5 bg-surface-container-low text-foreground focus:ring-2 focus:ring-primary focus:outline-none disabled:opacity-40"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+                {totalAvailableToReturn <= 0 ? (
+                  <p role="alert" className="mt-2 text-xs text-destructive bg-destructive/10 border border-destructive/30 rounded-[10px] px-3 py-2">
+                    {isRTL
+                      ? 'تم إرجاع أو استبدال جميع أصناف هذه الفاتورة بالكامل.'
+                      : 'All items on this invoice have already been returned or exchanged.'}
+                  </p>
+                ) : !hasValidReturnItems && (
+                  <p role="alert" data-testid="return-zero-qty-warning" className="mt-2 text-xs text-amber-700 dark:text-amber-300 bg-amber-500/10 border border-amber-600/25 rounded-[10px] px-3 py-2">
+                    {isRTL
+                      ? 'حدد صنفاً واحداً على الأقل بكمية أكبر من صفر لتسجيل المرتجع.'
+                      : 'Select at least one item with quantity greater than zero to record a return.'}
+                  </p>
+                )}
               </div>
             </div>
           )}

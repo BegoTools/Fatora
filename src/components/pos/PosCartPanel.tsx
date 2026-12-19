@@ -16,7 +16,13 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import type { Customer, ExtraCharge, Item } from '@/types';
-import type { PosPaymentMethod, PosSplitTender, SuspendedSale } from './posSession';
+import {
+  computePosPaymentSummary,
+  type PosPaymentMethod,
+  type PosPaymentSummary,
+  type PosSplitTender,
+  type SuspendedSale,
+} from './posSession';
 import { SplitTenderPanel } from './SplitTenderPanel';
 import { Button } from '@/components/ui/button';
 
@@ -76,6 +82,7 @@ interface PosCartPanelProps {
   onAmountPaidChange: (value: string) => void;
   change: number;
   checkoutPayment: number;
+  paymentSummary?: PosPaymentSummary;
   splitTenders: PosSplitTender[];
   onSplitTendersChange: (tenders: PosSplitTender[]) => void;
   cartShortfalls: Array<{ itemId: string; name: string; needed: number; available: number }>;
@@ -138,6 +145,7 @@ export function PosCartPanel({
   onAmountPaidChange,
   change,
   checkoutPayment,
+  paymentSummary,
   splitTenders,
   onSplitTendersChange,
   cartShortfalls,
@@ -152,6 +160,19 @@ export function PosCartPanel({
   formatCurrency,
 }: PosCartPanelProps) {
   const { t } = useTranslation();
+  const liveSummary = paymentSummary ?? computePosPaymentSummary({
+    totalDue: grandTotalDue,
+    paymentMethod,
+    amountPaid,
+    splitTenders,
+  });
+  const liveChange = paymentSummary ? liveSummary.change : change;
+  const livePaid = paymentSummary ? liveSummary.paid : Math.min(checkoutPayment, grandTotalDue);
+  const liveRemaining = paymentSummary ? liveSummary.remaining : Math.max(0, grandTotalDue - livePaid);
+  const lacksActionPermission = editingInvoiceId ? !canEditSale : !canCreateSale;
+  const permissionDeniedTooltip = isRTL
+    ? 'ليست لديك صلاحية إنشاء أو تعديل فواتير البيع.'
+    : 'Your role does not have permission to create or edit sales invoices.';
 
   return (
     <div className="lg:col-span-6 xl:col-span-5 bg-card rounded-xl border border-border shadow-xs flex flex-col h-fit lg:sticky lg:top-20 overflow-hidden">
@@ -461,13 +482,9 @@ export function PosCartPanel({
       <div className="px-4 py-2.5 border-t border-border">
         <div className="flex justify-between text-sm mb-1.5">
           <span className="text-muted-foreground">{paymentMethod === 'credit' ? t('sales.creditAmount', 'Credit Amount') : t('sales.amountPaid')}</span>
-          {paymentMethod === 'cash' && (
-            <span className="font-mono text-emerald-600 dark:text-emerald-400 tabular-nums">
-              {change >= 0 ? (
-                <>
-                  {t('sales.change')}: <bdi dir="ltr">{formatCurrency(change)}</bdi>
-                </>
-              ) : ''}
+          {(paymentMethod === 'cash' || liveChange > 0) && (
+            <span className="font-mono text-emerald-600 dark:text-emerald-400 tabular-nums" data-testid="pos-change-label">
+              {t('sales.change')}: <bdi dir="ltr">{formatCurrency(liveChange)}</bdi>
             </span>
           )}
         </div>
@@ -483,17 +500,38 @@ export function PosCartPanel({
             className="w-full px-3 py-2 border border-border rounded-[10px] text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary bg-card text-foreground tabular-nums"
           />
         )}
+        {liveSummary.error === 'over-total' && (
+          <p role="alert" data-testid="pos-over-total-warning" className="mt-1.5 text-xs font-medium text-destructive">
+            {isRTL ? 'إجمالي الدفعات غير النقدية لا يجوز أن يتجاوز المستحق.' : 'Non-cash tenders cannot exceed the amount due.'}
+          </p>
+        )}
         <div className="mt-2 space-y-1 text-xs">
           <div className="flex justify-between">
-            <span className="text-muted-foreground">{isRTL ? 'تحت الحساب' : 'Under account'}</span>
-            <bdi dir="ltr" className="font-mono text-emerald-600 dark:text-emerald-400 tabular-nums">
-              {formatCurrency(Math.min(checkoutPayment, grandTotalDue))}
+            <span className="text-muted-foreground">{isRTL ? 'المدفوع للفاتورة' : 'Paid now (applied)'}</span>
+            <bdi
+              dir="ltr"
+              data-testid="pos-paid-applied"
+              className={`font-mono tabular-nums ${livePaid > 0 ? 'text-emerald-600 dark:text-emerald-400 font-medium' : 'text-muted-foreground'}`}
+            >
+              {formatCurrency(livePaid)}
             </bdi>
           </div>
+          {liveChange > 0 && (
+            <div className="flex justify-between">
+              <span className="text-muted-foreground">{t('sales.change')}</span>
+              <bdi dir="ltr" data-testid="pos-change-due" className="font-mono font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums">
+                {formatCurrency(liveChange)}
+              </bdi>
+            </div>
+          )}
           <div className="flex justify-between font-semibold">
-            <span>{isRTL ? 'الصافي المستحق' : 'Net due'}</span>
-            <bdi dir="ltr" className="font-mono text-primary tabular-nums">
-              {formatCurrency(Math.max(0, grandTotalDue - checkoutPayment))}
+            <span>{isRTL ? 'المتبقي (آجل / تحت الحساب)' : 'Remaining (on account)'}</span>
+            <bdi
+              dir="ltr"
+              data-testid="pos-remaining-due"
+              className={`font-mono tabular-nums ${liveRemaining > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-primary'}`}
+            >
+              {formatCurrency(liveRemaining)}
             </bdi>
           </div>
         </div>
@@ -550,6 +588,21 @@ export function PosCartPanel({
           </span>
         </div>
 
+        {lacksActionPermission && (
+          <div
+            data-testid="pos-permission-banner"
+            role="alert"
+            className="rounded-[10px] border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-800 dark:text-amber-200 flex items-center gap-2"
+          >
+            <AlertTriangle size={14} className="shrink-0" />
+            <span>
+              {isRTL
+                ? 'صلاحية عرض فقط: دورك الحالي لا يسمح بإنشاء أو ترحيل فواتير البيع.'
+                : 'View-only access: your role cannot create or post sales invoices.'}
+            </span>
+          </div>
+        )}
+
         {editingInvoiceId && (
           <p className="text-xs text-amber-600 dark:text-amber-400 text-center font-semibold">
             {t('sales.editingInvoice')}
@@ -561,6 +614,7 @@ export function PosCartPanel({
             type="button"
             onClick={() => onCheckout('draft')}
             disabled={!canEditSale || cart.length === 0 || !selectedWarehouseId}
+            title={!canEditSale ? permissionDeniedTooltip : undefined}
             className="w-full h-11"
           >
             <Receipt size={18} /> {t('sales.saveInvoice')}
@@ -571,6 +625,7 @@ export function PosCartPanel({
               type="button"
               onClick={() => onCheckout('posted')}
               disabled={!canCreateSale || cart.length === 0 || !selectedWarehouseId}
+              title={!canCreateSale ? permissionDeniedTooltip : undefined}
               className="w-full h-11 text-sm font-semibold"
             >
               <Receipt size={18} /> {isRTL ? 'ترحيل وعرض الإيصال (F9)' : 'Post & Checkout (F9)'}
@@ -580,6 +635,7 @@ export function PosCartPanel({
               variant="outline"
               onClick={() => onCheckout('draft')}
               disabled={!canCreateSale || cart.length === 0 || !selectedWarehouseId}
+              title={!canCreateSale ? permissionDeniedTooltip : undefined}
               className="w-full"
             >
               {isRTL ? 'حفظ كمسودة بدون ترحيل' : 'Save as Draft'}
@@ -597,6 +653,8 @@ export function PosCartPanel({
               type="button"
               variant="ghost"
               size="sm"
+              disabled={!canCreateSale}
+              title={!canCreateSale ? permissionDeniedTooltip : undefined}
               onClick={onSuspend}
               className="text-primary hover:bg-primary/10 hover:text-primary"
             >

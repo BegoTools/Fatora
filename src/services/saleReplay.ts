@@ -1,7 +1,9 @@
-import type { AppState, Item, SaleInvoice, ExchangeInvoice, ReturnInvoice } from '@/types';
+import type { AppState, Item, SaleInvoice, ExchangeInvoice, ReturnInvoice, Transaction } from '@/types';
 import { sameContent } from '@/db/syncLedger';
 import { round6 } from '@/lib/money';
 import { generateSequentialNumber } from './idAndNumbering';
+import { deduplicateJournalEntryNumbers } from './journal';
+import { backfillTreasuryOpeningJournals } from './treasuryControls';
 
 const MAIN_WAREHOUSE_ID = 'wh-main';
 
@@ -45,7 +47,12 @@ export interface SaleReplayHandler {
   (cloudState: AppState, unsyncedSales: SaleInvoice[], unsyncedReturns: ReturnInvoice[], unsyncedExchanges: ExchangeInvoice[]): AppState;
 }
 
+export interface ExpenseReplayHandler {
+  (cloudState: AppState, unsyncedExpenses: Transaction[]): AppState;
+}
+
 let registeredReplayHandler: SaleReplayHandler | null = null;
+let registeredExpenseReplayHandler: ExpenseReplayHandler | null = null;
 
 /**
  * Registers the reducer-backed replay function from AppContext without
@@ -57,6 +64,37 @@ export function registerConflictReplayHandler(handler: SaleReplayHandler): void 
 
 export function getRegisteredConflictReplayHandler(): SaleReplayHandler | null {
   return registeredReplayHandler;
+}
+
+export function registerExpenseReplayHandler(handler: ExpenseReplayHandler): void {
+  registeredExpenseReplayHandler = handler;
+}
+
+export function getRegisteredExpenseReplayHandler(): ExpenseReplayHandler | null {
+  return registeredExpenseReplayHandler;
+}
+
+/**
+ * Ensures any newly added journal entries in `mergedState` never collide on
+ * `entryNumber` (e.g. JV-00001) with existing `cloudState.journalEntries`.
+ */
+export function deduplicateMergedJournalNumbers(cloudState: AppState, mergedState: AppState): AppState {
+  const mergedEntries = mergedState.journalEntries ?? [];
+  if (!mergedEntries.length) return mergedState;
+  // Ensure existing cloud entries retain priority over newly merged entries
+  // when deduplicating colliding JV-##### numbers.
+  const cloudIds = new Set((cloudState.journalEntries ?? []).map(j => j.id));
+  const ordered = [
+    ...mergedEntries.filter(j => cloudIds.has(j.id)),
+    ...mergedEntries.filter(j => !cloudIds.has(j.id)),
+  ];
+  const { entries, renumbered } = deduplicateJournalEntryNumbers(ordered);
+  if (!renumbered.length) return mergedState;
+  const byId = new Map(entries.map(e => [e.id, e]));
+  return {
+    ...mergedState,
+    journalEntries: mergedEntries.map(e => byId.get(e.id) ?? e),
+  };
 }
 
 export function computeNextInvoiceNumbers(
@@ -248,7 +286,9 @@ export function planSyncReview(local: AppState, cloud: AppState, base: AppState 
 
   try {
     const reproduced = replay(structuredClone(base), sales, returns, exchanges);
-    if (!sameContent(comparable(reproduced, base), comparable(local, base))) return blocked('other_changes');
+    const reproducedMatches = sameContent(comparable(reproduced, base), comparable(local, base))
+      || sameContent(comparable(backfillTreasuryOpeningJournals(reproduced), base), comparable(local, base));
+    if (!reproducedMatches) return blocked('other_changes');
     if (!cloud.sectorProfile?.allowNegativeStock) {
       const stockKey = (itemId: string, warehouseId: string) => `${itemId}::${warehouseId}`;
       const stockByItemWarehouse = new Map<string, number>();
@@ -312,7 +352,8 @@ export function planSyncReview(local: AppState, cloud: AppState, base: AppState 
         }
       }
     }
-    const merged = replay(structuredClone(cloud), renumberedSales, pendingReturns, pendingExchanges);
+    const replayed = replay(structuredClone(cloud), renumberedSales, pendingReturns, pendingExchanges);
+    const merged = deduplicateMergedJournalNumbers(cloud, replayed);
     const result = rowsById(documents(merged));
     const expected = [...renumberedSales, ...pendingReturns, ...pendingExchanges];
     if (expected.some(row => !sameContent(result.get(row.id), row))) return blocked('rejected');
@@ -328,5 +369,400 @@ export function planSyncReview(local: AppState, cloud: AppState, base: AppState 
     return { summary, merged };
   } catch {
     return blocked('rejected');
+  }
+}
+
+function stripScopedCostFields(row: unknown): unknown {
+  if (!row || typeof row !== 'object') return row;
+  const obj = { ...(row as Record<string, unknown>) };
+  delete obj.costPending;
+  delete obj.costRedacted;
+  delete obj.updatedAt;
+  for (const field of ['items', 'returnedItems', 'newItems'] as const) {
+    if (Array.isArray(obj[field])) {
+      obj[field] = (obj[field] as Array<Record<string, unknown>>).map(line => {
+        if (!line || typeof line !== 'object') return line;
+        const copy = { ...line };
+        delete copy.unitCost;
+        return copy;
+      });
+    }
+  }
+  return obj;
+}
+
+function stripDerivedMasterFields(section: string, row: unknown, redactedCosts: boolean): unknown {
+  if (!row || typeof row !== 'object') return row;
+  const obj = { ...(row as Record<string, unknown>) };
+  delete obj.updatedAt;
+  if (section === 'items') {
+    delete obj.stockQuantity;
+    delete obj.stockByWarehouse;
+    if (redactedCosts) {
+      delete obj.purchasePrice;
+      delete obj.averageCost;
+      delete obj.costRedacted;
+    }
+  } else if (section === 'customers') {
+    delete obj.balance;
+    delete obj.loyalty;
+  } else if (section === 'suppliers' || section === 'treasuryAccounts') {
+    delete obj.balance;
+  }
+  return obj;
+}
+
+/**
+ * Returns true ONLY when we can mathematically prove `local` contains ZERO
+ * unsynced local work that is missing from `cloud` (e.g., the device is merely
+ * behind cloud at v139 vs v147, or its local writes already landed on cloud).
+ * Never returns true if local has unpushed documents, config edits, or manual
+ * adjustments missing from `cloud`.
+ */
+export function hasNoUnsyncedLocalWork(
+  local: AppState,
+  cloud: AppState,
+  base: AppState | null,
+): boolean {
+  if (sameContent(local, cloud)) return true;
+  if (base && sameContent(local, base)) return true;
+
+  const redactedCosts = (cloud.items ?? []).some(item => item.costRedacted)
+    || (cloud.salesInvoices ?? []).some(s => s.costPending);
+
+  const singletonKeys = ['company', 'invoiceDesign', 'sectorProfile', 'lockedTreasuryAccounts'] as const;
+  for (const key of singletonKeys) {
+    if (base) {
+      if (!sameContent(local[key], base[key]) && !sameContent(local[key], cloud[key])) {
+        return false;
+      }
+    } else if (!sameContent(local[key], cloud[key])) {
+      return false;
+    }
+  }
+
+  const documentSections = [
+    'salesInvoices', 'returns', 'exchanges', 'purchaseInvoices',
+    'customerTransactions', 'customerAdjustments', 'creditDebitNotes', 'paymentAllocations',
+    'attendanceRecords', 'payrollRecords', 'employeeAdvances', 'installments',
+    'maintenanceReceipts', 'stockTransfers', 'stockCounts', 'bundleAssemblies',
+  ] as const;
+
+  let localAddedCommittedDoc = false;
+
+  for (const section of documentSections) {
+    const localRows = (local[section] ?? []) as Array<{ id: string }>;
+    const cloudRows = (cloud[section] ?? []) as Array<{ id: string }>;
+    const baseRows = (base?.[section] ?? []) as Array<{ id: string }>;
+    const cloudMap = rowsById(cloudRows);
+    const baseMap = rowsById(baseRows);
+    const localMap = rowsById(localRows);
+
+    // If section is redacted/empty on cloud and local never modified it relative to base, skip.
+    if (base && cloudRows.length === 0 && sameContent(localRows, baseRows)) continue;
+
+    for (const row of localRows) {
+      const cloudRow = cloudMap.get(row.id);
+      if (base) {
+        const baseRow = baseMap.get(row.id);
+        if (!baseRow) {
+          if (!cloudRow) return false;
+          if (!sameContent(stripScopedCostFields(row), stripScopedCostFields(cloudRow))) return false;
+          localAddedCommittedDoc = true;
+        } else if (!sameContent(baseRow, row)) {
+          if (!cloudRow) return false;
+          if (!sameContent(stripScopedCostFields(row), stripScopedCostFields(cloudRow))) return false;
+          localAddedCommittedDoc = true;
+        }
+      } else {
+        if (!cloudRow) return false;
+        if (!sameContent(stripScopedCostFields(row), stripScopedCostFields(cloudRow))) return false;
+      }
+    }
+
+    if (base) {
+      for (const baseRow of baseRows) {
+        if (!localMap.has(baseRow.id) && cloudMap.has(baseRow.id)) {
+          return false;
+        }
+      }
+    }
+  }
+
+  // Transactions: account for scoped views that filter transactions by category/type for non-treasury roles.
+  {
+    const localTxns = local.transactions ?? [];
+    const cloudTxns = cloud.transactions ?? [];
+    const baseTxns = base?.transactions ?? [];
+    const cloudMap = rowsById(cloudTxns);
+    const baseMap = rowsById(baseTxns);
+    const localMap = rowsById(localTxns);
+    const cloudDocNumbers = new Set<string>([
+      ...(cloud.salesInvoices ?? []).map(s => s.invoiceNumber),
+      ...(cloud.returns ?? []).map(r => r.returnNumber),
+      ...(cloud.exchanges ?? []).map(e => e.exchangeNumber),
+    ]);
+    const isScopedFilteredTxn = (tx: Transaction) =>
+      tx.category !== 'Sales'
+      && tx.category !== 'Returns'
+      && tx.type !== 'expense'
+      && Boolean(tx.referenceNumber && cloudDocNumbers.has(tx.referenceNumber));
+
+    for (const tx of localTxns) {
+      const cloudTx = cloudMap.get(tx.id);
+      if (base) {
+        const baseTx = baseMap.get(tx.id);
+        if (!baseTx) {
+          if (cloudTx) {
+            if (!sameContent(stripScopedCostFields(tx), stripScopedCostFields(cloudTx))) return false;
+            localAddedCommittedDoc = true;
+          } else if (!isScopedFilteredTxn(tx)) {
+            return false;
+          }
+        } else if (!sameContent(baseTx, tx)) {
+          if (!cloudTx || !sameContent(stripScopedCostFields(tx), stripScopedCostFields(cloudTx))) return false;
+          localAddedCommittedDoc = true;
+        }
+      } else if (!cloudTx) {
+        if (!isScopedFilteredTxn(tx)) return false;
+      } else if (!sameContent(stripScopedCostFields(tx), stripScopedCostFields(cloudTx))) {
+        return false;
+      }
+    }
+
+    if (base) {
+      for (const baseTx of baseTxns) {
+        if (!localMap.has(baseTx.id) && cloudMap.has(baseTx.id)) return false;
+      }
+    }
+  }
+
+  // Master & derived-balance entities.
+  const masterSections = ['items', 'customers', 'suppliers', 'treasuryAccounts'] as const;
+  for (const section of masterSections) {
+    const localRows = (local[section] ?? []) as Array<{ id: string }>;
+    const cloudRows = (cloud[section] ?? []) as Array<{ id: string }>;
+    const baseRows = (base?.[section] ?? []) as Array<{ id: string }>;
+    const cloudMap = rowsById(cloudRows);
+    const baseMap = rowsById(baseRows);
+    const localMap = rowsById(localRows);
+
+    if (base && cloudRows.length === 0 && sameContent(localRows, baseRows)) continue;
+
+    for (const row of localRows) {
+      const cloudRow = cloudMap.get(row.id);
+      if (!cloudRow) return false;
+      const localMaster = stripDerivedMasterFields(section, row, redactedCosts);
+      const cloudMaster = stripDerivedMasterFields(section, cloudRow, redactedCosts);
+      if (base) {
+        const baseRow = baseMap.get(row.id);
+        if (!baseRow) {
+          if (!sameContent(localMaster, cloudMaster)) return false;
+        } else if (!sameContent(baseRow, row)) {
+          const baseMaster = stripDerivedMasterFields(section, baseRow, redactedCosts);
+          if (!sameContent(baseMaster, localMaster) && !sameContent(localMaster, cloudMaster)) {
+            return false;
+          }
+          // If only derived fields (stock/balance) changed locally without any
+          // committed local document explaining it, treat it as an unpushed manual edit.
+          if (sameContent(baseMaster, localMaster) && !localAddedCommittedDoc && !sameContent(row, cloudRow)) {
+            return false;
+          }
+        }
+      } else if (!sameContent(localMaster, cloudMaster)) {
+        return false;
+      }
+    }
+
+    if (base) {
+      for (const baseRow of baseRows) {
+        if (!localMap.has(baseRow.id) && cloudMap.has(baseRow.id)) return false;
+      }
+    }
+  }
+
+  // Catalog / organizational entities.
+  const orgSections = [
+    'categories', 'employees', 'fixedAssets', 'warehouses', 'branches', 'branchMemberships', 'warehouseMemberships',
+  ] as const;
+  for (const section of orgSections) {
+    const localRows = (local[section] ?? []) as Array<{ id: string }>;
+    const cloudRows = (cloud[section] ?? []) as Array<{ id: string }>;
+    const baseRows = (base?.[section] ?? []) as Array<{ id: string }>;
+    const cloudMap = rowsById(cloudRows);
+    const baseMap = rowsById(baseRows);
+    const localMap = rowsById(localRows);
+
+    if (base && cloudRows.length === 0 && sameContent(localRows, baseRows)) continue;
+    if (!base && cloudRows.length === 0 && localRows.length > 0) {
+      // On scoped views, employees/fixedAssets/categories may be redacted on cloud;
+      // only fail if local has rows on a non-redacted section.
+      if (section === 'warehouses' || section === 'branches') return false;
+      continue;
+    }
+
+    for (const row of localRows) {
+      const cloudRow = cloudMap.get(row.id);
+      if (base) {
+        const baseRow = baseMap.get(row.id);
+        if (!baseRow) {
+          if (!cloudRow || !sameContent(row, cloudRow)) return false;
+        } else if (!sameContent(baseRow, row) && (!cloudRow || !sameContent(row, cloudRow))) {
+          return false;
+        }
+      } else if (!cloudRow || !sameContent(row, cloudRow)) {
+        return false;
+      }
+    }
+
+    if (base) {
+      for (const baseRow of baseRows) {
+        if (!localMap.has(baseRow.id) && cloudMap.has(baseRow.id)) return false;
+      }
+    }
+  }
+
+  // Journal entries (may be redacted to [] for non-admin scoped views).
+  {
+    const localJournals = local.journalEntries ?? [];
+    const cloudJournals = cloud.journalEntries ?? [];
+    const baseJournals = base?.journalEntries ?? [];
+    const cloudById = rowsById(cloudJournals);
+    const baseById = rowsById(baseJournals);
+    const cloudPostingKeys = new Set(cloudJournals.map(j => j.postingKey).filter(Boolean));
+    const cloudSourceIds = new Set<string>([
+      ...(cloud.salesInvoices ?? []).map(s => s.id),
+      ...(cloud.returns ?? []).map(r => r.id),
+      ...(cloud.exchanges ?? []).map(e => e.id),
+      ...(cloud.transactions ?? []).map(t => t.id),
+    ]);
+
+    for (const entry of localJournals) {
+      if (base && baseById.has(entry.id) && sameContent(baseById.get(entry.id), entry)) continue;
+      if (cloudById.has(entry.id)) continue;
+      if (entry.postingKey && cloudPostingKeys.has(entry.postingKey)) continue;
+      if (cloudJournals.length === 0 && entry.sourceId && cloudSourceIds.has(entry.sourceId)) continue;
+      return false;
+    }
+  }
+
+  // Generic exhaustive fallback over ALL remaining top-level AppState keys
+  // (e.g. users, loyaltyTiers, coupons, customerSegments, segmentPriceRules,
+  // marginPolicy, teamLicenseKey, customUnits, etc.) so offline edits to any
+  // non-document setting/table are never silently discarded.
+  const handledKeys = new Set<string>([
+    ...singletonKeys,
+    ...documentSections,
+    ...masterSections,
+    ...orgSections,
+    'activeBranchId',
+    'transactions',
+    'journalEntries',
+    'notifications',
+  ]);
+  const localRecord = local as unknown as Record<string, unknown>;
+  const cloudRecord = cloud as unknown as Record<string, unknown>;
+  const baseRecord = base as unknown as Record<string, unknown> | null;
+  const remainingKeys = new Set<string>([
+    ...Object.keys(localRecord),
+    ...Object.keys(cloudRecord),
+    ...(baseRecord ? Object.keys(baseRecord) : []),
+  ]);
+  for (const key of remainingKeys) {
+    if (handledKeys.has(key)) continue;
+    const localVal = localRecord[key];
+    const cloudVal = cloudRecord[key];
+    if (sameContent(localVal, cloudVal)) continue;
+
+    // Non-admin scoped reads intentionally redact teamLicenseKey and auditLogs.
+    if (key === 'teamLicenseKey' && cloudVal === undefined) {
+      if (baseRecord && !sameContent(localVal, baseRecord[key])) return false;
+      continue;
+    }
+    if (key === 'auditLogs') {
+      const cloudAudits = Array.isArray(cloudVal) ? cloudVal : [];
+      if (cloudAudits.length === 0) {
+        if (baseRecord && !sameContent(localVal, baseRecord[key]) && !localAddedCommittedDoc) return false;
+        continue;
+      }
+      if (baseRecord && sameContent(localVal, baseRecord[key])) continue;
+      const cloudAuditMap = rowsById(cloudAudits as Array<{ id: string }>);
+      const baseAuditMap = rowsById((Array.isArray(baseRecord?.[key]) ? baseRecord[key] : []) as Array<{ id: string }>);
+      const localAudits = Array.isArray(localVal) ? (localVal as Array<{ id: string }>) : [];
+      const hasUnsyncedAudit = localAudits.some(row => !baseAuditMap.has(row.id) && !cloudAuditMap.has(row.id));
+      if (hasUnsyncedAudit) return false;
+      continue;
+    }
+
+    if (baseRecord) {
+      if (!sameContent(localVal, baseRecord[key])) return false;
+    } else {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Attempts a strictly verified, zero-data-loss automatic merge for clean
+ * concurrent writes (disjoint POS sales/returns/exchanges OR disjoint expenses)
+ * when `base` is available. Returns `null` if ANY conflict, oversell, mixed
+ * edit, or unverified change is detected so manual conflict review takes over.
+ */
+export function planAutoMerge(
+  local: AppState,
+  cloud: AppState,
+  base: AppState | null,
+  version: number,
+  generation: number,
+): { merged: AppState; corrections: { from: string; to: string }[] } | null {
+  if (!base) return null;
+
+  // 1. Try standard reducer-verified sale / return / exchange replay first.
+  //    Never silently renumber an already-issued/printed invoice; if invoice
+  //    numbers collided (corrections.length > 0), escalate to Sync Review.
+  const salePlan = planSyncReview(local, cloud, base, version, generation);
+  if (salePlan.merged && !salePlan.summary.issue && salePlan.summary.corrections.length === 0) {
+    return {
+      merged: salePlan.merged,
+      corrections: [],
+    };
+  }
+
+  // 2. Try reducer-verified disjoint expense replay (e.g. Accountant saved an
+  //    expense while Cashier sold on another device).
+  const expenseReplay = getRegisteredExpenseReplayHandler();
+  if (!expenseReplay) return null;
+
+  const baseTxIds = new Set((base.transactions ?? []).map(t => t.id));
+  const cloudTxIds = new Set((cloud.transactions ?? []).map(t => t.id));
+  const localNewTxns = (local.transactions ?? []).filter(t => !baseTxIds.has(t.id));
+  if (!localNewTxns.length || localNewTxns.some(t => t.type !== 'expense')) return null;
+  const pendingExpenses = localNewTxns.filter(t => !cloudTxIds.has(t.id));
+  if (!pendingExpenses.length) return null;
+
+  try {
+    // Prove mathematically that the ONLY delta between `base` and `local` was
+    // these exact expense transactions (zero other edits would be dropped).
+    const reproduced = expenseReplay(structuredClone(base), localNewTxns);
+    const reproducedMatches = sameContent(comparable(reproduced, base), comparable(local, base))
+      || sameContent(comparable(backfillTreasuryOpeningJournals(reproduced), base), comparable(local, base));
+    if (!reproducedMatches) return null;
+
+    // Replay the pending expenses onto `cloud` and deduplicate JV numbers.
+    const replayed = expenseReplay(structuredClone(cloud), pendingExpenses);
+    const merged = deduplicateMergedJournalNumbers(cloud, replayed);
+    const mergedTxMap = rowsById(merged.transactions ?? []);
+    if (pendingExpenses.some(exp => !sameContent(mergedTxMap.get(exp.id), exp))) return null;
+    for (const exp of pendingExpenses) {
+      const journals = (merged.journalEntries ?? []).filter(
+        j => j.sourceId === exp.id && j.sourceType === 'payment',
+      );
+      if (journals.length !== 1 || journals[0].totalDebit !== journals[0].totalCredit) return null;
+    }
+    return { merged, corrections: [] };
+  } catch {
+    return null;
   }
 }

@@ -6,7 +6,7 @@ import { getDefaultState, generateId } from '@/db';
 import { round2, computeInvoiceTax } from '@/services/tax';
 import { round6 } from '@/lib/money';
 import { customerLedger } from '@/services/customerStatement';
-import { isTreasuryAccountLocked, getInvoiceEffectiveRemaining, getTreasurySignedDelta, isTreasuryOutflow, postEquityVoucher, postPartyVoucher, transferTreasuryFunds, closeTreasuryShift, reopenTreasuryShift, createTreasuryAccountWithOpeningBalance } from '@/services/treasuryControls';
+import { isTreasuryAccountLocked, getInvoiceEffectiveRemaining, getTreasurySignedDelta, isTreasuryOutflow, nextVoucherReference, postEquityVoucher, postPartyVoucher, transferTreasuryFunds, closeTreasuryShift, reopenTreasuryShift, createTreasuryAccountWithOpeningBalance } from '@/services/treasuryControls';
 import { performCashAudit, type AuditCashParams } from '@/services/cashAudit';
 import { postJournalEntry, type JournalPostingInput } from '@/services/journal';
 import {
@@ -819,20 +819,20 @@ function isAutomaticPurchasePayment(transaction: Transaction, invoice: Pick<Purc
 
 function isAutomaticAdvanceDisbursement(transaction: Transaction, advance: Pick<EmployeeAdvance, 'id' | 'employeeName'>): boolean {
   return transaction.category === 'Advances'
-    && transaction.referenceNumber === advance.id
-    && transaction.description === `Advance to ${advance.employeeName}`;
+    && transaction.description === `Advance to ${advance.employeeName}`
+    && (transaction.id === `tr-adv-disb-${advance.id}` || transaction.referenceNumber === advance.id);
 }
 
 function isAutomaticAdvanceRepayment(transaction: Transaction, advance: Pick<EmployeeAdvance, 'id' | 'employeeName'>): boolean {
   return transaction.category === 'Advances'
-    && transaction.referenceNumber === advance.id
-    && transaction.description === `Advance Repayment from ${advance.employeeName}`;
+    && transaction.description === `Advance Repayment from ${advance.employeeName}`
+    && (transaction.id === `tr-adv-rep-${advance.id}` || transaction.referenceNumber === advance.id);
 }
 
 function isAutomaticPayrollPayment(transaction: Transaction, payroll: Pick<PayrollRecord, 'id' | 'employeeName' | 'month' | 'year'>): boolean {
   return transaction.category === 'Salaries'
-    && transaction.referenceNumber === payroll.id
-    && transaction.description === `Payroll for ${payroll.employeeName} (${payroll.month} ${payroll.year})`;
+    && transaction.description === `Payroll for ${payroll.employeeName} (${payroll.month} ${payroll.year})`
+    && (transaction.id === `tr-pay-${payroll.id}` || transaction.referenceNumber === payroll.id);
 }
 
 function isAutomaticReturnRefund(transaction: Transaction, invoice: Pick<ReturnInvoice, 'returnNumber'>): boolean {
@@ -1657,7 +1657,7 @@ function reduceCommand(state: AppContextState, action: Action, trustedActor?: Us
         for (const tender of reversalTenders) {
           const account = newData.treasuryAccounts.find(item => item.id === tender.accountId)!;
           newData.treasuryAccounts = newData.treasuryAccounts.map(item => item.id === account.id ? { ...item, balance: round2(item.balance - tender.amount) } : item);
-          newData.transactions = [...newData.transactions, { id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'expense', amount: tender.amount, description: `Reversal of sale ${oldInv.invoiceNumber}`, referenceNumber: `REV-SALE-${oldInv.id}`, category: 'Sales reversal', date: reversed.reversalDate!, createdAt: now, createdBy: reversedBy, branchId: oldInv.branchId, tenderId: tender.id }];
+          newData.transactions = [...newData.transactions, { id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'expense', amount: tender.amount, description: `Reversal of sale ${oldInv.invoiceNumber}`, referenceNumber: `REV-${oldInv.invoiceNumber}`, category: 'Sales reversal', date: reversed.reversalDate!, createdAt: now, createdBy: reversedBy, branchId: oldInv.branchId, tenderId: tender.id }];
         }
         newData = recalcCustomerBalances(newData);
         const revTaxAmt = round2(Math.min(oldInv.total, Math.max(0, Number(oldInv.taxAmount) || 0)));
@@ -2334,7 +2334,7 @@ function reduceCommand(state: AppContextState, action: Action, trustedActor?: Us
       for (const tender of reversalTenders) {
         const account = newData.treasuryAccounts.find(candidate => candidate.id === tender.accountId)!;
         newData.treasuryAccounts = newData.treasuryAccounts.map(candidate => candidate.id === account.id ? { ...candidate, balance: round2(candidate.balance + tender.amount) } : candidate);
-        newData.transactions = [...newData.transactions, { id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'income', amount: tender.amount, description: `Reversal of purchase ${oldInv.invoiceNumber}`, referenceNumber: `REV-PURCHASE-${oldInv.id}`, category: 'Purchase reversal', date: reversed.reversalDate!, createdAt: now, createdBy: reversed.reversedBy, branchId: oldInv.branchId, tenderId: tender.id }];
+        newData.transactions = [...newData.transactions, { id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'income', amount: tender.amount, description: `Reversal of purchase ${oldInv.invoiceNumber}`, referenceNumber: `REV-${oldInv.invoiceNumber}`, category: 'Purchase reversal', date: reversed.reversalDate!, createdAt: now, createdBy: reversed.reversedBy, branchId: oldInv.branchId, tenderId: tender.id }];
       }
       const revPurchaseVatAmt = round2(Math.min(oldInv.total, Math.max(0, Number(oldInv.taxAmount) || 0)));
       const revPurchaseInvAmt = round2(oldInv.total - revPurchaseVatAmt);
@@ -2550,20 +2550,21 @@ function reduceCommand(state: AppContextState, action: Action, trustedActor?: Us
       if (account.balance > 0) {
         const createdAt = new Date().toISOString();
         const txDate = businessDay(state.data, createdAt, account.branchId);
+        const openingRef = nextVoucherReference(newData, 'OPEN');
         newData.transactions = [...newData.transactions, {
           id: generateId('tr'), accountId: account.id, accountName: account.name, type: 'opening_balance', amount: account.balance,
-          description: `Opening balance for ${account.name}`, referenceNumber: `OPEN-${account.id}`, category: 'Opening Balance',
-          date: txDate, createdAt, createdBy: 'System',
+          description: `Opening balance for ${account.name}`, referenceNumber: openingRef, category: 'Opening Balance',
+          date: txDate, createdAt, createdBy: 'System', ...(account.branchId ? { branchId: account.branchId } : {}),
         }];
         newData = requiredJournal(newData, {
           sourceType: 'opening',
-          sourceId: `open:${account.id}`, branchId: account.branchId,
+          sourceId: openingRef, branchId: account.branchId,
           description: `Opening balance for ${account.name}`,
           date: txDate,
           createdBy: 'System',
           lines: [
-            { accountId: account.id, accountName: account.name, debit: account.balance, credit: 0, memo: `Opening Balance — ${account.name}` },
-            { accountId: 'acc-capital-equity', accountName: 'Owner Equity', accountNameAr: 'رأس المال', debit: 0, credit: account.balance, memo: `Opening Balance — ${account.name}` },
+            { accountId: account.id, accountName: account.name, accountNameAr: account.nameAr, debit: account.balance, credit: 0, memo: openingRef },
+            { accountId: 'acc-opening-equity', accountName: 'Opening Balance Equity', accountNameAr: 'حقوق ملكية الرصيد الافتتاحي', debit: 0, credit: account.balance, memo: openingRef },
           ],
         });
       }
@@ -2656,13 +2657,16 @@ function reduceCommand(state: AppContextState, action: Action, trustedActor?: Us
             account.id === safe.id ? { ...account, balance: round2(account.balance - netOutflow) } : account
           );
           const previousAutoPayment = newData.transactions.find(transaction => isAutomaticPayrollPayment(transaction, oldPayroll));
+          const payrollRef = previousAutoPayment && /^PAY-\d{1,9}$/.test(previousAutoPayment.referenceNumber)
+            ? previousAutoPayment.referenceNumber
+            : nextVoucherReference(newData, 'PAY');
           newData.transactions = newData.transactions.filter(transaction => !isAutomaticPayrollPayment(transaction, oldPayroll));
           const effectivePayDate = previousAutoPayment?.date || payDate;
           if (newPayment > 0) {
             newData.transactions = [...newData.transactions, {
-              id: previousAutoPayment?.id || generateId('tr'), accountId: safe.id, accountName: safe.name,
+              id: previousAutoPayment?.id || `tr-pay-${payroll.id}`, accountId: safe.id, accountName: safe.name,
               type: 'expense', amount: newPayment, category: 'Salaries',
-              description: `Payroll for ${payroll.employeeName} (${payroll.month} ${payroll.year})`, referenceNumber: payroll.id,
+              description: `Payroll for ${payroll.employeeName} (${payroll.month} ${payroll.year})`, referenceNumber: payrollRef,
               date: effectivePayDate,
               createdAt: previousAutoPayment?.createdAt || new Date().toISOString(),
               createdBy: previousAutoPayment?.createdBy || trustedActor?.name || 'System',
@@ -2743,39 +2747,40 @@ function reduceCommand(state: AppContextState, action: Action, trustedActor?: Us
         );
         const createdAt = new Date().toISOString();
         const date = advance.date || businessDay(state.data, createdAt);
+        const advanceRef = nextVoucherReference(newData, 'ADV');
         if (advance.amount > 0) {
           newData.transactions = [...newData.transactions, {
-            id: generateId('tr'), accountId: safe.id, accountName: safe.name, type: 'expense', amount: advance.amount,
-            category: 'Advances', description: `Advance to ${advance.employeeName}`, referenceNumber: advance.id,
+            id: `tr-adv-disb-${advance.id}`, accountId: safe.id, accountName: safe.name, type: 'expense', amount: advance.amount,
+            category: 'Advances', description: `Advance to ${advance.employeeName}`, referenceNumber: advanceRef,
             date, createdAt, createdBy: 'System', ...(branchId ? { branchId } : {}),
           }];
           newData = requiredJournal(newData, {
             sourceType: 'payroll',
             sourceId: `${advance.id}:disburse`,
-            description: `Employee Advance to ${advance.employeeName}`,
+            description: `Employee Advance ${advanceRef} to ${advance.employeeName}`,
             date,
             createdBy: 'System',
             lines: [
-              { accountId: 'acc-employee-advances', accountName: 'Employee Advances Receivable', accountNameAr: 'سلف الموظفين', debit: advance.amount, credit: 0, memo: `Advance to ${advance.employeeName}` },
-              { accountId: safe.id, accountName: safe.name, debit: 0, credit: advance.amount, memo: `Advance to ${advance.employeeName}` },
+              { accountId: 'acc-employee-advances', accountName: 'Employee Advances Receivable', accountNameAr: 'سلف الموظفين', debit: advance.amount, credit: 0, memo: `${advanceRef} — Advance to ${advance.employeeName}` },
+              { accountId: safe.id, accountName: safe.name, accountNameAr: safe.nameAr, debit: 0, credit: advance.amount, memo: `${advanceRef} — Advance to ${advance.employeeName}` },
             ],
           });
         }
         if (advance.repaidAmount > 0) {
           newData.transactions = [...newData.transactions, {
-            id: generateId('tr'), accountId: safe.id, accountName: safe.name, type: 'income', amount: advance.repaidAmount,
-            category: 'Advances', description: `Advance Repayment from ${advance.employeeName}`, referenceNumber: advance.id,
+            id: `tr-adv-rep-${advance.id}`, accountId: safe.id, accountName: safe.name, type: 'income', amount: advance.repaidAmount,
+            category: 'Advances', description: `Advance Repayment from ${advance.employeeName}`, referenceNumber: advanceRef,
             date, createdAt, createdBy: 'System', ...(branchId ? { branchId } : {}),
           }];
           newData = requiredJournal(newData, {
             sourceType: 'payroll',
             sourceId: `${advance.id}:repay`,
-            description: `Advance Repayment from ${advance.employeeName}`,
+            description: `Advance Repayment ${advanceRef} from ${advance.employeeName}`,
             date,
             createdBy: 'System',
             lines: [
-              { accountId: safe.id, accountName: safe.name, debit: advance.repaidAmount, credit: 0, memo: `Repayment from ${advance.employeeName}` },
-              { accountId: 'acc-employee-advances', accountName: 'Employee Advances Receivable', accountNameAr: 'سلف الموظفين', debit: 0, credit: advance.repaidAmount, memo: `Repayment from ${advance.employeeName}` },
+              { accountId: safe.id, accountName: safe.name, accountNameAr: safe.nameAr, debit: advance.repaidAmount, credit: 0, memo: `${advanceRef} — Repayment from ${advance.employeeName}` },
+              { accountId: 'acc-employee-advances', accountName: 'Employee Advances Receivable', accountNameAr: 'سلف الموظفين', debit: 0, credit: advance.repaidAmount, memo: `${advanceRef} — Repayment from ${advance.employeeName}` },
             ],
           });
         }
@@ -2803,22 +2808,25 @@ function reduceCommand(state: AppContextState, action: Action, trustedActor?: Us
           );
           const previousDisbursement = newData.transactions.find(transaction => isAutomaticAdvanceDisbursement(transaction, oldAdvance));
           const previousRepayment = newData.transactions.find(transaction => isAutomaticAdvanceRepayment(transaction, oldAdvance));
+          const existingAdvRef = [previousDisbursement?.referenceNumber, previousRepayment?.referenceNumber]
+            .find(ref => ref && /^ADV-\d{1,9}$/.test(ref));
+          const advanceRef = existingAdvRef || nextVoucherReference(newData, 'ADV');
           newData.transactions = newData.transactions.filter(transaction =>
             !isAutomaticAdvanceDisbursement(transaction, oldAdvance) && !isAutomaticAdvanceRepayment(transaction, oldAdvance)
           );
           const fallbackDate = advance.date || businessDay(state.data);
           if (advance.amount > 0) {
             newData.transactions = [...newData.transactions, {
-              id: previousDisbursement?.id || generateId('tr'), accountId: safe.id, accountName: safe.name, type: 'expense', amount: advance.amount,
-              category: 'Advances', description: `Advance to ${advance.employeeName}`, referenceNumber: advance.id,
+              id: previousDisbursement?.id || `tr-adv-disb-${advance.id}`, accountId: safe.id, accountName: safe.name, type: 'expense', amount: advance.amount,
+              category: 'Advances', description: `Advance to ${advance.employeeName}`, referenceNumber: advanceRef,
               date: previousDisbursement?.date || fallbackDate, createdAt: previousDisbursement?.createdAt || new Date().toISOString(),
               createdBy: previousDisbursement?.createdBy || 'System', ...(branchId ? { branchId } : {}),
             }];
           }
           if (advance.repaidAmount > 0) {
             newData.transactions = [...newData.transactions, {
-              id: previousRepayment?.id || generateId('tr'), accountId: safe.id, accountName: safe.name, type: 'income', amount: advance.repaidAmount,
-              category: 'Advances', description: `Advance Repayment from ${advance.employeeName}`, referenceNumber: advance.id,
+              id: previousRepayment?.id || `tr-adv-rep-${advance.id}`, accountId: safe.id, accountName: safe.name, type: 'income', amount: advance.repaidAmount,
+              category: 'Advances', description: `Advance Repayment from ${advance.employeeName}`, referenceNumber: advanceRef,
               date: previousRepayment?.date || fallbackDate, createdAt: previousRepayment?.createdAt || new Date().toISOString(),
               createdBy: previousRepayment?.createdBy || 'System', ...(branchId ? { branchId } : {}),
             }];

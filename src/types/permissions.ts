@@ -107,3 +107,13 @@ export function canDo(
 ): boolean {
   return !!permissions[module]?.[action];
 }
+
+export type ModuleAccessLevel = 'none' | 'view' | 'write' | 'full';
+
+/** Summarizes a module's access tier so UIs can distinguish view-only from write/full access. */
+export function summarizeModuleAccess(perms?: ModulePermissions | null): ModuleAccessLevel {
+  if (!perms || !perms.view) return 'none';
+  if (perms.create && perms.edit && perms.delete) return 'full';
+  if (perms.create || perms.edit || perms.delete) return 'write';
+  return 'view';
+}

@@ -40,7 +40,7 @@ import * as authService from '@/services/auth';
 import * as rolesService from '@/services/roles';
 import type { User, UserRole, AuditLogEntry, Branch } from '@/types';
 import type { RoleDefinition, RolePermissions, PermissionModule, PermissionAction } from '@/types/permissions';
-import { PERMISSION_MODULES, PERMISSION_ACTIONS, emptyPermissions, normalizePermissions } from '@/types/permissions';
+import { PERMISSION_MODULES, PERMISSION_ACTIONS, emptyPermissions, normalizePermissions, summarizeModuleAccess } from '@/types/permissions';
 import { aiManager } from '@/services/ai';
 import { SectorProfileModal } from '@/components/sectors/SectorProfileModal';
 import { DatabaseMaintenanceModal } from '@/components/database/DatabaseMaintenanceModal';
@@ -1111,9 +1111,21 @@ export function Settings() {
                     ) : allowed.length === 0 ? (
                       <span className="text-[11px] text-muted-foreground">{t('permissions.noAccess')}</span>
                     ) : (
-                      allowed.map(m => (
-                        <StatusBadge key={m} tone="pending" label={moduleLabel(m)} />
-                      ))
+                      allowed.map(m => {
+                        const access = summarizeModuleAccess(r.permissions[m]);
+                        const isViewOnly = access === 'view';
+                        return (
+                          <StatusBadge
+                            key={m}
+                            tone={isViewOnly ? 'neutral' : access === 'full' ? 'success' : 'pending'}
+                            label={
+                              isViewOnly
+                                ? `${moduleLabel(m)} (${isRTL ? 'عرض فقط' : 'View only'})`
+                                : moduleLabel(m)
+                            }
+                          />
+                        );
+                      })
                     )}
                   </div>
                 </div>

@@ -20,8 +20,10 @@ import { useApp } from '@/context/AppContext';
 interface LicenseContextValue {
   info: LicenseInfo | null;
   loading: boolean;
+  retrying: boolean;
   teamId: string | null;
   refresh: () => Promise<void>;
+  retryVerification: () => Promise<LicenseInfo | null>;
   activate: (key: string) => Promise<{ ok: true } | { ok: false; error: string }>;
   deactivate: () => void;
   trialDaysLeft: number;
@@ -37,57 +39,121 @@ export function LicenseProvider({ children }: { children: React.ReactNode }) {
 
   const [info, setInfo] = useState<LicenseInfo | null>(null);
   const [loading, setLoading] = useState(true);
+  const [retrying, setRetrying] = useState(false);
   const openRecordedRef = useRef(false);
   const revision = useRef(0);
-
-  const refresh = useCallback(async () => {
-    const request = ++revision.current;
-    const current = await getLicenseInfo({ teamId, syncedTeamLicenseKey });
-    if (request === revision.current) {
-      setInfo(current);
-      setLoading(false);
-    }
-  }, [syncedTeamLicenseKey, teamId]);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    let mounted = true;
-    const check = async () => {
-      const request = ++revision.current;
-      const current = await getLicenseInfo({ teamId, syncedTeamLicenseKey });
-      if (!mounted || request !== revision.current) return;
-      setInfo(current);
-      setLoading(false);
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
-      // Sync cloud license status & telemetry (app open / location / team key propagation)
-      const recordOpen = !openRecordedRef.current;
-      openRecordedRef.current = true;
-      const syncResult = await syncLicenseHeartbeat({
-        teamId,
-        syncedTeamLicenseKey,
-        recordOpen,
-        current,
-      }).catch(() => ({ changed: false }));
+  const verifyCurrentLicense = useCallback(async (options?: { forceSessionRefresh?: boolean; recordOpen?: boolean }): Promise<LicenseInfo | null> => {
+    const request = ++revision.current;
+    if (options?.forceSessionRefresh) {
+      try {
+        const { supabase } = await import('@/services/supabase');
+        await supabase.auth?.refreshSession?.();
+      } catch {
+        /* continue even if session refresh fails */
+      }
+    }
+    let current = await getLicenseInfo({ teamId, syncedTeamLicenseKey });
+    if (!mountedRef.current || request !== revision.current) return null;
+    setInfo(current);
+    setLoading(false);
 
-      if (mounted && request === revision.current && syncResult.changed) {
-        const updated = await getLicenseInfo({ teamId, syncedTeamLicenseKey });
-        if (mounted && request === revision.current) {
-          setInfo(updated);
-          if (updated.status === 'active' && updated.scope === 'team' && updated.licenseKey && updated.licenseKey !== syncedTeamLicenseKey) {
-            dispatch({ type: 'SET_TEAM_LICENSE_KEY', payload: updated.licenseKey });
-          }
+    // Sync cloud license status & telemetry (app open / location / team key propagation)
+    const recordOpen = options?.recordOpen ?? !openRecordedRef.current;
+    openRecordedRef.current = true;
+    const syncResult = await syncLicenseHeartbeat({
+      teamId,
+      syncedTeamLicenseKey,
+      recordOpen,
+      current,
+    }).catch(() => ({ changed: false }));
+
+    if (mountedRef.current && request === revision.current && syncResult.changed) {
+      const updated = await getLicenseInfo({ teamId, syncedTeamLicenseKey });
+      if (mountedRef.current && request === revision.current) {
+        current = updated;
+        setInfo(updated);
+        if (updated.status === 'active' && updated.scope === 'team' && updated.licenseKey && updated.licenseKey !== syncedTeamLicenseKey) {
+          dispatch({ type: 'SET_TEAM_LICENSE_KEY', payload: updated.licenseKey });
         }
       }
+    }
+    return current;
+  }, [dispatch, syncedTeamLicenseKey, teamId]);
+
+  const refresh = useCallback(async () => {
+    await verifyCurrentLicense({ recordOpen: false });
+  }, [verifyCurrentLicense]);
+
+  const retryVerification = useCallback(async (): Promise<LicenseInfo | null> => {
+    setRetrying(true);
+    try {
+      return await verifyCurrentLicense({ forceSessionRefresh: true, recordOpen: false });
+    } finally {
+      if (mountedRef.current) setRetrying(false);
+    }
+  }, [verifyCurrentLicense]);
+
+  useEffect(() => {
+    let active = true;
+    const runCheck = () => {
+      if (!active) return;
+      void verifyCurrentLicense();
     };
-    void check();
-    const interval = window.setInterval(check, 30 * 60 * 1000);
-    window.addEventListener('online', check);
+    runCheck();
+    const interval = window.setInterval(runCheck, 30 * 60 * 1000);
+    window.addEventListener('online', runCheck);
+
+    // Allow read-only write-guard toasts anywhere in the app to trigger immediate re-verification.
+    const handleRetryEvent = () => {
+      void retryVerification();
+    };
+    window.addEventListener('license-retry-verification', handleRetryEvent);
+
+    // Recover automatically when Supabase finishes refreshing the auth session after browser restart.
+    let unsubscribeAuth: (() => void) | null = null;
+    void import('@/services/supabase').then(({ supabase }) => {
+      if (!active || typeof supabase?.auth?.onAuthStateChange !== 'function') return;
+      const { data: { subscription } } = supabase.auth.onAuthStateChange((event) => {
+        if (event === 'TOKEN_REFRESHED' || event === 'SIGNED_IN') {
+          void verifyCurrentLicense({ recordOpen: false });
+        }
+      });
+      unsubscribeAuth = () => subscription?.unsubscribe();
+    }).catch(() => undefined);
 
     return () => {
-      mounted = false;
+      active = false;
       window.clearInterval(interval);
-      window.removeEventListener('online', check);
+      window.removeEventListener('online', runCheck);
+      window.removeEventListener('license-retry-verification', handleRetryEvent);
+      unsubscribeAuth?.();
     };
-  }, [dispatch, syncedTeamLicenseKey, teamId]);
+  }, [retryVerification, verifyCurrentLicense]);
+
+  // Automatic short retry backoff if startup hit a transient unverified state while online.
+  const unverifiedRetryCountRef = useRef(0);
+  useEffect(() => {
+    if (info?.status !== 'unverified') {
+      unverifiedRetryCountRef.current = 0;
+      return;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    const delays = [3000, 8000, 20000];
+    if (unverifiedRetryCountRef.current >= delays.length) return;
+    const delay = delays[unverifiedRetryCountRef.current];
+    const timer = window.setTimeout(() => {
+      unverifiedRetryCountRef.current += 1;
+      void verifyCurrentLicense({ forceSessionRefresh: true, recordOpen: false });
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [info, verifyCurrentLicense]);
 
   useEffect(() => {
     if (info?.status !== 'trial' || !info.trialEndsAt) return;
@@ -123,8 +189,10 @@ export function LicenseProvider({ children }: { children: React.ReactNode }) {
   const value: LicenseContextValue = {
     info,
     loading,
+    retrying,
     teamId,
     refresh,
+    retryVerification,
     activate,
     deactivate,
     trialDaysLeft: info ? getTrialDaysRemaining(info) : 0,

@@ -18,13 +18,104 @@ async function verifyReceipt(reply: Receipt, publicKey: string) {
   );
 }
 
+interface TrialInvokeResult {
+  data?: (Receipt & { ok?: boolean; reason?: string }) | null;
+  error?: { context?: Response | { status?: number }; status?: number; message?: string } | null;
+  response?: { status?: number } | null;
+}
+
+type AuthCapableSupabase = {
+  auth?: {
+    getSession?: () => Promise<{ data?: { session?: { access_token?: string; expires_at?: number } | null } }>;
+    refreshSession?: () => Promise<{ data?: { session?: { access_token?: string; expires_at?: number } | null } }>;
+  };
+  functions: {
+    invoke: (fnName: string, options: Record<string, unknown>) => Promise<TrialInvokeResult>;
+  };
+};
+
+async function resolveAccessToken(
+  client: AuthCapableSupabase,
+  forceRefresh = false,
+): Promise<string | null> {
+  if (!client.auth) return null;
+  try {
+    if (!forceRefresh && typeof client.auth.getSession === 'function') {
+      const { data } = await client.auth.getSession();
+      const session = data?.session;
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (session?.access_token && (!session.expires_at || session.expires_at > nowSec + 60)) {
+        return session.access_token;
+      }
+    }
+    if (typeof client.auth.refreshSession === 'function') {
+      const { data } = await client.auth.refreshSession();
+      if (data?.session?.access_token) {
+        return data.session.access_token;
+      }
+    }
+    if (typeof client.auth.getSession === 'function') {
+      const { data } = await client.auth.getSession();
+      return data?.session?.access_token ?? null;
+    }
+  } catch {
+    /* Fall back to default client headers when auth refresh is unavailable. */
+  }
+  return null;
+}
+
+function extractStatus(result: TrialInvokeResult): number | undefined {
+  return result.response?.status ?? result.error?.context?.status ?? result.error?.status;
+}
+
+async function invokeTrialOnce(
+  client: AuthCapableSupabase,
+  teamId: string,
+  accessToken: string | null,
+): Promise<TrialInvokeResult> {
+  const options: Record<string, unknown> = {
+    body: { action: 'trial', teamId },
+    timeout: 6000,
+  };
+  if (accessToken) {
+    options.headers = { Authorization: `Bearer ${accessToken}` };
+  }
+  return client.functions.invoke('license-manager', options);
+}
+
 async function requestTrial(teamId: string): Promise<Receipt | 'denied' | null> {
-  const { supabase } = await import('./supabase');
-  const { data, error, response } = await supabase.functions.invoke('license-manager', {
-    body: { action: 'trial', teamId }, timeout: 6000,
-  });
-  if (!error) return data?.ok === true ? data : 'denied';
-  if (response?.status === 401 || response?.status === 403) return 'denied';
+  const mod = await import('./supabase');
+  const client = mod.supabase as unknown as AuthCapableSupabase;
+  const initialToken = await resolveAccessToken(client, false);
+  let result = await invokeTrialOnce(client, teamId, initialToken);
+  let status = extractStatus(result);
+
+  // On browser restart, an expired/unhydrated JWT can briefly cause a 401 or
+  // legacy 403 from license-manager. Refresh the auth session and retry once
+  // before treating it as a real denial.
+  if (
+    result.error
+    && (status === 401 || status === 403)
+    && typeof client.auth?.refreshSession === 'function'
+  ) {
+    const refreshedToken = await resolveAccessToken(client, true);
+    if (refreshedToken) {
+      result = await invokeTrialOnce(client, teamId, refreshedToken);
+      status = extractStatus(result);
+    } else if (status === 401) {
+      // Session refresh failed (e.g. offline/transient auth error) — keep
+      // any valid signed offline receipt instead of wiping it.
+      return null;
+    }
+  }
+
+  if (!result.error) {
+    if (result.data?.ok === true) return result.data;
+    if (result.data?.reason === 'auth_required') return null;
+    return 'denied';
+  }
+  if (status === 401) return null;
+  if (status === 403) return 'denied';
   return null;
 }
 

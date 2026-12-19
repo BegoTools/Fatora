@@ -11,7 +11,8 @@ import { generateId } from '@/db';
 import { round2 } from '@/services/tax';
 import { CashAuditModal } from '@/components/cashAudit/CashAuditModal';
 import type { TreasuryAccount } from '@/types';
-import { closeTreasuryShift, createTreasuryAccountWithOpeningBalance, isTreasuryAccountLocked, isTreasuryOutflow, postEquityVoucher, postPartyVoucher, reopenTreasuryShift, transferTreasuryFunds } from '@/services/treasuryControls';
+import { closeTreasuryShift, createTreasuryAccountWithOpeningBalance, isTreasuryAccountLocked, isTreasuryOutflow, nextVoucherReference, postEquityVoucher, postPartyVoucher, reopenTreasuryShift, transferTreasuryFunds } from '@/services/treasuryControls';
+import { formatDisplayReference } from '@/services/idAndNumbering';
 import { awaitLatestCloudSync } from '@/db';
 import type { FixedAsset } from '@/types';
 import { PageHeader } from '@/components/ui/PageHeader';
@@ -25,7 +26,7 @@ import { ModalShell } from '@/components/ui/ModalShell';
 export function Treasury() {
   const { t, i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
-  const { state, dispatch, tryCommit, readOnly } = useApp();
+  const { state, dispatch, tryCommit, readOnly, mandatoryUpdateLock } = useApp();
   const { user, can, isOwner } = useAuth();
   const { treasuryAccounts, transactions, customers, suppliers, branches = [], branchMemberships = [], activeBranchId } = state.data;
   const accessibleBranches = useMemo(() => {
@@ -89,17 +90,44 @@ export function Treasury() {
     if (q) {
       result = result.filter(t =>
         t.description.toLowerCase().includes(q) ||
-        t.referenceNumber.toLowerCase().includes(q)
+        t.referenceNumber.toLowerCase().includes(q) ||
+        formatDisplayReference(t.referenceNumber).toLowerCase().includes(q)
       );
     }
     return result.slice().sort((a, b) => (b.createdAt || b.date).localeCompare(a.createdAt || a.date));
   }, [transactions, searchQuery, activeBranchId]);
 
-  const handleAddTransaction = async () => {
-    if (readOnly) {
-      toast.warning(isRTL ? 'التطبيق في وضع القراءة فقط.' : 'Application is in read-only mode.');
-      return;
+  const guardWritable = (): boolean => {
+    if (!readOnly && !mandatoryUpdateLock) return true;
+    if (mandatoryUpdateLock) {
+      toast.error(
+        isRTL
+          ? 'لم يتم حفظ التغييرات: يلزم تثبيت التحديث الإجباري أولاً (وضع القراءة فقط).'
+          : 'Changes were not saved: a mandatory update is required (read-only mode).',
+        { id: 'read-only-write-blocked', duration: 6500 },
+      );
+      return false;
     }
+    toast.error(
+      isRTL
+        ? 'لم يتم حفظ التغييرات: يلزم التحقق من الترخيص (وضع القراءة فقط).'
+        : 'Changes were not saved: license verification is required (read-only mode).',
+      {
+        id: 'read-only-write-blocked',
+        duration: 6500,
+        action: {
+          label: isRTL ? 'إعادة التحقق' : 'Retry Verification',
+          onClick: () => {
+            window.dispatchEvent(new CustomEvent('license-retry-verification'));
+          },
+        },
+      },
+    );
+    return false;
+  };
+
+  const handleAddTransaction = async () => {
+    if (!guardWritable()) return;
     try {
       const account = branchAccounts.find(candidate => candidate.id === transactionForm.accountId);
       if (!account) throw new Error(isRTL ? 'اختر حساب خزينة في الفرع النشط.' : 'Choose a treasury account in the active branch.');
@@ -107,11 +135,10 @@ export function Treasury() {
         throw new Error(isRTL ? 'رصيد الخزينة أو الحساب غير كافٍ لتنفيذ الصرف.' : 'Insufficient balance in the selected treasury account.');
       }
       const isEquity = transactionForm.type === 'owner_capital' || transactionForm.type === 'owner_drawing';
-      const refNum = transactionForm.referenceNumber || generateId(
-        isEquity
-          ? (transactionForm.type === 'owner_capital' ? 'CAP' : 'DRW')
-          : (transactionForm.type === 'income' ? 'RV' : 'PV'),
-      );
+      const refPrefix = isEquity
+        ? (transactionForm.type === 'owner_capital' ? 'CAP' : 'DRW')
+        : (transactionForm.type === 'income' ? 'RV' : 'PV');
+      const refNum = transactionForm.referenceNumber.trim() || nextVoucherReference(state.data, refPrefix);
       if (isEquity) {
         const payload = {
           kind: (transactionForm.type === 'owner_capital' ? 'owner_capital' : 'owner_drawing') as 'owner_capital' | 'owner_drawing',
@@ -153,10 +180,7 @@ export function Treasury() {
   };
 
   const handleTransfer = async () => {
-    if (readOnly) {
-      toast.warning(isRTL ? 'التطبيق في وضع القراءة فقط.' : 'Application is in read-only mode.');
-      return;
-    }
+    if (!guardWritable()) return;
     if (!transferForm.fromAccountId || !transferForm.toAccountId || transferForm.amount <= 0) return;
     if (transferForm.fromAccountId === transferForm.toAccountId) return;
 
@@ -183,10 +207,7 @@ export function Treasury() {
   };
 
   const handleAddAccount = async () => {
-    if (readOnly) {
-      toast.warning(isRTL ? 'التطبيق في وضع القراءة فقط.' : 'Application is in read-only mode.');
-      return;
-    }
+    if (!guardWritable()) return;
     if (!accountForm.name.trim() && !accountForm.nameAr.trim()) return;
     const newAccount: TreasuryAccount = {
       id: generateId('acc'),
@@ -220,12 +241,9 @@ export function Treasury() {
   };
 
   const handleCloseShift = async () => {
-    if (readOnly) {
-      toast.warning(isRTL ? 'التطبيق في وضع القراءة فقط.' : 'Application is in read-only mode.');
-      return;
-    }
+    if (!guardWritable()) return;
     try {
-      const payload = { ...shiftForm, referenceNumber: shiftForm.referenceNumber || `SC-${Date.now()}`, createdBy: user?.name || 'System' };
+      const payload = { ...shiftForm, referenceNumber: shiftForm.referenceNumber.trim() || nextVoucherReference(state.data, 'SC'), createdBy: user?.name || 'System' };
       closeTreasuryShift(state.data, payload);
       if (!can('treasury', 'create') || !tryCommit({ type: 'TREASURY_CLOSE_SHIFT', payload })) return;
       const persist = await awaitLatestCloudSync();
@@ -242,12 +260,9 @@ export function Treasury() {
     } catch (error) { toast.error(error instanceof Error ? error.message : 'Shift could not be closed.'); }
   };
   const handleReopenShift = async () => {
-    if (readOnly) {
-      toast.warning(isRTL ? 'التطبيق في وضع القراءة فقط.' : 'Application is in read-only mode.');
-      return;
-    }
+    if (!guardWritable()) return;
     try {
-      const payload = { ...reopenForm, referenceNumber: reopenForm.referenceNumber || `SR-${Date.now()}`, createdBy: user?.name || 'System' };
+      const payload = { ...reopenForm, referenceNumber: reopenForm.referenceNumber.trim() || nextVoucherReference(state.data, 'SR'), createdBy: user?.name || 'System' };
       reopenTreasuryShift(state.data, { ...payload, authorized: isOwner });
       if (!isOwner || !can('treasury', 'edit') || !tryCommit({ type: 'TREASURY_REOPEN_SHIFT', payload })) return;
       const persist = await awaitLatestCloudSync();
@@ -265,6 +280,7 @@ export function Treasury() {
   };
 
   const handleAddFixedAsset = () => {
+    if (!guardWritable()) return;
     const cleanName = assetForm.name.trim() || assetForm.nameAr.trim();
     if (!cleanName) {
       toast.error(isRTL ? 'أدخل اسم الأصل الثابت' : 'Asset name is required');
@@ -607,7 +623,9 @@ export function Treasury() {
                             <bdi dir="ltr" className="bidi-isolate">{tr.date}</bdi>
                           </td>
                           <td className="px-4 py-3">
-                            <CodeToken className="text-primary">{tr.referenceNumber}</CodeToken>
+                            <span title={tr.referenceNumber}>
+                              <CodeToken className="text-primary">{formatDisplayReference(tr.referenceNumber)}</CodeToken>
+                            </span>
                           </td>
                           <td className="px-4 py-3">{tr.description}</td>
                           <td className="px-4 py-3 text-muted-foreground">{tr.accountName}</td>

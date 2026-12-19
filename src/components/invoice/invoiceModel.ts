@@ -177,6 +177,9 @@ export interface NormalizedInvoice {
   shippingCost?: number;
   total: number;
   paid: number;
+  tenderedAmount?: number;
+  changeAmount?: number;
+  remaining?: number;
   previousBalance: number;
   previousBalanceInvoiceRef?: string;
   downPayment?: number;
@@ -1253,6 +1256,9 @@ export function buildUnifiedInvoiceModel(
     shippingCost: totals.shippingCost,
     total: totals.total,
     paid: mode === 'original' ? paidAtIssue : round2(invoice.paid),
+    tenderedAmount,
+    changeAmount,
+    remaining: invoiceRemaining,
     previousBalance: previousBalance ?? 0,
     previousBalanceInvoiceRef: useSnapshot && snapshot
       ? snapshot.paymentAtIssue.previousBalanceInvoiceRef
@@ -1423,6 +1429,9 @@ export function buildReturnNormalizedInvoice(
     extraCharges: [],
     total,
     paid: refundedCash,
+    tenderedAmount: refundedCash,
+    changeAmount: 0,
+    remaining: creditedToAccount,
     previousBalance: 0,
     downPayment: refundedCash,
     netAmount: creditedToAccount,
@@ -1580,6 +1589,9 @@ export function buildExchangeNormalizedInvoice(
     extraCharges: [],
     total: diff,
     paid: settled,
+    tenderedAmount: round2(Math.abs(settled)),
+    changeAmount: 0,
+    remaining: remainingDiff,
     previousBalance: 0,
     downPayment: settled,
     netAmount: remainingDiff,
@@ -1765,11 +1777,18 @@ export function normalizeInvoice(
     total: round2(invoice.total),
   };
 
+  const normTenderedAmount = isSale && typeof invoice.tenderedAmount === 'number'
+    ? round2(Math.max(paidAtIssue, invoice.tenderedAmount))
+    : paidAtIssue;
+  const normChangeAmount = isSale && typeof invoice.changeAmount === 'number'
+    ? round2(Math.max(0, invoice.changeAmount))
+    : round2(Math.max(0, normTenderedAmount - paidAtIssue));
+
   const payments: NormalizedInvoicePayments = {
     paymentMethod: isSale ? invoice.paymentMethod : (invoice.tenders?.[0]?.method || 'cash'),
     paymentStatus: invoice.paymentStatus,
-    tenderedAmount: isSale && typeof invoice.tenderedAmount === 'number' ? round2(invoice.tenderedAmount) : paidAtIssue,
-    changeAmount: isSale && typeof invoice.changeAmount === 'number' ? round2(invoice.changeAmount) : 0,
+    tenderedAmount: normTenderedAmount,
+    changeAmount: normChangeAmount,
     paidAtIssue,
     advanceApplied: rawAdvance,
     advanceIncludedInPreviousBalance: advanceInPrev,
@@ -1817,6 +1836,9 @@ export function normalizeInvoice(
     shippingCost,
     total: invoice.total,
     paid: invoice.paid,
+    tenderedAmount: normTenderedAmount,
+    changeAmount: normChangeAmount,
+    remaining: invoiceRemaining,
     previousBalance: resolvedPrev ?? 0,
     previousBalanceInvoiceRef: 'previousBalanceInvoiceRef' in invoice ? invoice.previousBalanceInvoiceRef : undefined,
     downPayment: round2(paidAtIssue + effectiveAdvance),
@@ -1979,7 +2001,13 @@ export function ensureUnifiedInvoice(
     total: round2(invoice.total),
   };
   const paidAtIssue = round2(Math.max(0, invoice.paid || 0));
-  const invRem = invoice.effectiveRemaining ?? round2(Math.max(0, totals.total - paidAtIssue));
+  const invRem = invoice.effectiveRemaining ?? invoice.remaining ?? round2(Math.max(0, totals.total - paidAtIssue));
+  const ensuredTendered = typeof invoice.tenderedAmount === 'number' && Number.isFinite(invoice.tenderedAmount)
+    ? round2(Math.max(paidAtIssue, invoice.tenderedAmount))
+    : paidAtIssue;
+  const ensuredChange = typeof invoice.changeAmount === 'number' && Number.isFinite(invoice.changeAmount)
+    ? round2(Math.max(0, invoice.changeAmount))
+    : round2(Math.max(0, ensuredTendered - paidAtIssue));
   const prevBal = Number.isFinite(invoice.previousBalance) ? round2(invoice.previousBalance) : 0;
   const totalDue = invoice.netAmount ?? round2(invRem + prevBal);
   const party: NormalizedInvoiceParty = invoice.party ?? {
@@ -1990,8 +2018,8 @@ export function ensureUnifiedInvoice(
   const payments: NormalizedInvoicePayments = invoice.payments ?? {
     paymentMethod: paidAtIssue >= totals.total ? 'cash' : 'credit',
     paymentStatus: invRem <= 0.005 ? 'paid' : paidAtIssue > 0 ? 'partial' : 'credit',
-    tenderedAmount: paidAtIssue,
-    changeAmount: 0,
+    tenderedAmount: ensuredTendered,
+    changeAmount: ensuredChange,
     paidAtIssue,
     advanceApplied: 0,
     advanceIncludedInPreviousBalance: false,

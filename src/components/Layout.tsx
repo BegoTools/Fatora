@@ -1,6 +1,6 @@
 import { lazy, Suspense, useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { KeyRound } from 'lucide-react';
+import { KeyRound, RefreshCw } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { useAuth } from '@/context/AuthContext';
 import { useLicense } from '@/context/LicenseContext';
@@ -9,9 +9,13 @@ import {
   getSyncStatus,
   getLastLocalSaveStatus,
   saveToFile,
+  inspectLocalConflictStatus,
   inspectTenantSyncConflict,
+  notifyOwnerOfSyncConflict,
   pullLatestFromCloud,
+  refreshCleanConflictFromCloud,
   resolveTenantSyncConflict,
+  type LocalConflictStatus,
   type SyncStatus,
 } from '@/db/fileStore';
 import { conflictMessage } from './SyncReview';
@@ -39,9 +43,10 @@ function getInitials(name: string): string {
 }
 
 export function Layout({ children }: { children: React.ReactNode }) {
-  const { state, setModule, dispatch, readOnly, mandatoryUpdateLock } = useApp();
+  const { state, setModule, dispatch, readOnly, mandatoryUpdateLock, peerSyncAlerts, requestPeerRecheck, dismissPeerSyncAlert } = useApp();
   const { user, logout, currentRole, can } = useAuth();
-  const { info: licenseInfo, trialDaysLeft } = useLicense();
+  const { info: licenseInfo, trialDaysLeft, retrying: retryingLicense = false, retryVerification } = useLicense();
+  const retryLicenseFn = typeof retryVerification === 'function' ? retryVerification : null;
   const { availableRelease, recoveryState, openWhatsNew } = useUpdates();
   const { t, i18n } = useTranslation();
 
@@ -52,9 +57,12 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(() => getSyncStatus());
   const [syncConflictModalOpen, setSyncConflictModalOpen] = useState(false);
   const [conflictSummary, setConflictSummary] = useState<SyncConflictSummary | null>(null);
+  const [localConflictStatus, setLocalConflictStatus] = useState<LocalConflictStatus | null>(null);
   const [refreshReview, setRefreshReview] = useState(0);
   const administrator = user?.role === 'owner' || user?.role === 'admin';
   const [resolvingConflict, setResolvingConflict] = useState(false);
+  const [refreshingClean, setRefreshingClean] = useState(false);
+  const [notifyingOwner, setNotifyingOwner] = useState(false);
   const [storageFailed, setStorageFailed] = useState(() => !getLastLocalSaveStatus().ok);
   const [retrying, setRetrying] = useState(false);
   const [manualPulling, setManualPulling] = useState(false);
@@ -121,7 +129,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
   }, [user, state.ui.currentModule, can, setModule]);
 
   const unreadCount = state.data.notifications.filter(n => !n.isRead).length;
-  const totalUnreadCount = unreadCount + (availableRelease ? 1 : 0) + (syncStatus === 'conflict' ? 1 : 0);
+  const visiblePeerAlerts = administrator ? (peerSyncAlerts || []) : [];
+  const totalUnreadCount = unreadCount + (availableRelease ? 1 : 0) + (syncStatus === 'conflict' ? 1 : 0) + visiblePeerAlerts.length;
 
   useEffect(() => {
     if (!availableRelease) return;
@@ -188,18 +197,112 @@ export function Layout({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const handleRetryLicenseVerification = async () => {
+    if (!retryLicenseFn || retryingLicense) return;
+    const refreshed = await retryLicenseFn();
+    if (!refreshed) return;
+    if (!refreshed.isReadOnly) {
+      toast.success(
+        isRTL
+          ? 'تم التحقق من الترخيص بنجاح — تم استئناف التعديل والحفظ.'
+          : 'License verified — editing and saving resumed.',
+      );
+    } else if (refreshed.status === 'unverified') {
+      toast.error(
+        isRTL
+          ? 'تعذّر التحقق من الترخيص حالياً. تأكد من الاتصال بالإنترنت أو أعد تسجيل الدخول.'
+          : 'Could not verify license yet. Check your internet connection or sign in again.',
+      );
+    } else {
+      toast.warning(
+        isRTL
+          ? 'انتهت صلاحية الترخيص أو تم إيقافه — أدخل مفتاح التفعيل في الإعدادات.'
+          : 'License expired or suspended — enter an activation key in Settings.',
+      );
+    }
+  };
+
   useEffect(() => {
     if (syncConflictModalOpen) toast.dismiss('sync-conflict');
-    if (!administrator || syncStatus !== 'conflict') {
+    if (syncStatus !== 'conflict') {
       setConflictSummary(null);
+      setLocalConflictStatus(null);
       return;
     }
     let active = true;
-    void inspectTenantSyncConflict().then(summary => {
-      if (active) setConflictSummary(summary);
+    void inspectLocalConflictStatus().then(status => {
+      if (active) setLocalConflictStatus(status);
     });
+    if (administrator) {
+      void inspectTenantSyncConflict().then(summary => {
+        if (active) setConflictSummary(summary);
+      });
+    } else {
+      setConflictSummary(null);
+    }
     return () => { active = false; };
   }, [administrator, syncStatus, syncConflictModalOpen, refreshReview, user?.id, user?.teamId]);
+
+  const handleRefreshCleanConflict = async () => {
+    if (refreshingClean) return;
+    setRefreshingClean(true);
+    try {
+      const res = await refreshCleanConflictFromCloud();
+      setSyncStatus(getSyncStatus());
+      if (res.ok && res.healed) {
+        setSyncConflictModalOpen(false);
+        toast.success(
+          isRTL
+            ? 'تمت المزامنة من السحابة وتحديث الجهاز بنجاح دون فقدان أي بيانات.'
+            : 'Synced from cloud successfully with no local changes lost.',
+        );
+      } else {
+        toast.warning(
+          res.hasUnsyncedWork
+            ? (isRTL ? 'توجد بيانات محلية غير متزامنة — يلزم مراجعة المالك أو المسؤول.' : 'Unsynced local work detected — administrator review is required.')
+            : (isRTL ? 'تعذّر الاتصال بالسحابة للتحقق. حاول مجدداً.' : 'Could not reach cloud to verify. Please retry.'),
+        );
+        setRefreshReview(n => n + 1);
+      }
+    } finally {
+      setRefreshingClean(false);
+    }
+  };
+
+  const handleNotifyOwner = async () => {
+    if (notifyingOwner) return;
+    setNotifyingOwner(true);
+    try {
+      const sent = await notifyOwnerOfSyncConflict();
+      if (sent) {
+        toast.success(
+          isRTL
+            ? 'تم إرسال إشعار بحالة التعارض إلى جهاز المالك / المسؤول.'
+            : 'Sync conflict alert sent to the owner / administrator.',
+        );
+      } else {
+        toast.error(isRTL ? 'تعذر إرسال الإشعار حالياً.' : 'Could not send alert right now.');
+      }
+    } finally {
+      setNotifyingOwner(false);
+    }
+  };
+
+  const handleRecheckConflict = async () => {
+    const cleanCheck = await refreshCleanConflictFromCloud().catch(() => null);
+    if (cleanCheck?.ok && cleanCheck.healed) {
+      setSyncConflictModalOpen(false);
+      setSyncStatus(getSyncStatus());
+      toast.success(
+        isRTL
+          ? 'تم فحص المزامنة وتحديث الجهاز تلقائياً بنجاح.'
+          : 'Sync rechecked and updated from cloud automatically.',
+      );
+      return;
+    }
+    setConflictSummary(null);
+    setRefreshReview(n => n + 1);
+  };
 
   const handleResolveConflict = async (strategy: 'accept_cloud' | 'keep_local' | 'merge_local_sales', note: string) => {
     if (!conflictSummary || resolvingConflict) return;
@@ -311,12 +414,14 @@ export function Layout({ children }: { children: React.ReactNode }) {
           visibleModules={visibleModules}
           licenseInfo={licenseInfo}
           trialDaysLeft={trialDaysLeft}
+          retryingLicense={retryingLicense}
           availableRelease={availableRelease}
           syncStatus={syncStatus}
           manualPulling={manualPulling}
           syncTitle={syncTitle}
           syncLabel={syncLabel}
           conflictAlertText={conflictAlertText}
+          peerSyncAlerts={visiblePeerAlerts}
           notifications={state.data.notifications}
           totalUnreadCount={totalUnreadCount}
           displayName={displayName}
@@ -325,9 +430,12 @@ export function Layout({ children }: { children: React.ReactNode }) {
           roleLabel={roleLabel}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
           onNavigateModule={handleModuleClick}
+          onRetryLicense={retryLicenseFn ? () => void handleRetryLicenseVerification() : undefined}
           onOpenWhatsNew={openWhatsNew}
           onSyncClick={() => void handleSyncBadgeClick()}
           onOpenConflictModal={() => setSyncConflictModalOpen(true)}
+          onRequestPeerRecheck={administrator ? requestPeerRecheck : undefined}
+          onDismissPeerAlert={administrator ? dismissPeerSyncAlert : undefined}
           onOpenHelp={() => setHelpOpen(true)}
           onMarkNotificationRead={id => dispatch({ type: 'MARK_NOTIFICATION_READ', payload: id })}
           onNewSale={handleNewSale}
@@ -347,13 +455,31 @@ export function Layout({ children }: { children: React.ReactNode }) {
                     : 'Trial expired — the app is in read-only mode. Enter a license key in Settings to resume editing and saving transactions.'}
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={() => setModule(can('settings', 'view') ? 'settings' : 'support')}
-                className="h-8 px-3 rounded-[8px] bg-destructive text-destructive-foreground text-xs font-semibold hover:opacity-90 transition-opacity"
-              >
-                {can('settings', 'view') ? (isRTL ? 'تفعيل الترخيص' : 'Activate License') : t('nav.support')}
-              </button>
+              <div className="flex items-center gap-2 flex-wrap">
+                {retryLicenseFn && (
+                  <button
+                    type="button"
+                    data-license-retry-banner
+                    disabled={retryingLicense}
+                    onClick={() => void handleRetryLicenseVerification()}
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[8px] border border-destructive/40 bg-card text-destructive text-xs font-semibold hover:bg-destructive/10 disabled:opacity-60 transition-colors"
+                  >
+                    <RefreshCw size={13} className={retryingLicense ? 'animate-spin' : ''} />
+                    <span>
+                      {retryingLicense
+                        ? (isRTL ? 'جاري التحقق...' : 'Verifying...')
+                        : (isRTL ? 'إعادة التحقق' : 'Retry Verification')}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setModule(can('settings', 'view') ? 'settings' : 'support')}
+                  className="h-8 px-3 rounded-[8px] bg-destructive text-destructive-foreground text-xs font-semibold hover:opacity-90 transition-opacity"
+                >
+                  {can('settings', 'view') ? (isRTL ? 'تفعيل الترخيص' : 'Activate License') : t('nav.support')}
+                </button>
+              </div>
             </div>
           )}
 
@@ -394,13 +520,15 @@ export function Layout({ children }: { children: React.ReactNode }) {
         resolving={resolvingConflict}
         busy={readOnly || mandatoryUpdateLock}
         conflictSummary={conflictSummary}
+        localConflictStatus={localConflictStatus}
+        refreshingClean={refreshingClean}
+        notifyingOwner={notifyingOwner}
         warehouses={state.data.warehouses}
         onClose={() => setSyncConflictModalOpen(false)}
         onResolve={(strategy, reason) => void handleResolveConflict(strategy, reason)}
-        onRecheck={() => {
-          setConflictSummary(null);
-          setRefreshReview(n => n + 1);
-        }}
+        onRecheck={() => void handleRecheckConflict()}
+        onRefreshCleanFromCloud={() => void handleRefreshCleanConflict()}
+        onNotifyOwner={() => void handleNotifyOwner()}
       />
 
       <HelpModal

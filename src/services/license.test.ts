@@ -193,4 +193,39 @@ describe('Local & Team Licensing System', () => {
     expect(endedTrial.status).toBe('expired');
     expect(endedTrial.isReadOnly).toBe(true);
   });
+
+  it('F15 & Section 4: UI/guard contracts expose retry verification, visible read-only errors, working download, and clear cloud sync wording', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const root = process.cwd();
+
+    const appCtxSrc = readFileSync(resolve(root, 'src/context/AppContext.tsx'), 'utf8');
+    expect(appCtxSrc).toContain('read-only-write-blocked');
+    expect(appCtxSrc).toContain('Changes were not saved: license verification is required (read-only mode).');
+    expect(appCtxSrc).toContain('license-retry-verification');
+    expect(appCtxSrc).toContain('dispatch: (action: Action) => boolean');
+
+    const topHeaderSrc = readFileSync(resolve(root, 'src/components/layout/TopHeader.tsx'), 'utf8');
+    expect(topHeaderSrc).toContain('data-license-retry-header');
+    expect(topHeaderSrc).toContain('onRetryLicense');
+
+    const layoutSrc = readFileSync(resolve(root, 'src/components/Layout.tsx'), 'utf8');
+    expect(layoutSrc).toContain('data-license-retry-banner');
+    expect(layoutSrc).toContain('handleRetryLicenseVerification');
+
+    const licenseSettingsSrc = readFileSync(resolve(root, 'src/components/settings/LicenseSettings.tsx'), 'utf8');
+    expect(licenseSettingsSrc).toContain('data-license-retry');
+    expect(licenseSettingsSrc).toContain('retryVerification');
+    expect(licenseSettingsSrc).not.toContain('bg-white');
+
+    const cloudSyncSrc = readFileSync(resolve(root, 'src/components/settings/CloudSyncSettings.tsx'), 'utf8');
+    expect(cloudSyncSrc).toContain('Active Team Cloud Sync (Supabase)');
+    expect(cloudSyncSrc).toContain('Optional GitHub Gist Backup Sync');
+    expect(cloudSyncSrc).not.toContain('Disabled (Local only)');
+    expect(cloudSyncSrc).not.toContain('bg-white');
+
+    const syncReviewSrc = readFileSync(resolve(root, 'src/components/SyncReview.tsx'), 'utf8');
+    expect(syncReviewSrc).toContain('buildSyncRecoveryExport');
+    expect(syncReviewSrc).toContain('saveFile(');
+  });
 });

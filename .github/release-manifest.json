@@ -1,15 +1,15 @@
 {
-  "version": "1.0.15",
+  "version": "1.0.16",
   "channel": "stable",
   "update_type": "normal",
   "min_compatible_version": "",
   "deadline_utc": "",
-  "title_ar": "تحسين طباعة الفواتير واستقرار التشغيل",
-  "title_en": "Invoice printing and startup reliability",
-  "features_ar": "خيار إعادة تشغيل فاتورة عند توقف محرك العرض في ويندوز | أرقام متسلسلة لتحويلات الخزينة تظهر في اليومية | فترة تجربة موحّدة لكل أجهزة الشركة لمدة 14 يومًا من تاريخ إنشائها، وبعدها تتطلب الكتابة ترخيصًا ساريًا",
-  "features_en": "Restart Fatora if the Windows display process exits unexpectedly | Sequential treasury transfer references in the journal | One 14-day trial per company from its creation date across all devices. Editing afterwards requires an active license.",
-  "fixes_ar": "إصلاح تعلّق معاينة الطباعة خلف الفاتورة وانفصال التذييل على ورقة إضافية | تمييز نماذج المعاينة وحذف بيانات الشركة الوهمية | توحيد الأرقام في الواجهة العربية وتصحيح رسائل الرواتب | الحفاظ على رقم التشغيلة عند استيراد الجرد من Excel وتوضيح تصحيح الفواتير المرحّلة",
-  "fixes_en": "Keep print previews accessible above invoices and fit footers on A4 | Label sample invoices and remove fictitious company details | Consistent Arabic interface digits and accurate payroll messages | Preserve batch numbers when importing inventory from Excel and clarify posted invoice corrections",
+  "title_ar": "تحسين دقة المحاسبة ونقطة البيع والمزامنة واستيراد المخزون",
+  "title_en": "Accounting integrity, POS accuracy, cloud sync & inventory import fixes",
+  "features_ar": "تضمين الأرصدة الافتتاحية للخزائن القائمة وتنبيه فروق الخزينة ودفتر الأستاذ في الميزانية | استيراد المخزون من Excel وCSV مع قراءة أعمدة الرصيد الافتتاحي والتنبيه للأعمدة غير المعروفة | إتاحة السداد الجزئي للموردين من فواتير الشراء وبطاقات الموردين وإدراج بنود الجرد تلقائيًا عند الحفظ | أزرار إعادة التحقق من الترخيص مع رسائل واضحة في وضع القراءة فقط وتنبيهات مزامنة الأجهزة للمالك",
+  "features_en": "Include legacy treasury opening balances and flag Treasury vs GL discrepancies on Balance Sheet | Import inventory from Excel (.xlsx) and CSV with EN/AR stock headers and unmapped column warnings | Partial supplier payments from POs & supplier cards plus auto-include pending stock count lines on save | Clickable license Retry Verification buttons with clear read-only errors and owner peer-sync alerts",
+  "fixes_ar": "منع تكرار أرقام قيود اليومية بعد إعادة التحميل وكشف التكرار في مطابقة القيود | ضبط كمية المرتجع الافتراضية في الاستبدال والمرتجعات ومنع الترحيل بكمية صفر | تحديث المبلغ المتبقي والباقي لحظيًا في نقطة البيع وإظهار المدفوع والباقي في الإيصال | معالجة تعارضات المزامنة الخلفية وإصلاح تنزيل نسخة الاسترداد وتوضيح صلاحية العرض فقط للمحاسب وتوحيد إشعار الحضور والطباعة في المتصفح",
+  "fixes_en": "Keep sequential JV numbering across reloads and detect duplicate JV codes in Journal Reconciliation | Auto-default return quantity in Exchange/Returns and block zero-return submissions | Fix live POS Remaining/Change math and display Amount Paid, Change, and Remaining on receipts | Auto-heal clean behind-cloud sync states, fix recovery export, align Accountant view-only UI, deduplicate HR attendance toasts, and harden browser printing",
   "support_url": "https://t.me/ahmed_mabrouk10",
   "support_contact": "ahmed.mabrouk.dev@gmail.com | Telegram: @ahmed_mabrouk10"
 }

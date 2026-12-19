@@ -238,6 +238,25 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   }, [replaceState, getEngineEntry, syncNow]);
 
   useEffect(() => {
+    const handleExternalReplace = (event: Event) => {
+      const detail = (event as CustomEvent<{ state?: AppState }>).detail;
+      const engine = getEngine();
+      if (engine) {
+        engine.clearConflict(detail?.state);
+        setDiagnostics(engine.getState());
+      } else {
+        setDiagnostics(prev => (prev.conflict || prev.lastError ? { ...prev, conflict: null, lastError: null } : prev));
+      }
+    };
+    window.addEventListener('backup-restored', handleExternalReplace);
+    window.addEventListener('remote-state-updated', handleExternalReplace);
+    return () => {
+      window.removeEventListener('backup-restored', handleExternalReplace);
+      window.removeEventListener('remote-state-updated', handleExternalReplace);
+    };
+  }, [getEngine]);
+
+  useEffect(() => {
     if (config.provider !== 'github_gist' || !config.githubToken || !config.gistId) return;
     const engine = getEngine();
     engine?.enqueueSnapshot(state.data);

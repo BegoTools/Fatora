@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { KeyRound, ShieldCheck, ShieldAlert, Copy, Check, Trash2, Users } from 'lucide-react';
+import { KeyRound, ShieldCheck, ShieldAlert, Copy, Check, Trash2, Users, RefreshCw } from 'lucide-react';
 import { useLicense } from '@/context/LicenseContext';
 import { useApp } from '@/context/AppContext';
 import { StatusBadge } from '@/components/ui/StatusBadge';
@@ -10,13 +10,38 @@ import { Button } from '@/components/ui/button';
 export function LicenseSettings() {
   const { i18n } = useTranslation();
   const isRTL = i18n.language === 'ar';
-  const { info, loading, teamId, activate, deactivate, trialDaysLeft } = useLicense();
+  const { info, loading, retrying, teamId, retryVerification, activate, deactivate, trialDaysLeft } = useLicense();
   const { showToast } = useApp();
   const [keyInput, setKeyInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [copiedFp, setCopiedFp] = useState(false);
   const [copiedTeam, setCopiedTeam] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
+  const handleRetryVerification = async () => {
+    setFeedback(null);
+    const refreshed = await retryVerification();
+    if (!refreshed) return;
+    if (!refreshed.isReadOnly) {
+      const msg = isRTL
+        ? 'تم التحقق من حالة الترخيص بنجاح — تم استئناف التعديل والحفظ.'
+        : 'License verified successfully — editing and saving resumed.';
+      setFeedback({ type: 'success', message: msg });
+      showToast(msg, 'success');
+    } else if (refreshed.status === 'unverified') {
+      const msg = isRTL
+        ? 'تعذّر التحقق من الترخيص حالياً. تأكد من الاتصال بالإنترنت أو أعد تسجيل الدخول.'
+        : 'Still unable to verify license. Check your internet connection or sign in again.';
+      setFeedback({ type: 'error', message: msg });
+      showToast(msg, 'error');
+    } else {
+      const msg = isRTL
+        ? 'حالة الترخيص منتهية أو موقوفة — أدخل مفتاح التفعيل للمتابعة.'
+        : 'License is expired or suspended — enter an activation key to continue.';
+      setFeedback({ type: 'error', message: msg });
+      showToast(msg, 'warning');
+    }
+  };
 
   const handleCopy = async (value: string | null | undefined, kind: 'fp' | 'team') => {
     if (!value) return;
@@ -165,6 +190,24 @@ export function LicenseSettings() {
                     : `Trial (${trialDaysLeft}d)`
             }
           />
+          <Button
+            type="button"
+            variant={info.status === 'unverified' || info.isReadOnly ? 'default' : 'outline'}
+            size="sm"
+            disabled={retrying}
+            onClick={() => void handleRetryVerification()}
+            data-license-retry
+            className="gap-1.5 h-8 text-xs"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${retrying ? 'animate-spin' : ''}`} />
+            <span>
+              {retrying
+                ? (isRTL ? 'جاري التحقق...' : 'Verifying...')
+                : info.status === 'unverified'
+                  ? (isRTL ? 'إعادة التحقق' : 'Retry Verification')
+                  : (isRTL ? 'تحديث الحالة' : 'Re-verify Status')}
+            </span>
+          </Button>
         </div>
       </div>
 

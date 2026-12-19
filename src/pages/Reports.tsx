@@ -1,5 +1,5 @@
 import { displayLocale } from '@/lib/displayLocale';
-import { reconcileDocuments, scopeFinancials } from '@/services/reconciliation';
+import { findDuplicateJournalEntryNumbers, reconcileDocuments, scopeFinancials } from '@/services/reconciliation';
 import { useState, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Download, BarChart3, TrendingUp, Package, Users, Calendar, Wrench } from 'lucide-react';
@@ -49,6 +49,14 @@ export function Reports() {
     ? state.data.branches?.find(b => b.id === activeBranchId)?.[isRTL ? 'nameAr' : 'name'] || activeBranchId
     : isRTL ? 'كل الفروع' : 'All branches';
   const coverage = useMemo(() => reconcileDocuments(branchScopedState, dateFrom, dateTo), [branchScopedState, dateFrom, dateTo]);
+  const duplicateJournalNumbers = useMemo(
+    () => findDuplicateJournalEntryNumbers(branchScopedState.journalEntries || []),
+    [branchScopedState.journalEntries],
+  );
+  const duplicateEntryNumberSet = useMemo(
+    () => new Set(duplicateJournalNumbers.map(d => d.entryNumber)),
+    [duplicateJournalNumbers],
+  );
   const issues = coverage.filter(row => !['matched', 'manual', 'other'].includes(row.status)).length;
   const pending = isRTL ? 'بانتظار التحقق من التكلفة' : 'Cost pending verification';
   const labels = isRTL
@@ -63,6 +71,7 @@ export function Reports() {
     'acc-receivable': 'ذمم العملاء', 'acc-payable': 'ذمم الموردين', 'acc-sales-revenue': 'المبيعات',
     'acc-cogs': 'التكلفة', 'acc-inventory': 'المخزون', 'acc-vat-output': 'ضريبة المبيعات', 'acc-vat-input': 'ضريبة المشتريات',
     'acc-sales-returns': 'المرتجعات', 'acc-operating-expense': 'المصروفات', 'acc-other-income': 'إيرادات أخرى',
+    'duplicate-entry-number': 'رقم قيد مكرر',
     branch: 'الفرع', balance: 'توازن القيد',
   };
   const coverageTable = {
@@ -72,7 +81,9 @@ export function Reports() {
       : ['Status', 'Document', 'Date', 'Journal', 'Total', 'Discount', 'Fees', 'Tax', 'COGS', 'Stock value change', 'Tender', 'AR / AP', 'Differences'],
     rows: coverage.map(r => [labels[r.status], (types[r.type] || r.type) + ' ' + r.ref, r.date, r.journals || '—', r.total, r.discount, r.fees, r.tax,
       r.cost ?? '—', r.inventory ?? '—', r.cash, r.party,
-      isRTL ? r.differences.replace(/acc-[a-z-]+|branch|balance/g, key => accountLabels[key] || key) : r.differences]),
+      isRTL
+        ? r.differences.replace(/duplicate-entry-number|acc-[a-z-]+|branch|balance/g, key => accountLabels[key] || key)
+        : r.differences.replace(/duplicate-entry-number/g, 'Duplicate entry #')]),
   };
 
   const branchSales = branchScopedState.salesInvoices;
@@ -105,6 +116,12 @@ export function Reports() {
     () => generateBalanceSheet(branchScopedState, dateTo),
     [branchScopedState, dateTo],
   );
+  const treasuryIntegrity = balanceSheet.treasuryIntegrity;
+  const hasTreasuryGlMismatch = treasuryIntegrity.hasDiscrepancy;
+  const isAccountingBalanced = Math.abs(round2(balanceSheet.totalAssets - balanceSheet.totalLiabilitiesAndEquity)) === 0;
+  const trialBalanceDebit = round2(trialBalance.reduce((s, r) => s + r.debit, 0));
+  const trialBalanceCredit = round2(trialBalance.reduce((s, r) => s + r.credit, 0));
+  const isTrialBalanceBalanced = Math.abs(round2(trialBalanceDebit - trialBalanceCredit)) === 0;
   const balancePending = useMemo(() => generateIncomeStatement(branchScopedState, undefined, dateTo).costPending, [branchScopedState, dateTo]);
   const vatSummary = useMemo(
     () => generateVatSummary(branchScopedState, dateFrom, dateTo),
@@ -687,24 +704,56 @@ export function Reports() {
 
           <div
             data-testid="coverage-summary"
-            className={`rounded-xl border px-4 py-3 text-sm ${
-              issues
+            className={`rounded-xl border px-4 py-3 text-sm space-y-1 ${
+              issues || hasTreasuryGlMismatch || duplicateJournalNumbers.length > 0
                 ? 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300'
                 : 'border-border bg-surface-container-low text-foreground'
             }`}
           >
-            {scopeLabel} · {coverageSummary}
+            <div>{scopeLabel} · {coverageSummary}</div>
             {issues > 0 && <p>{isRTL ? 'الأرقام الدفترية تقتصر على القيود المسجلة. راجع الفروق قبل الاعتماد.' : 'Ledger totals include recorded entries only. Review differences before approval.'}</p>}
+            {duplicateJournalNumbers.length > 0 && (
+              <p data-testid="duplicate-jv-warning">
+                {isRTL
+                  ? `تحذير: تم اكتشاف ${duplicateJournalNumbers.length} رقم قيد يومية مكرر: ${duplicateJournalNumbers.slice(0, 5).map(d => `${d.entryNumber} (×${d.count})`).join('، ')}`
+                  : `Warning: ${duplicateJournalNumbers.length} duplicate journal voucher number(s) detected: ${duplicateJournalNumbers.slice(0, 5).map(d => `${d.entryNumber} (×${d.count})`).join(', ')}`}
+              </p>
+            )}
+            {hasTreasuryGlMismatch && (
+              <p data-testid="treasury-gl-mismatch-summary">
+                {isRTL
+                  ? `تحذير مطابقة الخزينة والأستاذ العام: يوجد فارق قدره ${formatCurrency(treasuryIntegrity.totalDifference)} بين أرصدة الخزائن (${formatCurrency(treasuryIntegrity.totalTreasuryBalance)}) والأستاذ العام (${formatCurrency(treasuryIntegrity.totalGlCashBalance)}).`
+                  : `Cash/Treasury vs GL mismatch: difference of ${formatCurrency(treasuryIntegrity.totalDifference)} between Treasury (${formatCurrency(treasuryIntegrity.totalTreasuryBalance)}) and GL Cash/Bank (${formatCurrency(treasuryIntegrity.totalGlCashBalance)}).`}
+              </p>
+            )}
             {incomeStatement.costPending && <p>{pending}</p>}
           </div>
           {financialSubTab === 'coverage' && (
-            <div className="overflow-auto max-h-[65vh] rounded-xl border border-border bg-card">
-              <table className="w-full text-start text-xs" data-testid="reconciliation">
-                <thead className="sticky top-0 bg-surface-container-low border-b border-border"><tr>{coverageTable.columns.map(c => <th className="px-2 py-3 text-start font-semibold" key={c}>{c}</th>)}</tr></thead>
-                <tbody>{coverageTable.rows.map((row, i) => <tr className="border-t border-border hover:bg-surface-container-low" key={i}>
-                  {row.map((value, j) => <td dir={typeof value === 'number' ? 'ltr' : undefined} className="px-2 py-3 tabular-nums max-w-44 break-words" key={j}>{value}</td>)}
-                </tr>)}</tbody>
-              </table>
+            <div className="space-y-3">
+              {duplicateJournalNumbers.length > 0 && (
+                <div role="alert" className="rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300 px-4 py-3 text-xs space-y-1">
+                  <p className="font-semibold">
+                    {isRTL ? 'أرقام قيود يومية مكررة تحتاج مراجعة' : 'Duplicate journal voucher numbers require review'}
+                  </p>
+                  <p className="font-mono">
+                    {duplicateJournalNumbers.map(d => `${d.entryNumber} (×${d.count})`).join(' · ')}
+                  </p>
+                </div>
+              )}
+              <div className="overflow-auto max-h-[65vh] rounded-xl border border-border bg-card">
+                <table className="w-full text-start text-xs" data-testid="reconciliation">
+                  <thead className="sticky top-0 bg-surface-container-low border-b border-border"><tr>{coverageTable.columns.map(c => <th className="px-2 py-3 text-start font-semibold" key={c}>{c}</th>)}</tr></thead>
+                  <tbody>{coverageTable.rows.map((row, i) => {
+                    const rowStatus = coverage[i]?.status;
+                    const isProblemRow = rowStatus && !['matched', 'manual', 'other'].includes(rowStatus);
+                    return (
+                      <tr className={`border-t border-border hover:bg-surface-container-low ${isProblemRow ? 'bg-amber-500/5' : ''}`} key={i}>
+                        {row.map((value, j) => <td dir={typeof value === 'number' ? 'ltr' : undefined} className="px-2 py-3 tabular-nums max-w-44 break-words" key={j}>{value}</td>)}
+                      </tr>
+                    );
+                  })}</tbody>
+                </table>
+              </div>
             </div>
           )}
 
@@ -756,10 +805,37 @@ export function Reports() {
             <div className="bg-card rounded-xl border border-border overflow-hidden">
               <div className="p-4 border-b border-border flex items-center justify-between flex-wrap gap-2">
                 <h3 className="text-base font-semibold text-foreground">{isRTL ? 'ميزان المراجعة (خلال الفترة)' : 'Trial Balance'}</h3>
-                <span className="text-xs font-mono text-muted-foreground">
-                  {isRTL ? 'مدين' : 'Dr'}: <bdi dir="ltr" className="bidi-isolate">{formatCurrency(round2(trialBalance.reduce((s, r) => s + r.debit, 0)))}</bdi> | {isRTL ? 'دائن' : 'Cr'}: <bdi dir="ltr" className="bidi-isolate">{formatCurrency(round2(trialBalance.reduce((s, r) => s + r.credit, 0)))}</bdi>
-                </span>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-mono text-muted-foreground">
+                    {isRTL ? 'مدين' : 'Dr'}: <bdi dir="ltr" className="bidi-isolate">{formatCurrency(trialBalanceDebit)}</bdi> | {isRTL ? 'دائن' : 'Cr'}: <bdi dir="ltr" className="bidi-isolate">{formatCurrency(trialBalanceCredit)}</bdi>
+                  </span>
+                  {!isTrialBalanceBalanced && (
+                    <StatusBadge tone="warning" label={isRTL ? 'فارق غير متوازن' : 'Imbalance'} />
+                  )}
+                  {hasTreasuryGlMismatch && (
+                    <StatusBadge tone="warning" label={isRTL ? 'فارق بين الخزينة والأستاذ العام' : 'Treasury vs GL Mismatch'} />
+                  )}
+                </div>
               </div>
+              {hasTreasuryGlMismatch && (
+                <div role="alert" data-testid="trial-balance-treasury-warning" className="mx-4 mt-3 rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300 px-4 py-3 text-xs space-y-1.5">
+                  <p className="font-semibold">
+                    {isRTL
+                      ? 'تحذير: رصيد الخزائن/البنوك الفعلي لا يطابق رصيدها في دفتر الأستاذ العام'
+                      : 'Warning: Actual Treasury account balances do not match GL Cash/Bank balances'}
+                  </p>
+                  <div className="space-y-1">
+                    {treasuryIntegrity.mismatchedAccounts.map(acc => (
+                      <div key={acc.accountId} className="flex flex-wrap items-center justify-between gap-2 font-mono">
+                        <span>{isRTL ? acc.accountNameAr : acc.accountName}</span>
+                        <bdi dir="ltr" className="bidi-isolate">
+                          {isRTL ? 'الخزينة' : 'Treasury'}: {formatCurrency(acc.treasuryBalance)} · {isRTL ? 'الأستاذ العام' : 'GL'}: {formatCurrency(acc.glBalance)} · {isRTL ? 'الفارق' : 'Diff'}: {formatCurrency(acc.difference)}
+                        </bdi>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
               <div className="overflow-x-auto">
                 <table className="w-full text-sm">
                   <thead className="bg-surface-container-low border-b border-border">
@@ -792,22 +868,45 @@ export function Reports() {
               <div className="flex items-center justify-between flex-wrap gap-2">
                 <h3 className="text-base font-semibold text-foreground">{isRTL ? 'الميزانية العمومية / المركز المالي' : 'Balance Sheet'}</h3>
                 <StatusBadge
-                  tone={Math.abs(round2(balanceSheet.totalAssets - balanceSheet.totalLiabilitiesAndEquity)) === 0 ? 'success' : 'warning'}
+                  tone={!balancePending && !issues && !hasTreasuryGlMismatch && isAccountingBalanced ? 'success' : 'warning'}
                   label={
                     balancePending
                       ? pending
-                      : issues
-                        ? coverageSummary
-                        : Math.abs(round2(balanceSheet.totalAssets - balanceSheet.totalLiabilitiesAndEquity)) === 0
-                          ? isRTL
-                            ? 'متوازنة ✓'
-                            : 'Balanced ✓'
-                          : isRTL
-                            ? 'فارق غير متوازن'
-                            : 'Imbalance'
+                      : hasTreasuryGlMismatch
+                        ? isRTL
+                          ? 'فارق بين الخزينة والأستاذ العام'
+                          : 'Treasury vs GL Mismatch'
+                        : issues
+                          ? coverageSummary
+                          : isAccountingBalanced
+                            ? isRTL
+                              ? 'متوازنة ✓'
+                              : 'Balanced ✓'
+                            : isRTL
+                              ? 'فارق غير متوازن'
+                              : 'Imbalance'
                   }
                 />
               </div>
+              {hasTreasuryGlMismatch && (
+                <div role="alert" data-testid="balance-sheet-treasury-warning" className="rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300 px-4 py-3 text-xs space-y-1.5">
+                  <p className="font-semibold">
+                    {isRTL
+                      ? 'تحذير: يوجد فارق بين أرصدة الخزائن/البنوك الفعلية وأرصدة النقدية في الميزانية (الأستاذ العام)'
+                      : 'Warning: Actual Treasury balances differ from GL Cash/Bank balances in the Balance Sheet'}
+                  </p>
+                  <div className="space-y-1">
+                    {treasuryIntegrity.mismatchedAccounts.map(acc => (
+                      <div key={acc.accountId} className="flex flex-wrap items-center justify-between gap-2 font-mono">
+                        <span>{isRTL ? acc.accountNameAr : acc.accountName}</span>
+                        <bdi dir="ltr" className="bidi-isolate">
+                          {isRTL ? 'الخزينة' : 'Treasury'}: {formatCurrency(acc.treasuryBalance)} · {isRTL ? 'الأستاذ العام' : 'GL'}: {formatCurrency(acc.glBalance)} · {isRTL ? 'الفارق' : 'Diff'}: {formatCurrency(acc.difference)}
+                        </bdi>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-sm">
                 <div className="space-y-2 border border-border rounded-xl p-4 bg-surface-container-low">
                   <h4 className="font-semibold text-foreground border-b border-border pb-2">{isRTL ? 'الأصول' : 'Assets'}</h4>
@@ -861,15 +960,28 @@ export function Reports() {
                   className="px-3 py-1.5 border border-border rounded-lg text-xs bg-card text-foreground w-64"
                 />
               </div>
+              {duplicateJournalNumbers.length > 0 && (
+                <div role="alert" className="rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300 px-3.5 py-2.5 text-xs space-y-1">
+                  <p className="font-semibold">
+                    {isRTL ? 'تنبيه: توجد أرقام قيود يومية مكررة في الدفتر' : 'Warning: Duplicate journal voucher numbers found in ledger'}
+                  </p>
+                  <p className="font-mono">
+                    {duplicateJournalNumbers.map(d => `${d.entryNumber} (×${d.count})`).join(' · ')}
+                  </p>
+                </div>
+              )}
               {filteredJournals.length === 0 ? (
                 <StateFeedback state="empty" title={isRTL ? 'لا توجد قيود يومية في الفترة المحددة' : 'No journal entries in period'} />
               ) : (
                 <div className="space-y-3 max-h-[480px] overflow-y-auto">
                   {filteredJournals.map(j => (
-                    <div key={j.id} className="border border-border rounded-xl p-3 text-xs space-y-2">
+                    <div key={j.id} className={`border rounded-xl p-3 text-xs space-y-2 ${duplicateEntryNumberSet.has(j.entryNumber) ? 'border-amber-500/50 bg-amber-500/5' : 'border-border'}`}>
                       <div className="flex items-center justify-between flex-wrap gap-2 border-b border-border pb-1.5">
                         <span className="flex items-center gap-2">
                           <CodeToken className="text-primary">{j.entryNumber}</CodeToken>
+                          {duplicateEntryNumberSet.has(j.entryNumber) && (
+                            <StatusBadge tone="warning" label={isRTL ? 'مكرر' : 'Duplicate'} />
+                          )}
                           <bdi dir="ltr" className="bidi-isolate font-mono text-muted-foreground">{j.date}</bdi>
                         </span>
                         <span className="text-foreground font-medium">{j.description}</span>

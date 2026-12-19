@@ -1,4 +1,4 @@
-import { roundMoney, type PosPaymentMethod, type PosSplitTender } from './posSession';
+import { roundMoney, validateSplitTender, type PosPaymentMethod, type PosSplitTender } from './posSession';
 
 interface SplitTenderPanelProps {
   isRTL: boolean;
@@ -18,24 +18,30 @@ const methodLabels: Record<(typeof collectedMethods)[number], { ar: string; en: 
 
 export function SplitTenderPanel({ isRTL, totalDue, tenders, onChange, formatCurrency }: SplitTenderPanelProps) {
   const setAmount = (method: PosPaymentMethod, rawValue: string) => {
-    const amount = Math.max(0, Number(rawValue) || 0);
+    const parsed = Number(rawValue);
+    const amount = Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
     onChange(tenders.map(tender => tender.method === method ? { ...tender, amount } : tender));
   };
   const due = roundMoney(Math.max(0, totalDue));
-  const paid = roundMoney(tenders.reduce((sum, tender) => tender.method === 'credit' ? sum : sum + tender.amount, 0));
-  const nonCashPaid = roundMoney(tenders.reduce((sum, tender) => (tender.method === 'credit' || tender.method === 'cash') ? sum : sum + tender.amount, 0));
-  const overNonCash = nonCashPaid > due;
-  const cashChange = !overNonCash && paid > due ? roundMoney(paid - due) : 0;
+  const summary = validateSplitTender(tenders, due);
+  const overNonCash = summary.error === 'over-total';
+  const appliedPaid = overNonCash ? roundMoney(Math.min(summary.tendered, due)) : summary.paid;
+  const creditRemainder = roundMoney(Math.max(0, due - appliedPaid));
+  const cashChange = overNonCash ? 0 : summary.change;
 
   return (
     <div
       className="space-y-2.5 rounded-[10px] border border-border bg-surface-container-low p-3"
       data-testid="split-tender-panel"
     >
-      <div className="flex items-center justify-between text-xs text-muted-foreground">
-        <span>{isRTL ? 'دفعة + آجل' : 'Payment + credit remainder'}</span>
-        <bdi dir="ltr" className="font-mono font-medium tabular-nums text-foreground">
-          {formatCurrency(Math.max(0, roundMoney(due - paid)))}
+      <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+        <span>{isRTL ? 'دفع متعدد · المتبقي آجل' : 'Split tender · Credit remainder'}</span>
+        <bdi
+          dir="ltr"
+          data-testid="split-credit-remainder"
+          className={`font-mono font-medium tabular-nums ${creditRemainder > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-foreground'}`}
+        >
+          {formatCurrency(creditRemainder)}
         </bdi>
       </div>
       <div className="grid grid-cols-3 gap-2">
@@ -58,6 +64,14 @@ export function SplitTenderPanel({ isRTL, totalDue, tenders, onChange, formatCur
           );
         })}
       </div>
+      {summary.tendered > 0 && (
+        <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+          <span>{isRTL ? 'إجمالي المُسلَّم' : 'Total tendered'}</span>
+          <bdi dir="ltr" data-testid="split-total-tendered" className="font-mono font-medium tabular-nums text-foreground">
+            {formatCurrency(summary.tendered)}
+          </bdi>
+        </div>
+      )}
       {overNonCash && (
         <p className="text-xs font-medium text-destructive">
           {isRTL ? 'إجمالي الدفعات غير النقدية لا يجوز أن يتجاوز المستحق.' : 'Non-cash tenders cannot exceed the amount due.'}

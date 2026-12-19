@@ -21,7 +21,16 @@ export function scopeFinancials(state: AppState, branch = state.activeBranchId):
   for (const note of state.creditDebitNotes || []) link((note.settlementMode === 'cash' ? 'payment:' : 'adjustment:') + note.id, note.branchId);
   for (const tr of state.transactions) {
     link('payment:' + tr.id, tr.branchId);
-    if (tr.referenceNumber) link('payment:' + tr.referenceNumber, tr.branchId);
+    if (tr.referenceNumber) {
+      link('payment:' + tr.referenceNumber, tr.branchId);
+      link('opening:' + tr.referenceNumber, tr.branchId);
+      link('manual:' + tr.referenceNumber, tr.branchId);
+    }
+  }
+  for (const acc of state.treasuryAccounts || []) {
+    link('opening:open:' + acc.id, acc.branchId);
+    link('opening:OPEN-' + acc.id, acc.branchId);
+    link('manual:OPEN-' + acc.id, acc.branchId);
   }
   return {
     ...state, activeBranchId: branch,
@@ -42,12 +51,40 @@ function add(lines: Balances, id: string, amount: number) {
 const cost = (items: { quantity: number; unitCost?: number }[]) =>
   round2(items.reduce((sum, i) => sum + i.quantity * (i.unitCost ?? 0), 0));
 
+export interface DuplicateJournalNumberGroup {
+  entryNumber: string;
+  count: number;
+  entryIds: string[];
+}
+
+/** Detects duplicate journal entry voucher numbers across distinct journal entries. */
+export function findDuplicateJournalEntryNumbers(
+  entries: ReadonlyArray<Pick<JournalEntry, 'id' | 'entryNumber'>> = [],
+): DuplicateJournalNumberGroup[] {
+  const byNumber = new Map<string, string[]>();
+  for (let i = 0; i < entries.length; i += 1) {
+    const num = (entries[i]?.entryNumber || '').trim();
+    if (!num) continue;
+    const list = byNumber.get(num) || [];
+    list.push(entries[i]?.id || `idx:${i}`);
+    byNumber.set(num, list);
+  }
+  const duplicates: DuplicateJournalNumberGroup[] = [];
+  for (const [entryNumber, entryIds] of byNumber.entries()) {
+    if (entryIds.length > 1) {
+      duplicates.push({ entryNumber, count: entryIds.length, entryIds });
+    }
+  }
+  return duplicates.sort((a, b) => b.count - a.count || a.entryNumber.localeCompare(b.entryNumber));
+}
+
 export function reconcileDocuments(state: AppState, from: string, to: string) {
   const rows: {
     status: Status; ref: string; date: string; type: string; total: number; tax: number; discount: number;
     fees: number; cost: number | null; inventory: number | null; party: number; cash: string; journals: string; differences: string;
   }[] = [];
   const bySource = new Map<string, JournalEntry[]>();
+  const byEntryNumber = new Map<string, JournalEntry[]>();
   const used = new Set<JournalEntry>();
   const movements = new Map(state.transactions.filter(t => t.tenderId && !t.category?.endsWith('reversal')).map(t => [t.tenderId, t]));
   const journals = state.journalEntries || [];
@@ -56,6 +93,12 @@ export function reconcileDocuments(state: AppState, from: string, to: string) {
     const group = bySource.get(key) || [];
     group.push(j);
     bySource.set(key, group);
+    const num = (j.entryNumber || '').trim();
+    if (num) {
+      const numGroup = byEntryNumber.get(num) || [];
+      numGroup.push(j);
+      byEntryNumber.set(num, numGroup);
+    }
   }
 
   function compare(type: string, ref: string, date: string, branch: string | undefined, entries: JournalEntry[],
@@ -63,8 +106,17 @@ export function reconcileDocuments(state: AppState, from: string, to: string) {
     if (!inDateRange(date, from, to)) return;
     const delta = new Map(expected);
     const issues: string[] = [];
+    const seenDupNumbers = new Set<string>();
+    let duplicateNumberIssues = 0;
     for (const j of entries) {
       used.add(j);
+      const num = (j.entryNumber || '').trim();
+      const numPeers = num ? byEntryNumber.get(num) : undefined;
+      if (num && numPeers && numPeers.length > 1 && !seenDupNumbers.has(num)) {
+        seenDupNumbers.add(num);
+        duplicateNumberIssues += 1;
+        issues.push(`duplicate-entry-number ${num} (x${numPeers.length})`);
+      }
       if (j.date !== date) issues.push(j.date);
       if (j.branchId && branch !== j.branchId) issues.push('branch');
       if (j.totalDebit !== j.totalCredit || j.totalDebit !== round2(j.lines.reduce((s, l) => s + l.debit, 0))
@@ -77,7 +129,17 @@ export function reconcileDocuments(state: AppState, from: string, to: string) {
       delta.delete('acc-inventory');
     }
     for (const [account, difference] of delta) if (difference) issues.push(account + ' ' + difference);
-    const status = !entries.length ? 'missing' : entries.length > 1 ? 'duplicate' : pending ? 'pending' : issues.length ? 'different' : 'matched';
+    const hasDuplicateEntryNumber = duplicateNumberIssues > 0;
+    const hasNonDupIssues = issues.length > duplicateNumberIssues;
+    const status: Status = !entries.length
+      ? 'missing'
+      : entries.length > 1 || (hasDuplicateEntryNumber && !hasNonDupIssues)
+        ? 'duplicate'
+        : pending
+          ? 'pending'
+          : issues.length
+            ? 'different'
+            : 'matched';
     rows.push({ status, ref, date, type, total, tax, discount, fees, cost: pending ? null : expected.get('acc-cogs') || 0,
       inventory: pending ? null : expected.get('acc-inventory') || 0, party: expected.get('acc-receivable') || expected.get('acc-payable') || expected.get('acc-refund-credits-payable') || 0,
       cash: tenders.map(t => (t.accountName || t.accountId) + ' ' + t.amount).join(', '),
@@ -189,9 +251,19 @@ export function reconcileDocuments(state: AppState, from: string, to: string) {
   }
   for (const j of journals) {
     if (used.has(j) || !inDateRange(j.date, from, to)) continue;
-    const status = j.sourceType === 'manual' ? 'manual' : ['sale', 'purchase', 'return'].includes(j.sourceType) || j.tenderIds ? 'unlinked' : 'other';
+    const num = (j.entryNumber || '').trim();
+    const numPeers = num ? byEntryNumber.get(num) : undefined;
+    const isDuplicateNumber = Boolean(num && numPeers && numPeers.length > 1);
+    const status: Status = isDuplicateNumber
+      ? 'duplicate'
+      : j.sourceType === 'manual'
+        ? 'manual'
+        : ['sale', 'purchase', 'return'].includes(j.sourceType) || j.tenderIds
+          ? 'unlinked'
+          : 'other';
+    const differences = isDuplicateNumber ? `duplicate-entry-number ${num} (x${numPeers!.length})` : '';
     rows.push({ status, ref: j.sourceId, type: j.sourceType, date: j.date, journals: j.entryNumber,
-      total: j.totalDebit, tax: 0, discount: 0, fees: 0, cost: 0, inventory: 0, party: 0, cash: '', differences: '' });
+      total: j.totalDebit, tax: 0, discount: 0, fees: 0, cost: 0, inventory: 0, party: 0, cash: '', differences });
   }
   return rows;
 }

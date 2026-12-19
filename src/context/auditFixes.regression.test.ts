@@ -1,19 +1,28 @@
 import { describe, expect, it } from 'vitest';
 import { appReducer, cashAvailableForSale, purchaseLandedUnitCosts } from '@/context/AppContext';
-import { getDefaultState } from '@/db';
+import { getDefaultState, migrate } from '@/db';
 import { round2 } from '@/lib/money';
 import { buildCustomerStatement } from '@/services/customerStatement';
 import { clearTransactionsOnly } from '@/services/databaseMaintenance';
 import {
+  checkTreasuryGlIntegrity,
   generateBalanceSheet,
   generateIncomeStatement,
   generateTrialBalance,
   generateVatSummary,
 } from '@/services/financials';
+import { formatDisplayReference } from '@/services/idAndNumbering';
 import { getTechnicianLedger } from '@/services/maintenance';
 import { buildSupplierStatement } from '@/services/supplierStatement';
 import { computeInvoiceTax } from '@/services/tax';
-import { getInvoiceEffectiveRemaining, getTreasurySignedDelta } from '@/services/treasuryControls';
+import {
+  backfillTreasuryOpeningJournals,
+  createTreasuryAccountWithOpeningBalance,
+  getInvoiceEffectiveRemaining,
+  getTreasurySignedDelta,
+  nextVoucherReference,
+  postEquityVoucher,
+} from '@/services/treasuryControls';
 import { MAIN_WAREHOUSE_ID, approveStockCount, createStockCount, postStockCount } from '@/services/warehouse';
 import type {
   AppState,
@@ -629,5 +638,155 @@ describe('Audit Regression Suite (P0/P1/P2)', () => {
     expect(cleared.treasuryAccounts[0].balance).toBe(1100);
     expect(cleared.transactions.some(t => t.type === 'opening_balance' && t.amount === 1100)).toBe(true);
     expect((cleared.journalEntries || []).some(j => j.sourceType === 'opening')).toBe(true);
+  });
+
+  it('F6 (Audit Exact Case): reflects missing 200,000 Main Safe opening balance in Balance Sheet & Trial Balance while preserving CIB Bank 50,000 and flagging real mismatches', () => {
+    const base = getDefaultState();
+    base.treasuryAccounts = [
+      {
+        id: 'acc-1', name: 'Main Safe', nameAr: 'الخزينة الرئيسية', type: 'safe',
+        balance: 227860.58, isActive: true, createdAt: '2026-01-05T08:00:00.000Z',
+      },
+    ];
+    // Recorded post-opening cash activity of +27,860.58 with matching journal entry
+    base.transactions = [{
+      id: 'tr-sales-net', accountId: 'acc-1', accountName: 'Main Safe', type: 'income',
+      amount: 27860.58, description: 'Sale INV-00001', referenceNumber: 'INV-00001',
+      category: 'Sales', date: '2026-06-10', createdAt: '2026-06-10T10:00:00.000Z', createdBy: 'Owner',
+    }];
+    base.journalEntries = [{
+      id: 'jv-sale-1', entryNumber: 'JV-00001', sourceType: 'sale', sourceId: 'sale-1',
+      date: '2026-06-10', description: 'Sale INV-00001', totalDebit: 27860.58, totalCredit: 27860.58,
+      createdAt: '2026-06-10T10:00:00.000Z', createdBy: 'Owner',
+      lines: [
+        { accountId: 'acc-1', accountName: 'Main Safe', accountNameAr: 'الخزينة الرئيسية', debit: 27860.58, credit: 0 },
+        { accountId: 'acc-sales-revenue', accountName: 'Sales Revenue', accountNameAr: 'إيرادات المبيعات', debit: 0, credit: 27860.58 },
+      ],
+    }];
+
+    // Newly created CIB Bank with 50,000 opening balance
+    const withCib = createTreasuryAccountWithOpeningBalance(base, {
+      id: 'acc-cib', name: 'CIB Bank', nameAr: 'بنك CIB', type: 'bank', balance: 50000,
+      isActive: true, createdAt: '2026-06-12T08:00:00.000Z',
+    }, 'Owner');
+
+    // migrate() stays non-mutating on journalEntries
+    const migrated = migrate(withCib);
+    expect(migrated.journalEntries).toHaveLength(withCib.journalEntries!.length);
+
+    // Trial Balance & Balance Sheet include the clean 200,000 Main Safe opening balance without double-posting CIB Bank
+    const bs = generateBalanceSheet(migrated, '2026-12-31');
+    const tb = generateTrialBalance(migrated, '2026-01-01', '2026-12-31');
+    expect(bs.treasuryIntegrity.hasDiscrepancy).toBe(false);
+    expect(bs.treasuryIntegrity.totalTreasuryBalance).toBe(277860.58);
+    expect(bs.treasuryIntegrity.totalGlCashBalance).toBe(277860.58);
+    expect(bs.totalAssets).toBe(277860.58);
+    expect(bs.totalLiabilitiesAndEquity).toBe(277860.58);
+    expect(tb.find(r => r.accountName === 'Main Safe')?.netBalance).toBe(227860.58);
+    expect(tb.find(r => r.accountName === 'CIB Bank')?.netBalance).toBe(50000);
+    expect(tb.find(r => r.accountName === 'Opening Balance Equity')?.credit).toBe(250000);
+
+    // Explicit backfill helper materializes the opening journal idempotently with identical statement totals
+    const backfilled = backfillTreasuryOpeningJournals(migrated);
+    expect(backfillTreasuryOpeningJournals(backfilled).journalEntries).toEqual(backfilled.journalEntries);
+    const bsAfterBackfill = generateBalanceSheet(backfilled, '2026-12-31');
+    expect(bsAfterBackfill.totalAssets).toBe(277860.58);
+    expect(bsAfterBackfill.treasuryIntegrity.hasDiscrepancy).toBe(false);
+
+    // Real mismatch (unjournaled +1,000 cash receipt in Treasury) MUST trigger Treasury vs GL mismatch warning
+    const mismatched = structuredClone(migrated);
+    mismatched.treasuryAccounts[0].balance = round2(mismatched.treasuryAccounts[0].balance + 1000);
+    mismatched.transactions.push({
+      id: 'tr-missing-jv', accountId: 'acc-1', accountName: 'Main Safe', type: 'income',
+      amount: 1000, description: 'Unjournaled receipt', referenceNumber: 'RV-UNJ',
+      category: 'Other Income', date: '2026-06-15', createdAt: '2026-06-15T10:00:00.000Z', createdBy: 'Owner',
+    });
+    const mismatchIntegrity = checkTreasuryGlIntegrity(mismatched, '2026-12-31');
+    expect(mismatchIntegrity.hasDiscrepancy).toBe(true);
+    expect(mismatchIntegrity.mismatchedAccounts.some(a => a.accountId === 'acc-1')).toBe(true);
+  });
+
+  it('F1b: generates readable sequential PAY/ADV/OPEN/CAP references (never raw UUIDs) and formats legacy UUID refs cleanly', () => {
+    let state = makeContext({ employees: [makeEmployee('emp-1'), makeEmployee('emp-2')] });
+    const safeId = state.data.treasuryAccounts[0].id;
+
+    // 1. Opening balance voucher via createTreasuryAccountWithOpeningBalance -> OPEN-00001, OPEN-00002
+    state = {
+      ...state,
+      data: createTreasuryAccountWithOpeningBalance(state.data, {
+        id: 'acc-uuid-11111111-2222-3333-4444-555555555555',
+        name: 'Bank A', nameAr: 'بنك أ', type: 'bank', balance: 500, isActive: true, createdAt: TS,
+      }, 'Owner'),
+    };
+    expect(state.data.transactions.at(-1)?.referenceNumber).toBe('OPEN-00001');
+
+    state = appReducer(state, {
+      type: 'ADD_TREASURY_ACCOUNT',
+      payload: {
+        id: 'acc-uuid-22222222-3333-4444-5555-666666666666',
+        name: 'Bank B', nameAr: 'بنك ب', type: 'bank', balance: 300, isActive: true, createdAt: TS,
+      },
+    });
+    expect(state.data.transactions.at(-1)?.referenceNumber).toBe('OPEN-00002');
+
+    // 2. Owner capital & drawing -> CAP-00001, DRW-00001 (ignoring legacy UUID refs)
+    state.data.transactions.push({
+      id: 'tr-legacy-cap', accountId: safeId, accountName: 'Main Safe', type: 'opening_balance',
+      amount: 100, description: 'Legacy Cap', referenceNumber: 'CAP-61ea6b8e-6584-4630-a160-f0370cc693fd',
+      category: 'Owner Capital', date: '2026-06-01', createdAt: TS, createdBy: 'Owner',
+    });
+    const capRes = postEquityVoucher(state.data, {
+      kind: 'owner_capital', accountId: safeId, amount: 1000, description: 'Fresh capital', createdBy: 'Owner', date: '2026-06-15',
+    });
+    expect(capRes.transaction.referenceNumber).toBe('CAP-00001');
+    state = { ...state, data: capRes.updatedState };
+
+    // 3. Employee advances -> ADV-00001, ADV-00002, and deleting ADV-00002 does NOT touch ADV-00001
+    const adv1: EmployeeAdvance = {
+      id: 'adv-91b3e01f-6584-4630-a160-f0370cc693fd', employeeId: 'emp-1', employeeName: 'emp-1',
+      date: '2026-06-10', amount: 200, reason: 'First', repaidAmount: 0, status: 'pending', notes: '', createdAt: TS,
+    };
+    const adv2: EmployeeAdvance = {
+      id: 'adv-82c4f12e-6584-4630-a160-f0370cc693fd', employeeId: 'emp-1', employeeName: 'emp-1',
+      date: '2026-06-11', amount: 150, reason: 'Second', repaidAmount: 0, status: 'pending', notes: '', createdAt: TS,
+    };
+    state = appReducer(state, { type: 'ADD_EMPLOYEE_ADVANCE', payload: adv1 });
+    expect(state.data.transactions.at(-1)?.referenceNumber).toBe('ADV-00001');
+    state = appReducer(state, { type: 'ADD_EMPLOYEE_ADVANCE', payload: adv2 });
+    expect(state.data.transactions.at(-1)?.referenceNumber).toBe('ADV-00002');
+    // Repaying adv1 preserves ADV-00001
+    state = appReducer(state, { type: 'UPDATE_EMPLOYEE_ADVANCE', payload: { ...adv1, repaidAmount: 200, status: 'repaid' } });
+    expect(state.data.transactions.filter(t => t.category === 'Advances' && t.referenceNumber === 'ADV-00001')).toHaveLength(2);
+    // Deleting adv2 removes ONLY ADV-00002
+    state = appReducer(state, { type: 'DELETE_EMPLOYEE_ADVANCE', payload: adv2.id });
+    expect(state.data.transactions.some(t => t.referenceNumber === 'ADV-00002')).toBe(false);
+    expect(state.data.transactions.filter(t => t.referenceNumber === 'ADV-00001')).toHaveLength(2);
+
+    // 4. Payroll payment -> PAY-00001, PAY-00002
+    const p1: PayrollRecord = {
+      id: 'pay-b13886d4-6584-4630-a160-f0370cc693fd', employeeId: 'emp-1', employeeName: 'emp-1',
+      month: 'June', year: 2026, baseSalary: 500, commission: 0, bonus: 0, deductions: 0,
+      socialInsurance: 0, advanceDeduction: 0, netSalary: 500, status: 'draft', createdAt: TS,
+    };
+    const p2: PayrollRecord = {
+      id: 'pay-c24997e5-6584-4630-a160-f0370cc693fd', employeeId: 'emp-2', employeeName: 'emp-2',
+      month: 'June', year: 2026, baseSalary: 400, commission: 0, bonus: 0, deductions: 0,
+      socialInsurance: 0, advanceDeduction: 0, netSalary: 400, status: 'draft', createdAt: TS,
+    };
+    state = appReducer(state, { type: 'ADD_PAYROLL', payload: p1 });
+    state = appReducer(state, { type: 'UPDATE_PAYROLL', payload: { ...p1, status: 'paid' } });
+    expect(state.data.transactions.at(-1)?.referenceNumber).toBe('PAY-00001');
+    state = appReducer(state, { type: 'ADD_PAYROLL', payload: p2 });
+    state = appReducer(state, { type: 'UPDATE_PAYROLL', payload: { ...p2, status: 'paid' } });
+    expect(state.data.transactions.at(-1)?.referenceNumber).toBe('PAY-00002');
+    expect(nextVoucherReference(state.data, 'PAY')).toBe('PAY-00003');
+
+    // 5. Legacy UUID reference display formatting
+    expect(formatDisplayReference('pay-b13886d4-6584-4630-a160-f0370cc693fd')).toBe('PAY-B13886');
+    expect(formatDisplayReference('adv-91b3e01f-6584-4630-a160-f0370cc693fd')).toBe('ADV-91B3E0');
+    expect(formatDisplayReference('OPEN-acc-a1b2c3d4-6584-4630-a160-f0370cc693fd')).toBe('OPEN-A1B2C3');
+    expect(formatDisplayReference('CAP-61ea6b8e-6584-4630-a160-f0370cc693fd')).toBe('CAP-61EA6B');
+    expect(formatDisplayReference('PAY-00001')).toBe('PAY-00001');
+    expect(formatDisplayReference('INV-00006')).toBe('INV-00006');
   });
 });

@@ -345,9 +345,47 @@ async function callLicenseEdgeFunction(payload: Record<string, unknown>): Promis
   if (!isSupabaseConfigured()) return null;
   try {
     const { supabase } = await import('@/services/supabase');
-    const { data, error } = await supabase.functions.invoke('license-manager', {
+    const getFreshHeaders = async (forceRefresh = false): Promise<Record<string, string> | undefined> => {
+      try {
+        if (!forceRefresh && typeof supabase.auth?.getSession === 'function') {
+          const { data } = await supabase.auth.getSession();
+          const session = data?.session;
+          const nowSec = Math.floor(Date.now() / 1000);
+          if (session?.access_token && (!session.expires_at || session.expires_at > nowSec + 60)) {
+            return { Authorization: `Bearer ${session.access_token}` };
+          }
+        }
+        if (typeof supabase.auth?.refreshSession === 'function') {
+          const { data } = await supabase.auth.refreshSession();
+          if (data?.session?.access_token) {
+            return { Authorization: `Bearer ${data.session.access_token}` };
+          }
+        }
+      } catch {
+        /* ignore auth refresh failure */
+      }
+      return undefined;
+    };
+
+    const headers = await getFreshHeaders(false);
+    let res = await supabase.functions.invoke('license-manager', {
       body: payload,
+      ...(headers ? { headers } : {}),
     });
+
+    const errStatus = (res.error as { context?: Response; status?: number } | null)?.context?.status
+      ?? (res.error as { status?: number } | null)?.status;
+    if (res.error && (errStatus === 401 || errStatus === 403)) {
+      const refreshedHeaders = await getFreshHeaders(true);
+      if (refreshedHeaders) {
+        res = await supabase.functions.invoke('license-manager', {
+          body: payload,
+          headers: refreshedHeaders,
+        });
+      }
+    }
+
+    const { data, error } = res;
     if (error) {
       const ctx = (error as { context?: Response })?.context;
       if (ctx && typeof ctx.json === 'function') {

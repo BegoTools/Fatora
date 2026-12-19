@@ -3,9 +3,25 @@ import { toast } from 'sonner';
 import type { RealtimeChannel } from '@supabase/supabase-js';
 import type { AppState, InvoiceDesign, ModuleId, SaleInvoice } from '@/types';
 import { getDefaultState, loadStateAsync, migrate } from '@/db';
-import { getSyncStatus, getActiveTeamId, getKnownRemoteVersion, getStoreSession, hasSyncConflict, noteRemoteVersion, pullLatestFromCloud, saveCheckout, saveInvoiceDesignWrite, type CheckoutWrite } from '@/db/fileStore';
+import {
+  broadcastRemoteRecheckRequest,
+  broadcastStatusRequest,
+  getSyncStatus,
+  getActiveTeamId,
+  getKnownRemoteVersion,
+  getStoreSession,
+  hasSyncConflict,
+  noteRemoteVersion,
+  notifyOwnerOfSyncConflict,
+  pullLatestFromCloud,
+  refreshCleanConflictFromCloud,
+  saveCheckout,
+  saveInvoiceDesignWrite,
+  type CheckoutWrite,
+  type PeerSyncConflictAlert,
+} from '@/db/fileStore';
 import { validateAndSanitizeInvoiceDesign } from '@/components/invoice/invoiceDesignSchema';
-import { registerConflictReplayHandler } from '@/services/saleReplay';
+import { registerConflictReplayHandler, registerExpenseReplayHandler } from '@/services/saleReplay';
 import { runDailyBackupIfNeeded } from '@/db/backup';
 import { useAuth } from '@/context/AuthContext';
 import { appReducer, type Action, type AppContextState } from './appReducer';
@@ -30,7 +46,7 @@ export interface SaveInvoiceDesignResult {
 
 interface AppContextValue {
   state: AppContextState;
-  dispatch: React.Dispatch<Action>;
+  dispatch: (action: Action) => boolean;
   getLatestData: () => AppState;
   checkout: (invoice: SaleInvoice, postApproved?: boolean) => Promise<CheckoutWrite | null>;
   saveInvoiceDesign: (design: InvoiceDesign) => Promise<SaveInvoiceDesignResult>;
@@ -43,6 +59,9 @@ interface AppContextValue {
   setReadOnly: (v: boolean) => void;
   mandatoryUpdateLock: boolean;
   setMandatoryUpdateLock: (v: boolean) => void;
+  peerSyncAlerts: PeerSyncConflictAlert[];
+  requestPeerRecheck: (deviceId?: string) => void;
+  dismissPeerSyncAlert: (deviceId: string) => void;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -69,6 +88,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [bootAttempt, setBootAttempt] = useState(0);
   const [readOnly, setReadOnly] = useState(false);
   const [mandatoryUpdateLock, setMandatoryUpdateLock] = useState(false);
+  const [peerSyncAlerts, setPeerSyncAlerts] = useState<PeerSyncConflictAlert[]>([]);
   const loadGenerationRef = useRef(0);
 
   // Evaluate each command once against the latest accepted state, including
@@ -97,16 +117,55 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, [authenticatedUser?.id, authenticatedUser?.teamId]);
 
-  const allowed = useCallback((action: Action) => {
-    const access = policy.current;
-    if (checkoutLock.current || !access.active || !access.authenticatedUser) return null;
-    if (!mayDispatchDocument(action, access.can, access.authenticatedUser, latest.current.data)) return null;
-    if ((access.mandatoryUpdateLock || access.readOnly) && !READ_ONLY_ALLOWED_ACTIONS.has(action.type)) {
-      toast.warning(i18n.language === 'ar' ? 'وضع القراءة فقط. راجع حالة الترخيص والتحديثات.' : 'Read-only mode. Check licensing and updates.');
-      return null;
+  const emitReadOnlyBlockedToast = useCallback((isMandatoryUpdate: boolean) => {
+    const ar = i18n.language === 'ar';
+    if (isMandatoryUpdate) {
+      toast.error(
+        ar
+          ? 'لم يتم حفظ التغييرات: يلزم تثبيت التحديث الإجباري أولاً (وضع القراءة فقط).'
+          : 'Changes were not saved: a mandatory update is required (read-only mode).',
+        { id: 'read-only-write-blocked', duration: 6500 },
+      );
+      return;
     }
-    return access.authenticatedUser;
+    toast.error(
+      ar
+        ? 'لم يتم حفظ التغييرات: يلزم التحقق من الترخيص (وضع القراءة فقط).'
+        : 'Changes were not saved: license verification is required (read-only mode).',
+      {
+        id: 'read-only-write-blocked',
+        duration: 6500,
+        action: {
+          label: ar ? 'إعادة التحقق' : 'Retry Verification',
+          onClick: () => {
+            window.dispatchEvent(new CustomEvent('license-retry-verification'));
+          },
+        },
+      },
+    );
   }, []);
+
+  const checkAllowed = useCallback((action: Action):
+    | { ok: true; actor: NonNullable<typeof authenticatedUser> }
+    | { ok: false; reason: 'inactive' | 'permission_denied' | 'read_only' | 'mandatory_update' } => {
+    const access = policy.current;
+    if (checkoutLock.current || !access.active || !access.authenticatedUser) {
+      return { ok: false, reason: 'inactive' };
+    }
+    if (!mayDispatchDocument(action, access.can, access.authenticatedUser, latest.current.data)) {
+      return { ok: false, reason: 'permission_denied' };
+    }
+    if ((access.mandatoryUpdateLock || access.readOnly) && !READ_ONLY_ALLOWED_ACTIONS.has(action.type)) {
+      emitReadOnlyBlockedToast(access.mandatoryUpdateLock);
+      return { ok: false, reason: access.mandatoryUpdateLock ? 'mandatory_update' : 'read_only' };
+    }
+    return { ok: true, actor: access.authenticatedUser };
+  }, [emitReadOnlyBlockedToast]);
+
+  const allowed = useCallback((action: Action) => {
+    const res = checkAllowed(action);
+    return res.ok ? res.actor : null;
+  }, [checkAllowed]);
 
   const hydrateState = useCallback((nextData: AppState) => {
     const current = latest.current;
@@ -120,15 +179,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (checkoutLock.current || !access.active || !access.authenticatedUser || !access.authenticatedUser.isActive) return false;
     if (reason === 'maintenance' || reason === 'backup_restore') {
       if (access.authenticatedUser.role !== 'owner') return false;
-      if (access.mandatoryUpdateLock || access.readOnly) return false;
+      if (access.mandatoryUpdateLock || access.readOnly) {
+        emitReadOnlyBlockedToast(access.mandatoryUpdateLock);
+        return false;
+      }
     } else if (reason === 'sync_hydrate') {
       if (access.authenticatedUser.role !== 'owner' && !(access.can('settings', 'view') && access.can('settings', 'edit'))) {
         return false;
       }
     }
-    hydrateState(migrate(nextData));
+    const migrated = migrate(nextData);
+    hydrateState(migrated);
+    if (reason === 'backup_restore' || reason === 'maintenance') {
+      window.dispatchEvent(new CustomEvent('backup-restored', { detail: { state: migrated, reason } }));
+    }
     return true;
-  }, [hydrateState]);
+  }, [emitReadOnlyBlockedToast, hydrateState]);
 
   const journalFailure = () => toast.error(i18n.language === 'ar'
     ? 'تعذّر إنشاء القيد المحاسبي. أُلغيت العملية بالكامل. راجع الحسابات والمبالغ والتكرار.'
@@ -211,16 +277,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [allowed]);
 
-  const apply = useCallback((action: Action): AppState | null => {
-    const actor = allowed(action);
-    if (!actor) return null;
+  const applyWithOutcome = useCallback((action: Action): { data: AppState | null; reason?: 'inactive' | 'permission_denied' | 'read_only' | 'mandatory_update' | 'rejected' } => {
+    const gate = checkAllowed(action);
+    if (!gate.ok) return { data: null, reason: gate.reason };
     const current = latest.current;
-    const next = commitAction(current, action, actor, journalFailure);
-    if (next === current) return null;
+    const next = commitAction(current, action, gate.actor, journalFailure);
+    if (next === current) return { data: null, reason: 'rejected' };
     latest.current = next;
     setState(next);
-    return next.data;
-  }, [allowed]);
+    return { data: next.data };
+  }, [checkAllowed]);
+
+  const apply = useCallback((action: Action): AppState | null => applyWithOutcome(action).data, [applyWithOutcome]);
 
   const saveInvoiceDesign = useCallback(async (rawDesign: InvoiceDesign): Promise<SaveInvoiceDesignResult> => {
     const validation = validateAndSanitizeInvoiceDesign(rawDesign);
@@ -263,14 +331,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [allowed]);
 
-  const dispatch = useCallback((action: Action) => { apply(action); }, [apply]);
+  const dispatch = useCallback((action: Action): boolean => Boolean(apply(action)), [apply]);
   const tryCommit = useCallback((action: Action) => {
-    const data = apply(action);
-    if (!data) toast.error(i18n.language === 'ar'
-      ? 'لم تُسجّل العملية. راجع الصلاحيات والمخزون والأرصدة ثم أعد المحاولة.'
-      : 'Operation declined. Check permissions, stock and balances before retrying.');
-    return data;
-  }, [apply]);
+    const res = applyWithOutcome(action);
+    if (!res.data && res.reason !== 'read_only' && res.reason !== 'mandatory_update') {
+      toast.error(i18n.language === 'ar'
+        ? 'لم تُسجّل العملية. راجع الصلاحيات والمخزون والأرصدة ثم أعد المحاولة.'
+        : 'Operation declined. Check permissions, stock and balances before retrying.');
+    }
+    return res.data;
+  }, [applyWithOutcome]);
 
   // تحميل الحالة من قاعدة البيانات المحلية/السحابية مع حراسة الهوية والمهلة
   useEffect(() => {
@@ -323,6 +393,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       return current.data;
     });
+    registerExpenseReplayHandler((cloudState, unsyncedExpenses) => {
+      let current: AppContextState = {
+        data: migrate(cloudState),
+        ui: { currentModule: 'expenses', sidebarOpen: true, isLoading: false, toast: null },
+      };
+      const sorted = [...unsyncedExpenses].sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
+      for (const expense of sorted) {
+        const next = appReducer(current, { type: 'ADD_TRANSACTION', payload: expense });
+        if (next === current) throw new Error('A local expense could not be replayed. No changes were merged.');
+        current = next;
+      }
+      return current.data;
+    });
   }, []);
 
   useEffect(() => {
@@ -346,17 +429,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             if (typeof nextRow.version === 'number' && knownVersion !== null && nextRow.version <= knownVersion) {
               return;
             }
-            if (hasSyncConflict()) {
-              return;
-            }
-            // Treat realtime as an invalidation. The queued scoped pull
-            // checks pending writes and versions before replacing local data.
+            // Treat realtime as an invalidation. The queued scoped pull checks
+            // pending writes and auto-heals stale conflicts with zero local edits.
             if (!cleanup) void pullLatestFromCloud(teamId);
           },
         ).subscribe();
 
       // Also listen on lightweight broadcast channel so non-admin roles (restricted from raw postgres_changes)
-      // immediately pull scoped updates via get_scoped_team_data().
+      // immediately pull scoped updates via get_scoped_team_data(), and so owners see peer device conflict alerts.
+      const isTeamAdmin = authenticatedUser.role === 'owner' || authenticatedUser.role === 'admin';
       syncBroadcastChannel = supabase
         .channel(`team_sync_${teamId}`)
         .on('broadcast', { event: 'state_updated' }, (payload) => {
@@ -365,14 +446,66 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           noteRemoteVersion(teamId, remoteVer);
           const knownVer = getKnownRemoteVersion();
           if (remoteVer !== null && knownVer !== null && remoteVer <= knownVer) return;
-          if (hasSyncConflict()) return;
+          // Even if locally flagged conflicted, pullLatestFromCloud will auto-heal if zero unsynced local work exists.
           void pullLatestFromCloud(teamId);
         })
+        .on('broadcast', { event: 'device_conflict_reported' }, (payload) => {
+          if (cleanup || !isTeamAdmin) return;
+          const p = (payload.payload || {}) as Record<string, unknown>;
+          if (p.team_id && p.team_id !== teamId) return;
+          const deviceId = typeof p.device_id === 'string' && p.device_id ? p.device_id : 'unknown-device';
+          const alert: PeerSyncConflictAlert = {
+            teamId,
+            deviceId,
+            userId: typeof p.user_id === 'string' ? p.user_id : undefined,
+            userName: typeof p.user_name === 'string' ? p.user_name : undefined,
+            role: typeof p.role === 'string' ? p.role : undefined,
+            localVersion: typeof p.local_version === 'number' ? p.local_version : null,
+            remoteVersion: typeof p.remote_version === 'number' ? p.remote_version : null,
+            pendingOps: typeof p.pending_ops === 'number' ? p.pending_ops : 0,
+            hasUnsyncedWork: typeof p.has_unsynced_work === 'boolean' ? p.has_unsynced_work : undefined,
+            reportedAt: typeof p.reported_at === 'string' ? p.reported_at : new Date().toISOString(),
+          };
+          setPeerSyncAlerts(prev => {
+            const others = prev.filter(item => item.deviceId !== deviceId);
+            return [alert, ...others];
+          });
+        })
+        .on('broadcast', { event: 'device_conflict_cleared' }, (payload) => {
+          if (cleanup || !isTeamAdmin) return;
+          const p = (payload.payload || {}) as Record<string, unknown>;
+          const deviceId = typeof p.device_id === 'string' ? p.device_id : null;
+          if (!deviceId) return;
+          setPeerSyncAlerts(prev => prev.filter(item => item.deviceId !== deviceId));
+        })
+        .on('broadcast', { event: 'device_status_request' }, () => {
+          if (cleanup) return;
+          if (hasSyncConflict()) {
+            void notifyOwnerOfSyncConflict();
+          }
+        })
+        .on('broadcast', { event: 'device_recheck_request' }, (payload) => {
+          if (cleanup) return;
+          const p = (payload.payload || {}) as Record<string, unknown>;
+          if (p.team_id && p.team_id !== teamId) return;
+          if (hasSyncConflict()) {
+            void refreshCleanConflictFromCloud();
+          } else {
+            void pullLatestFromCloud(teamId);
+          }
+        })
         .subscribe();
+
+      if (isTeamAdmin) {
+        window.setTimeout(() => {
+          if (!cleanup) broadcastStatusRequest(teamId);
+        }, 1200);
+      }
     });
 
     return () => {
       cleanup = true;
+      setPeerSyncAlerts([]);
       if (channel || syncBroadcastChannel) {
         import('@/services/supabase').then(({ supabase }) => {
           if (channel) supabase.removeChannel(channel);
@@ -380,7 +513,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         });
       }
     };
-  }, [bootStatus, authenticatedUser?.teamId]);
+  }, [bootStatus, authenticatedUser?.teamId, authenticatedUser?.role]);
 
   // استقبال تحديثات السحابة الفورية (بعد السحب اليدوي أو عند العودة للنافذة أو حل التعارض)
   useEffect(() => {
@@ -471,6 +604,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     toast.dismiss();
   }, []);
 
+  const requestPeerRecheck = useCallback((deviceId?: string) => {
+    const teamId = authenticatedUser?.teamId;
+    if (!teamId) return;
+    broadcastRemoteRecheckRequest(teamId, deviceId);
+    toast.info(i18n.language === 'ar'
+      ? 'تم إرسال طلب إعادة فحص المزامنة إلى الجهاز.'
+      : 'Sync recheck request sent to the terminal.');
+  }, [authenticatedUser?.teamId]);
+
+  const dismissPeerSyncAlert = useCallback((deviceId: string) => {
+    setPeerSyncAlerts(prev => prev.filter(item => item.deviceId !== deviceId));
+  }, []);
+
   const value: AppContextValue = {
     state,
     dispatch,
@@ -486,6 +632,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setReadOnly,
     mandatoryUpdateLock,
     setMandatoryUpdateLock,
+    peerSyncAlerts,
+    requestPeerRecheck,
+    dismissPeerSyncAlert,
   };
 
   if (bootStatus === 'loading') {

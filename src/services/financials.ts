@@ -10,9 +10,10 @@ import { getDocumentDate } from './reporting';
 //   قائمة الدخل (Income Statement / P&L)، والمركز المالي (Balance Sheet).
 // ============================================================
 
-import type { AppState, FixedAsset, SaleInvoice, SaleItem, Transaction } from '@/types';
+import type { AppState, FixedAsset, SaleInvoice, SaleItem, Transaction, TreasuryAccount } from '@/types';
 import { round2 } from '@/lib/money';
 import { computeInvoiceTax } from '@/services/tax';
+import { deriveUnjournaledTreasuryOpenings, getTreasurySignedDelta } from '@/services/treasuryControls';
 
 export interface ExchangePreviewTotals {
   returnedSubtotal: number;
@@ -108,6 +109,25 @@ export interface PartnerDrawing {
   createdAt: string;
 }
 
+export interface TreasuryGlAccountComparison {
+  accountId: string;
+  accountName: string;
+  accountNameAr: string;
+  accountType: TreasuryAccount['type'];
+  treasuryBalance: number;
+  glBalance: number;
+  difference: number;
+}
+
+export interface TreasuryGlIntegrityReport {
+  hasDiscrepancy: boolean;
+  totalTreasuryBalance: number;
+  totalGlCashBalance: number;
+  totalDifference: number;
+  accounts: TreasuryGlAccountComparison[];
+  mismatchedAccounts: TreasuryGlAccountComparison[];
+}
+
 export interface BalanceSheetReport {
   asOfDate: string;
   assets: TrialBalanceRow[];
@@ -118,6 +138,7 @@ export interface BalanceSheetReport {
   totalEquity: number;
   netIncome: number;
   totalLiabilitiesAndEquity: number;
+  treasuryIntegrity: TreasuryGlIntegrityReport;
 }
 
 export interface VatSummaryReport {
@@ -493,22 +514,48 @@ export function generateTrialBalance(state: AppState, startDate?: string, endDat
       return 'asset';
     };
 
+    const treasuryById = new Map((state.treasuryAccounts || []).map(a => [a.id, a]));
+    const applyLine = (
+      accountId: string,
+      accountName: string,
+      accountNameAr: string | undefined,
+      debit: number,
+      credit: number,
+    ) => {
+      const treasuryAcc = treasuryById.get(accountId);
+      const existing = byAccount.get(accountId) ?? {
+        accountName: accountName || treasuryAcc?.name || accountId,
+        accountNameAr: accountNameAr || treasuryAcc?.nameAr || accountName || accountId,
+        accountType: inferType(accountId, accountName),
+        debit: 0,
+        credit: 0,
+        netBalance: 0,
+      };
+      if (existing.accountNameAr === existing.accountName && (accountNameAr || treasuryAcc?.nameAr)) {
+        existing.accountNameAr = accountNameAr || treasuryAcc?.nameAr || existing.accountNameAr;
+      }
+      existing.debit = round2(existing.debit + (debit || 0));
+      existing.credit = round2(existing.credit + (credit || 0));
+      existing.netBalance = round2(existing.debit - existing.credit);
+      byAccount.set(accountId, existing);
+    };
+
     for (const entry of entries) {
       for (const line of entry.lines) {
-        const existing = byAccount.get(line.accountId) ?? {
-          accountName: line.accountName,
-          accountNameAr: line.accountNameAr || line.accountName,
-          accountType: inferType(line.accountId, line.accountName),
-          debit: 0,
-          credit: 0,
-          netBalance: 0,
-        };
-        existing.debit = round2(existing.debit + (line.debit || 0));
-        existing.credit = round2(existing.credit + (line.credit || 0));
-        existing.netBalance = round2(existing.debit - existing.credit);
-        byAccount.set(line.accountId, existing);
+        applyLine(line.accountId, line.accountName, line.accountNameAr, line.debit || 0, line.credit || 0);
       }
     }
+
+    // F6: Include clean derived pre-ledger opening balances (Dr Treasury Account /
+    // Cr Opening Balance Equity) for pre-existing accounts whose recorded transactions
+    // are fully journaled, without mutating state.journalEntries.
+    const derivedOpenings = deriveUnjournaledTreasuryOpenings(state, { requireCleanLedger: true });
+    for (const opening of derivedOpenings) {
+      if ((startDay && opening.openingDate < startDay) || (endDay && opening.openingDate > endDay)) continue;
+      applyLine(opening.account.id, opening.account.name, opening.account.nameAr, opening.amount, 0);
+      applyLine('acc-opening-equity', 'Opening Balance Equity', 'حقوق ملكية الرصيد الافتتاحي', 0, opening.amount);
+    }
+
     return Array.from(byAccount.values());
   }
 
@@ -604,6 +651,79 @@ export function generateTrialBalance(state: AppState, startDate?: string, endDat
 }
 
 // ============================================================
+// مطابقة أرصدة الخزائن والبنوك مع دفتر الأستاذ العام (Treasury vs GL Integrity)
+// ============================================================
+export function checkTreasuryGlIntegrity(state: AppState, asOfDate?: string): TreasuryGlIntegrityReport {
+  const endDay = asOfDate ? asOfDate.slice(0, 10) : '';
+  const allEntries = state.journalEntries || [];
+  const treasuryAccounts = state.treasuryAccounts || [];
+
+  // Legacy fallback mode (no journals at all and no date/branch filter): Trial Balance
+  // already derives Cash directly from live treasury balances.
+  const isLegacyUnfilteredFallback = allEntries.length === 0 && !endDay && !state.activeBranchId;
+
+  const entriesUpTo = endDay
+    ? allEntries.filter(e => (e.date || '').slice(0, 10) <= endDay)
+    : allEntries;
+
+  const glByAccount = new Map<string, number>();
+  for (const entry of entriesUpTo) {
+    for (const line of entry.lines || []) {
+      const current = glByAccount.get(line.accountId) || 0;
+      glByAccount.set(line.accountId, round2(current + (Number(line.debit) || 0) - (Number(line.credit) || 0)));
+    }
+  }
+  if (entriesUpTo.length > 0) {
+    const derivedOpenings = deriveUnjournaledTreasuryOpenings(state, { requireCleanLedger: true });
+    for (const opening of derivedOpenings) {
+      if (endDay && opening.openingDate > endDay) continue;
+      const current = glByAccount.get(opening.account.id) || 0;
+      glByAccount.set(opening.account.id, round2(current + opening.amount));
+    }
+  }
+
+  const futureDeltaByAccount = new Map<string, number>();
+  if (endDay) {
+    for (const tr of state.transactions || []) {
+      const txDay = (tr.date || tr.createdAt || '').slice(0, 10);
+      if (txDay && txDay > endDay) {
+        const current = futureDeltaByAccount.get(tr.accountId) || 0;
+        futureDeltaByAccount.set(tr.accountId, round2(current + getTreasurySignedDelta(tr.type, tr.amount)));
+      }
+    }
+  }
+
+  const accounts: TreasuryGlAccountComparison[] = treasuryAccounts.map(acc => {
+    const treasuryBalance = round2((Number(acc.balance) || 0) - (futureDeltaByAccount.get(acc.id) || 0));
+    const glBalance = isLegacyUnfilteredFallback ? treasuryBalance : round2(glByAccount.get(acc.id) || 0);
+    const difference = round2(treasuryBalance - glBalance);
+    return {
+      accountId: acc.id,
+      accountName: acc.name,
+      accountNameAr: acc.nameAr || acc.name,
+      accountType: acc.type,
+      treasuryBalance,
+      glBalance,
+      difference,
+    };
+  });
+
+  const mismatchedAccounts = accounts.filter(acc => Math.abs(acc.difference) >= 0.01);
+  const totalTreasuryBalance = round2(accounts.reduce((sum, acc) => sum + acc.treasuryBalance, 0));
+  const totalGlCashBalance = round2(accounts.reduce((sum, acc) => sum + acc.glBalance, 0));
+  const totalDifference = round2(totalTreasuryBalance - totalGlCashBalance);
+
+  return {
+    hasDiscrepancy: mismatchedAccounts.length > 0 || Math.abs(totalDifference) >= 0.01,
+    totalTreasuryBalance,
+    totalGlCashBalance,
+    totalDifference,
+    accounts,
+    mismatchedAccounts,
+  };
+}
+
+// ============================================================
 // توليد الميزانية العمومية / المركز المالي (Balance Sheet)
 // ============================================================
 export function generateBalanceSheet(state: AppState, asOfDate?: string): BalanceSheetReport {
@@ -622,6 +742,7 @@ export function generateBalanceSheet(state: AppState, asOfDate?: string): Balanc
   const netIncome = hasJournalsInRange
     ? round2(revenues.reduce((s, r) => s + (-r.netBalance), 0) - expenses.reduce((s, r) => s + r.netBalance, 0))
     : tb.length ? generateIncomeStatement(state, undefined, endDay || undefined).netProfit : 0;
+  const treasuryIntegrity = checkTreasuryGlIntegrity(state, endDay || undefined);
 
   return {
     asOfDate: endDay || new Date().toISOString().split('T')[0],
@@ -633,6 +754,7 @@ export function generateBalanceSheet(state: AppState, asOfDate?: string): Balanc
     totalEquity,
     netIncome,
     totalLiabilitiesAndEquity: round2(totalLiabilities + totalEquity + netIncome),
+    treasuryIntegrity,
   };
 }
 

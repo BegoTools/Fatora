@@ -24,7 +24,7 @@ import { generateId, generateInvoiceNumber } from '@/db';
 import type { PurchaseInvoice, Supplier, ExtraCharge } from '@/types';
 import { InvoiceView } from '@/components/invoice/InvoiceView';
 import { exportTableReport } from '@/services/exportReports';
-import { getInvoiceEffectiveRemaining, isTreasuryAccountLocked } from '@/services/treasuryControls';
+import { getInvoiceEffectiveRemaining, getInvoiceVoucherAllocated, isTreasuryAccountLocked, postPartyVoucher } from '@/services/treasuryControls';
 import { computeInvoiceTax, round2 } from '@/services/tax';
 import { round6 } from '@/lib/money';
 import { buildSupplierStatement } from '@/services/supplierStatement';
@@ -37,6 +37,25 @@ import { StateFeedback } from '@/components/ui/StateFeedback';
 import { CodeToken } from '@/components/ui/CodeToken';
 import { Button } from '@/components/ui/button';
 import { ModalShell } from '@/components/ui/ModalShell';
+
+export function nextSupplierPaymentVoucherRef(
+  transactions: Array<{ referenceNumber?: string }>,
+  auditLogs: Array<{ description?: string }>,
+): string {
+  let highest = 0;
+  const consider = (ref?: string) => {
+    const match = /^PV-(\d+)$/.exec(ref || '');
+    if (match && Number.isSafeInteger(Number(match[1]))) {
+      highest = Math.max(highest, Number(match[1]));
+    }
+  };
+  for (const tx of transactions || []) consider(tx.referenceNumber);
+  for (const log of auditLogs || []) {
+    const bracketMatch = /\[(PV-\d+)\]/.exec(log.description || '');
+    if (bracketMatch) consider(bracketMatch[1]);
+  }
+  return `PV-${String(highest + 1).padStart(5, '0')}`;
+}
 
 export function Purchases() {
   const { t, i18n } = useTranslation();
@@ -56,8 +75,12 @@ export function Purchases() {
   const itemsPerPage = 8;
 
   const [payingInvoice, setPayingInvoice] = useState<PurchaseInvoice | null>(null);
-  const [paymentAmount, setPaymentAmount] = useState(0);
+  const [paymentAmountInput, setPaymentAmountInput] = useState('');
   const [paymentAccountId, setPaymentAccountId] = useState('');
+  const [payingSupplier, setPayingSupplier] = useState<Supplier | null>(null);
+  const [supplierPayAmountInput, setSupplierPayAmountInput] = useState('');
+  const [supplierPayAccountId, setSupplierPayAccountId] = useState('');
+  const [supplierPayNote, setSupplierPayNote] = useState('');
   const [viewInvoice, setViewInvoice] = useState<PurchaseInvoice | null>(null);
   const [editingOrder, setEditingOrder] = useState<PurchaseInvoice | null>(null);
 
@@ -279,22 +302,166 @@ export function Purchases() {
     }
   };
 
+  const canPaySuppliers = can('purchases', 'edit') || can('treasury', 'create');
+  const firstOpenTreasuryAccountId = () =>
+    branchTreasuryAccounts.find(account => account.isActive && !isTreasuryAccountLocked(state.data, account.id))?.id || '';
+
+  const openPayInvoiceModal = (inv: PurchaseInvoice) => {
+    const rem = getInvoiceEffectiveRemaining(state.data, inv);
+    setPayingInvoice(inv);
+    setPaymentAmountInput(rem > 0 ? String(rem) : '');
+    setPaymentAccountId(firstOpenTreasuryAccountId());
+  };
+
+  const openPaySupplierModal = (sup: Supplier) => {
+    if (can('treasury', 'create')) {
+      setPayingSupplier(sup);
+      setSupplierPayAmountInput(sup.balance > 0 ? String(round2(sup.balance)) : '');
+      setSupplierPayAccountId(firstOpenTreasuryAccountId());
+      setSupplierPayNote('');
+      return;
+    }
+    const oldestOpenPo = branchPurchaseInvoices
+      .filter(inv => inv.supplierId === sup.id && (inv.lifecycleStatus || 'posted') === 'posted' && getInvoiceEffectiveRemaining(state.data, inv) > 0)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
+    if (oldestOpenPo) {
+      openPayInvoiceModal(oldestOpenPo);
+    } else {
+      toast.info(isRTL ? 'لا توجد أوامر شراء مفتوحة لهذا المورد.' : 'No open posted purchase orders found for this supplier.');
+    }
+  };
+
   const handlePayInvoice = () => {
-    if (!payingInvoice || paymentAmount <= 0) return;
+    if (!payingInvoice) return;
+    const requestedAmount = round2(Number(paymentAmountInput) || 0);
+    if (requestedAmount <= 0) {
+      toast.error(isRTL ? 'أدخل مبلغ سداد أكبر من صفر.' : 'Enter a payment amount greater than zero.');
+      return;
+    }
     try {
       const effectiveRemaining = getInvoiceEffectiveRemaining(state.data, payingInvoice);
       if (effectiveRemaining <= 0) throw new Error(isRTL ? 'تم سداد هذه الفاتورة بالكامل.' : 'This purchase invoice is already fully settled.');
-      const amount = round2(Math.min(paymentAmount, effectiveRemaining));
+      if (requestedAmount > effectiveRemaining + 0.005) {
+        throw new Error(isRTL ? 'مبلغ السداد يتجاوز المتبقي على أمر الشراء.' : 'Payment amount exceeds the remaining purchase order balance.');
+      }
+      const amount = round2(Math.min(requestedAmount, effectiveRemaining));
       const account = branchTreasuryAccounts.find(candidate => candidate.id === paymentAccountId && candidate.isActive && (!payingInvoice.branchId || !candidate.branchId || candidate.branchId === payingInvoice.branchId));
-      if (!account) throw new Error('Choose an active treasury account in the purchase branch.');
-      if (isTreasuryAccountLocked(state.data, account.id)) throw new Error('The selected treasury account is locked for this closed shift.');
+      if (!account) throw new Error(isRTL ? 'اختر حساب خزينة نشطاً في فرع الشراء.' : 'Choose an active treasury account in the purchase branch.');
+      if (isTreasuryAccountLocked(state.data, account.id)) throw new Error(isRTL ? 'حساب الخزينة المختار مغلق لهذه الوردية.' : 'The selected treasury account is locked for this closed shift.');
       if (account.balance < amount) throw new Error(isRTL ? 'رصيد الحساب المختار غير كافٍ لتغطية الدفعة.' : 'Insufficient balance in the selected treasury account.');
-      const newPaid = round2(payingInvoice.paid + amount);
-      const newRemaining = round2(payingInvoice.total - newPaid);
-      const method = account.type === 'safe' ? 'cash' : account.type === 'bank' ? 'card' : 'wallet';
-      if (!tryCommit({ type: 'UPDATE_PURCHASE', payload: { ...payingInvoice, paid: newPaid, remaining: newRemaining, paymentStatus: (newRemaining <= 0 ? 'paid' : 'partial') as PurchaseInvoice['paymentStatus'], createdById: payingInvoice.createdById || user?.id, tenders: [...(payingInvoice.tenders || []), { id: generateId('tnd'), accountId: account.id, accountName: account.name, method, amount, createdAt: new Date().toISOString(), createdBy: user?.name || 'System', createdById: user?.id }] } })) return;
-      setPayingInvoice(null); setPaymentAmount(0); setPaymentAccountId(''); toast.success('Payment voucher posted.');
-    } catch (error) { toast.error(error instanceof Error ? error.message : 'Payment voucher could not be posted.'); }
+
+      const remainingAfter = round2(Math.max(0, effectiveRemaining - amount));
+      if (can('purchases', 'edit')) {
+        const newPaid = round2(payingInvoice.paid + amount);
+        const newRemaining = round2(Math.max(0, payingInvoice.total - newPaid));
+        const method = account.type === 'safe' ? 'cash' : account.type === 'bank' ? 'card' : 'wallet';
+        if (!tryCommit({
+          type: 'UPDATE_PURCHASE',
+          payload: {
+            ...payingInvoice,
+            paid: newPaid,
+            remaining: newRemaining,
+            paymentStatus: (remainingAfter <= 0.005 ? 'paid' : 'partial') as PurchaseInvoice['paymentStatus'],
+            createdById: payingInvoice.createdById || user?.id,
+            tenders: [
+              ...(payingInvoice.tenders || []),
+              {
+                id: generateId('tnd'),
+                accountId: account.id,
+                accountName: account.name,
+                method,
+                amount,
+                createdAt: new Date().toISOString(),
+                createdBy: user?.name || 'System',
+                createdById: user?.id,
+              },
+            ],
+          },
+        })) return;
+      } else if (can('treasury', 'create')) {
+        const refNum = nextSupplierPaymentVoucherRef(state.data.transactions, state.data.auditLogs);
+        const payload = {
+          kind: 'payment' as const,
+          accountId: account.id,
+          amount,
+          referenceNumber: refNum,
+          description: isRTL
+            ? `سداد ${remainingAfter > 0.005 ? 'جزئي' : 'كامل'} لأمر الشراء #${payingInvoice.invoiceNumber}`
+            : `${remainingAfter > 0.005 ? 'Partial' : 'Full'} payment for PO #${payingInvoice.invoiceNumber}`,
+          createdBy: user?.name || 'System',
+          supplierId: payingInvoice.supplierId,
+        };
+        postPartyVoucher(state.data, payload);
+        if (!tryCommit({ type: 'TREASURY_PARTY_VOUCHER', payload })) return;
+      } else {
+        throw new Error(isRTL ? 'ليست لديك صلاحية تسجيل مدفوعات الموردين.' : 'You do not have permission to record supplier payments.');
+      }
+
+      setPayingInvoice(null);
+      setPaymentAmountInput('');
+      setPaymentAccountId('');
+      toast.success(
+        remainingAfter > 0.005
+          ? (isRTL
+              ? `تم تسجيل سداد جزئي بقيمة ${formatCurrency(amount)}. المتبقي: ${formatCurrency(remainingAfter)}`
+              : `Partial payment of ${formatCurrency(amount)} posted. Remaining: ${formatCurrency(remainingAfter)}`)
+          : (isRTL ? 'تم سداد أمر الشراء بالكامل بنجاح.' : 'Purchase order settled in full.'),
+      );
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : (isRTL ? 'تعذّر تسجيل سند الصرف.' : 'Payment voucher could not be posted.'));
+    }
+  };
+
+  const handlePaySupplier = () => {
+    if (!payingSupplier) return;
+    const requestedAmount = round2(Number(supplierPayAmountInput) || 0);
+    if (requestedAmount <= 0) {
+      toast.error(isRTL ? 'أدخل مبلغ سداد أكبر من صفر.' : 'Enter a payment amount greater than zero.');
+      return;
+    }
+    try {
+      const outstanding = round2(Math.max(0, payingSupplier.balance || 0));
+      if (outstanding <= 0) throw new Error(isRTL ? 'لا يوجد رصيد مستحق لهذا المورد.' : 'This supplier has no outstanding balance.');
+      if (requestedAmount > outstanding + 0.005) {
+        throw new Error(isRTL ? 'مبلغ السداد يتجاوز الرصيد المستحق للمورد.' : 'Payment amount exceeds the supplier outstanding balance.');
+      }
+      const amount = round2(Math.min(requestedAmount, outstanding));
+      const account = branchTreasuryAccounts.find(candidate => candidate.id === supplierPayAccountId && candidate.isActive);
+      if (!account) throw new Error(isRTL ? 'اختر حساب خزينة نشطاً.' : 'Choose an active treasury account.');
+      if (isTreasuryAccountLocked(state.data, account.id)) throw new Error(isRTL ? 'حساب الخزينة المختار مغلق لهذه الوردية.' : 'The selected treasury account is locked for this closed shift.');
+      if (account.balance < amount) throw new Error(isRTL ? 'رصيد الحساب المختار غير كافٍ لتغطية الدفعة.' : 'Insufficient balance in the selected treasury account.');
+
+      const remainingAfter = round2(Math.max(0, outstanding - amount));
+      const refNum = nextSupplierPaymentVoucherRef(state.data.transactions, state.data.auditLogs);
+      const payload = {
+        kind: 'payment' as const,
+        accountId: account.id,
+        amount,
+        referenceNumber: refNum,
+        description: supplierPayNote.trim() || (
+          isRTL
+            ? `${remainingAfter > 0.005 ? 'سداد جزئي' : 'سداد كامل'} لحساب المورد ${payingSupplier.nameAr || payingSupplier.name}`
+            : `${remainingAfter > 0.005 ? 'Partial' : 'Full'} payment to ${payingSupplier.name}`
+        ),
+        createdBy: user?.name || 'System',
+        supplierId: payingSupplier.id,
+      };
+      postPartyVoucher(state.data, payload);
+      if (!tryCommit({ type: 'TREASURY_PARTY_VOUCHER', payload })) return;
+      setPayingSupplier(null);
+      setSupplierPayAmountInput('');
+      setSupplierPayAccountId('');
+      setSupplierPayNote('');
+      toast.success(
+        remainingAfter > 0.005
+          ? (isRTL
+              ? `تم تسجيل سداد جزئي بقيمة ${formatCurrency(amount)} (${refNum}). المتبقي: ${formatCurrency(remainingAfter)}`
+              : `Partial supplier payment of ${formatCurrency(amount)} posted (${refNum}). Remaining: ${formatCurrency(remainingAfter)}`)
+          : (isRTL ? `تم سداد رصيد المورد بالكامل (${refNum}).` : `Supplier balance settled in full (${refNum}).`),
+      );
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : (isRTL ? 'تعذّر تسجيل دفعة المورد.' : 'Supplier payment could not be posted.'));
+    }
   };
 
   const advanceLifecycle = (invoice: PurchaseInvoice) => {
@@ -355,10 +522,10 @@ export function Purchases() {
       email: (supplierForm.email || '').trim(),
     };
     if (editingSupplier) {
-      dispatch({ type: 'UPDATE_SUPPLIER', payload: { ...editingSupplier, ...payload } as Supplier });
+      if (!dispatch({ type: 'UPDATE_SUPPLIER', payload: { ...editingSupplier, ...payload } as Supplier })) return;
       toast.success(t('notifications.saved'));
     } else {
-      dispatch({ type: 'ADD_SUPPLIER', payload: { ...payload, id: generateId('sup'), createdAt: new Date().toISOString() } as Supplier });
+      if (!dispatch({ type: 'ADD_SUPPLIER', payload: { ...payload, id: generateId('sup'), createdAt: new Date().toISOString() } as Supplier })) return;
       toast.success(isRTL ? 'تمت إضافة المورد بنجاح.' : 'Supplier added successfully.');
     }
     setShowSupplierModal(false);
@@ -629,7 +796,11 @@ export function Purchases() {
                   <tbody className="divide-y divide-border">
                     {paginatedInvoices.map(inv => {
                       const effectiveRemaining = getInvoiceEffectiveRemaining(state.data, inv);
+                      const effectivePaid = round2(inv.paid + getInvoiceVoucherAllocated(state.data, inv.id));
                       const lifecycle = inv.lifecycleStatus || 'posted';
+                      const displayPaymentStatus = lifecycle === 'posted'
+                        ? (effectiveRemaining <= 0.005 ? 'paid' : effectivePaid > 0 ? 'partial' : 'unpaid')
+                        : inv.paymentStatus;
                       return (
                         <tr key={inv.id} className="hover:bg-surface-container-low transition-colors">
                           <td className="px-4 py-3">
@@ -659,13 +830,13 @@ export function Purchases() {
                             <div className="flex flex-col gap-1 items-start">
                               <StatusBadge
                                 tone={
-                                  inv.paymentStatus === 'paid'
+                                  displayPaymentStatus === 'paid'
                                     ? 'success'
-                                    : inv.paymentStatus === 'partial'
+                                    : displayPaymentStatus === 'partial'
                                       ? 'warning'
                                       : 'error'
                                 }
-                                label={t(`common.${inv.paymentStatus}`)}
+                                label={t(`common.${displayPaymentStatus}`)}
                               />
                               <span className="text-[11px] font-mono text-muted-foreground">{lifecycle}</span>
                             </div>
@@ -681,20 +852,13 @@ export function Purchases() {
                               >
                                 <Eye size={14} />
                               </Button>
-                              {lifecycle === 'posted' && effectiveRemaining > 0 && can('purchases', 'edit') && (
+                              {lifecycle === 'posted' && effectiveRemaining > 0 && canPaySuppliers && (
                                 <Button
                                   variant="ghost"
                                   size="sm"
+                                  data-testid={`pay-po-${inv.invoiceNumber}`}
                                   className="h-7 px-2 text-xs text-primary hover:bg-primary/10 gap-1"
-                                  onClick={() => {
-                                    setPayingInvoice(inv);
-                                    setPaymentAmount(effectiveRemaining);
-                                    setPaymentAccountId(
-                                      branchTreasuryAccounts.find(
-                                        account => account.isActive && !isTreasuryAccountLocked(state.data, account.id),
-                                      )?.id || '',
-                                    );
-                                  }}
+                                  onClick={() => openPayInvoiceModal(inv)}
                                 >
                                   <DollarSign size={14} /> {t('common.pay')}
                                 </Button>
@@ -784,6 +948,11 @@ export function Purchases() {
 
       {payingInvoice && (() => {
         const payingEffectiveRemaining = getInvoiceEffectiveRemaining(state.data, payingInvoice);
+        const payingEffectivePaid = round2(payingInvoice.paid + getInvoiceVoucherAllocated(state.data, payingInvoice.id));
+        const parsedPayAmount = round2(Number(paymentAmountInput) || 0);
+        const isPartialPay = parsedPayAmount > 0 && parsedPayAmount < payingEffectiveRemaining - 0.005;
+        const remainingAfterPay = round2(Math.max(0, payingEffectiveRemaining - Math.max(0, parsedPayAmount)));
+        const exceedsRemaining = parsedPayAmount > payingEffectiveRemaining + 0.005;
         return (
           <ModalShell
             open
@@ -798,7 +967,7 @@ export function Purchases() {
                 </Button>
                 <Button
                   onClick={handlePayInvoice}
-                  disabled={paymentAmount <= 0 || !paymentAccountId}
+                  disabled={parsedPayAmount <= 0 || exceedsRemaining || !paymentAccountId}
                 >
                   {t('common.confirm')}
                 </Button>
@@ -820,7 +989,7 @@ export function Purchases() {
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-muted-foreground">{t('common.paid')}</span>
                   <bdi dir="ltr" className="bidi-isolate font-mono font-medium text-emerald-600 dark:text-emerald-400">
-                    {formatCurrency(payingInvoice.paid)}
+                    {formatCurrency(payingEffectivePaid)}
                   </bdi>
                 </div>
                 <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-2">
@@ -831,16 +1000,58 @@ export function Purchases() {
                 </div>
               </div>
               <div>
-                <label className="block text-xs font-medium text-muted-foreground mb-1">{t('common.paymentAmount')}</label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="text-xs font-medium text-muted-foreground">{t('common.paymentAmount')}</label>
+                  <span className="text-[11px] text-muted-foreground">
+                    {isRTL ? 'يمكن السداد الجزئي أو الكامل' : 'Partial or full payment supported'}
+                  </span>
+                </div>
                 <input
                   type="number"
-                  value={paymentAmount}
-                  onChange={e => setPaymentAmount(Math.min(Number(e.target.value), payingEffectiveRemaining))}
+                  data-testid="po-payment-amount-input"
+                  value={paymentAmountInput}
+                  onChange={e => setPaymentAmountInput(e.target.value)}
                   min={0}
                   max={payingEffectiveRemaining}
                   step={0.01}
+                  placeholder={String(payingEffectiveRemaining)}
                   className={`${inputClassName} font-mono`}
                 />
+                <div className="flex items-center gap-1.5 mt-2">
+                  {[
+                    { label: '25%', value: round2(payingEffectiveRemaining * 0.25) },
+                    { label: '50%', value: round2(payingEffectiveRemaining * 0.5) },
+                    { label: isRTL ? 'بالكامل' : 'Full', value: payingEffectiveRemaining },
+                  ].map(preset => (
+                    <Button
+                      key={preset.label}
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-7 px-2.5 text-xs flex-1"
+                      onClick={() => setPaymentAmountInput(String(preset.value))}
+                    >
+                      {preset.label}
+                    </Button>
+                  ))}
+                </div>
+                {exceedsRemaining && (
+                  <p role="alert" className="mt-1.5 text-xs text-destructive">
+                    {isRTL ? 'المبلغ المدخل أكبر من المتبقي على الفاتورة.' : 'Entered amount exceeds remaining invoice balance.'}
+                  </p>
+                )}
+                {!exceedsRemaining && parsedPayAmount > 0 && (
+                  <div className="mt-2 flex items-center justify-between text-xs rounded-lg border border-border/60 bg-surface-container-low px-2.5 py-1.5">
+                    <span className="text-muted-foreground">
+                      {isPartialPay
+                        ? (isRTL ? 'دفع جزئي · المتبقي بعد السداد' : 'Partial payment · Remaining after')
+                        : (isRTL ? 'سداد كامل · المتبقي بعد السداد' : 'Full settlement · Remaining after')}
+                    </span>
+                    <bdi dir="ltr" className="bidi-isolate font-mono font-semibold text-foreground">
+                      {formatCurrency(remainingAfterPay)}
+                    </bdi>
+                  </div>
+                )}
               </div>
               <div>
                 <label className="block text-xs font-medium text-muted-foreground mb-1">
@@ -856,6 +1067,138 @@ export function Purchases() {
                       </option>
                     ))}
                 </select>
+              </div>
+              {!can('purchases', 'edit') && can('treasury', 'create') && (
+                <p className="text-[11px] text-muted-foreground">
+                  {isRTL
+                    ? 'سيُرحَّل السداد كسند صرف من الخزينة ويُخصم تلقائياً من أرصدة المورد والفواتير المفتوحة.'
+                    : 'Posts as a Treasury payment voucher and allocates automatically against the supplier open orders.'}
+                </p>
+              )}
+            </div>
+          </ModalShell>
+        );
+      })()}
+
+      {payingSupplier && (() => {
+        const supplierBalance = round2(Math.max(0, payingSupplier.balance || 0));
+        const parsedAmount = round2(Number(supplierPayAmountInput) || 0);
+        const isPartialPay = parsedAmount > 0 && parsedAmount < supplierBalance - 0.005;
+        const remainingAfter = round2(Math.max(0, supplierBalance - Math.max(0, parsedAmount)));
+        const exceedsBalance = parsedAmount > supplierBalance + 0.005;
+        return (
+          <ModalShell
+            open
+            onClose={() => setPayingSupplier(null)}
+            size="sm"
+            title={isRTL ? 'سداد دفعة للمورد' : 'Pay Supplier'}
+            subtitle={isRTL ? (payingSupplier.nameAr || payingSupplier.name) : payingSupplier.name}
+            icon={<DollarSign size={18} className="text-primary" />}
+            footer={
+              <div className="flex justify-end gap-2">
+                <Button variant="outline" onClick={() => setPayingSupplier(null)}>
+                  {t('common.cancel')}
+                </Button>
+                <Button
+                  onClick={handlePaySupplier}
+                  disabled={parsedAmount <= 0 || exceedsBalance || !supplierPayAccountId}
+                >
+                  {t('common.confirm')}
+                </Button>
+              </div>
+            }
+          >
+            <div className="space-y-4">
+              <div className="rounded-lg bg-surface-container-low border border-border/70 p-3 space-y-1.5 text-sm">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-muted-foreground">{t('treasury.balance')}</span>
+                  <bdi dir="ltr" className="bidi-isolate font-mono font-semibold text-amber-600 dark:text-amber-400">
+                    {formatCurrency(supplierBalance)}
+                  </bdi>
+                </div>
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="text-muted-foreground">{t('common.unpaidInvoices')}</span>
+                  <span className="font-mono font-medium">{supplierUnpaidCounts[payingSupplier.id] || 0}</span>
+                </div>
+              </div>
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="text-xs font-medium text-muted-foreground">{t('common.paymentAmount')}</label>
+                  <span className="text-[11px] text-muted-foreground">
+                    {isRTL ? 'يمكن السداد الجزئي أو الكامل' : 'Partial or full payment supported'}
+                  </span>
+                </div>
+                <input
+                  type="number"
+                  data-testid="supplier-payment-amount-input"
+                  value={supplierPayAmountInput}
+                  onChange={e => setSupplierPayAmountInput(e.target.value)}
+                  min={0}
+                  max={supplierBalance}
+                  step={0.01}
+                  placeholder={String(supplierBalance)}
+                  className={`${inputClassName} font-mono`}
+                />
+                <div className="flex items-center gap-1.5 mt-2">
+                  {[
+                    { label: '25%', value: round2(supplierBalance * 0.25) },
+                    { label: '50%', value: round2(supplierBalance * 0.5) },
+                    { label: isRTL ? 'بالكامل' : 'Full', value: supplierBalance },
+                  ].map(preset => (
+                    <Button
+                      key={preset.label}
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-7 px-2.5 text-xs flex-1"
+                      onClick={() => setSupplierPayAmountInput(String(preset.value))}
+                    >
+                      {preset.label}
+                    </Button>
+                  ))}
+                </div>
+                {exceedsBalance && (
+                  <p role="alert" className="mt-1.5 text-xs text-destructive">
+                    {isRTL ? 'المبلغ المدخل أكبر من رصيد المورد المستحق.' : 'Entered amount exceeds supplier balance.'}
+                  </p>
+                )}
+                {!exceedsBalance && parsedAmount > 0 && (
+                  <div className="mt-2 flex items-center justify-between text-xs rounded-lg border border-border/60 bg-surface-container-low px-2.5 py-1.5">
+                    <span className="text-muted-foreground">
+                      {isPartialPay
+                        ? (isRTL ? 'دفع جزئي · الرصيد المتبقي' : 'Partial payment · Balance after')
+                        : (isRTL ? 'سداد كامل · الرصيد المتبقي' : 'Full settlement · Balance after')}
+                    </span>
+                    <bdi dir="ltr" className="bidi-isolate font-mono font-semibold text-foreground">
+                      {formatCurrency(remainingAfter)}
+                    </bdi>
+                  </div>
+                )}
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-muted-foreground mb-1">
+                  {isRTL ? 'حساب الخزينة' : 'Treasury account'}
+                </label>
+                <select value={supplierPayAccountId} onChange={e => setSupplierPayAccountId(e.target.value)} className={inputClassName}>
+                  <option value="">{t('common.select')}...</option>
+                  {branchTreasuryAccounts
+                    .filter(account => account.isActive && !isTreasuryAccountLocked(state.data, account.id))
+                    .map(account => (
+                      <option key={account.id} value={account.id}>
+                        {isRTL ? account.nameAr : account.name} ({formatCurrency(account.balance)})
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-muted-foreground mb-1">{t('common.notes')}</label>
+                <input
+                  type="text"
+                  value={supplierPayNote}
+                  onChange={e => setSupplierPayNote(e.target.value)}
+                  placeholder={isRTL ? 'ملاحظة اختيارية لسند الصرف...' : 'Optional payment voucher note...'}
+                  className={inputClassName}
+                />
               </div>
             </div>
           </ModalShell>
@@ -990,6 +1333,21 @@ export function Purchases() {
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-muted-foreground">{t('common.unpaidInvoices')}</span>
                         <StatusBadge tone="error" label={String(unpaidCount)} />
+                      </div>
+                    )}
+                    {sup.balance > 0 && canPaySuppliers && (
+                      <div className="pt-2">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          data-testid={`pay-supplier-${sup.id}`}
+                          className="w-full h-8 text-xs gap-1.5 text-primary border-primary/30 hover:bg-primary/10"
+                          onClick={() => openPaySupplierModal(sup)}
+                        >
+                          <DollarSign size={14} />
+                          <span>{isRTL ? 'سداد للمورد (جزئي / كامل)' : 'Pay Supplier (Partial / Full)'}</span>
+                        </Button>
                       </div>
                     )}
                   </div>

@@ -2,7 +2,12 @@ import type { AppState, SaleInvoice } from '@/types';
 import { supabase } from '@/services/supabase';
 import { getCurrentUser } from '@/services/auth';
 import { idbGet, idbSetMany, idbDeleteMany } from './idb';
-import { planSyncReview, type SyncConflictSummary } from '@/services/saleReplay';
+import {
+  hasNoUnsyncedLocalWork,
+  planAutoMerge,
+  planSyncReview,
+  type SyncConflictSummary,
+} from '@/services/saleReplay';
 import {
   appendOperation, archiveCopies, archiveKey, baseKey, canResolve, cleanBox, history,
   historyKey, outboxKey, readBox, sameContent, type OperationRef, type Scope, type Strategy, type SyncArchive, type SyncOutbox,
@@ -12,6 +17,29 @@ import {
 // and the database schema out of the login bundle.
 const stateTools = () => import('./index');
 let sessionUser: Scope | null = null;
+let sessionUserName: string | null = null;
+
+export interface PeerSyncConflictAlert {
+  teamId: string;
+  deviceId: string;
+  userId?: string;
+  userName?: string;
+  role?: string;
+  localVersion: number | null;
+  remoteVersion: number | null;
+  pendingOps: number;
+  hasUnsyncedWork?: boolean;
+  reportedAt: string;
+}
+
+export interface LocalConflictStatus {
+  hasConflict: boolean;
+  hasUnsyncedWork: boolean;
+  pendingOps: number;
+  localVersion: number | null;
+  remoteVersion: number | null;
+  deviceId: string | null;
+}
 
 export type SyncStatus = 'syncing' | 'success' | 'error' | 'conflict' | 'offline';
 
@@ -202,6 +230,7 @@ export function resetFileStoreSession(): void {
   observedVersion = 0;
   checkoutWrites = 0;
   sessionUser = null;
+  sessionUserName = null;
   uploadListeners.clear();
   sessionEpoch++;
   loadAttempt++;
@@ -228,12 +257,16 @@ export async function applyRemoteStateToCache(teamId: string, state: AppState, v
     ...(nextVersion !== null ? [[versionKey(teamId), nextVersion] as [string, unknown]] : []),
   ], true, () => generation === pendingGeneration);
   if (generation !== pendingGeneration) return;
+  const wasConflict = hasUnsyncedConflict || Boolean(box.conflict);
   activeTeamId = teamId;
   fileCache = state;
   knownRemoteVersion = nextVersion;
   hasUnsyncedConflict = false;
   lastLocalSaveStatus = { ok: true, generation, savedAt: new Date().toISOString(), errorCode: null, pendingCloudSync: false };
   emitSyncStatus('success');
+  if (wasConflict) {
+    broadcastConflictCleared(teamId, box.deviceId);
+  }
 }
 
 function isMissingRpcError(err: { code?: string; message?: string } | null | undefined): boolean {
@@ -250,6 +283,81 @@ function broadcastTeamSyncSignal(teamId: string, version: number): void {
       type: 'broadcast',
       event: 'state_updated',
       payload: { team_id: teamId, version },
+    });
+  } catch {
+    /* ignore broadcast failure */
+  }
+}
+
+export function broadcastConflictReport(
+  teamId: string,
+  box: Pick<SyncOutbox, 'deviceId' | 'operations'>,
+  extra?: { hasUnsyncedWork?: boolean; remoteVersion?: number | null },
+): void {
+  try {
+    if (typeof supabase.channel !== 'function') return;
+    void supabase.channel(`team_sync_${teamId}`).send({
+      type: 'broadcast',
+      event: 'device_conflict_reported',
+      payload: {
+        team_id: teamId,
+        device_id: box.deviceId,
+        user_id: sessionUser?.id,
+        user_name: sessionUserName || undefined,
+        role: sessionUser?.role,
+        local_version: knownRemoteVersion,
+        remote_version: extra?.remoteVersion ?? (observedVersion > 0 ? observedVersion : null),
+        pending_ops: box.operations.length,
+        has_unsynced_work: extra?.hasUnsyncedWork,
+        reported_at: new Date().toISOString(),
+      },
+    });
+  } catch {
+    /* ignore broadcast failure */
+  }
+}
+
+export function broadcastConflictCleared(teamId: string, deviceId?: string): void {
+  try {
+    if (typeof supabase.channel !== 'function') return;
+    void supabase.channel(`team_sync_${teamId}`).send({
+      type: 'broadcast',
+      event: 'device_conflict_cleared',
+      payload: {
+        team_id: teamId,
+        device_id: deviceId,
+        user_id: sessionUser?.id,
+      },
+    });
+  } catch {
+    /* ignore broadcast failure */
+  }
+}
+
+export function broadcastStatusRequest(teamId: string): void {
+  try {
+    if (typeof supabase.channel !== 'function') return;
+    void supabase.channel(`team_sync_${teamId}`).send({
+      type: 'broadcast',
+      event: 'device_status_request',
+      payload: { team_id: teamId, requested_at: new Date().toISOString() },
+    });
+  } catch {
+    /* ignore broadcast failure */
+  }
+}
+
+export function broadcastRemoteRecheckRequest(teamId: string, targetDeviceId?: string): void {
+  try {
+    if (typeof supabase.channel !== 'function') return;
+    void supabase.channel(`team_sync_${teamId}`).send({
+      type: 'broadcast',
+      event: 'device_recheck_request',
+      payload: {
+        team_id: teamId,
+        target_device_id: targetDeviceId || null,
+        requested_at: new Date().toISOString(),
+      },
     });
   } catch {
     /* ignore broadcast failure */
@@ -391,13 +499,17 @@ async function markConflict(team: string, box: SyncOutbox, local: AppState) {
   lastLocalSaveStatus.pendingCloudSync = true;
   emitSyncStatus('conflict');
   uploadListeners.forEach(listener => listener(local, 'conflict'));
+  const nextBox: SyncOutbox = {
+    ...box,
+    conflict: true,
+    operations: box.operations.map(op => ({ ...op, reason: 'conflict' })),
+  };
   try {
-    await idbSetMany([[outboxKey(team), {
-      ...box, conflict: true, operations: box.operations.map(op => ({ ...op, reason: 'conflict' })),
-    }], [pendingKey(team), true]], true);
+    await idbSetMany([[outboxKey(team), nextBox], [pendingKey(team), true]], true);
   } catch {
     if (epoch === sessionEpoch) emitStorageWriteError('conflict_marker_failed');
   }
+  broadcastConflictReport(team, nextBox);
   return 'conflict' as const;
 }
 
@@ -410,23 +522,114 @@ async function remoteCopy(team: string) {
   return { version: data.version, state: data.state_json as AppState };
 }
 
-// The scoped read intentionally hides journals and audit entries for some
-// writers. Preserve their exact local evidence separately for admin review.
-// Never ignore a missing visible document, stock, tender, price or design.
+function normalizeScopedCostForVerify<T extends { items?: Array<Record<string, unknown>>; returnedItems?: Array<Record<string, unknown>>; newItems?: Array<Record<string, unknown>>; costPending?: boolean }>(
+  docs: T[],
+): T[] {
+  return docs.map(doc => {
+    const copy: Record<string, unknown> = { ...doc };
+    delete copy.costPending;
+    for (const field of ['items', 'returnedItems', 'newItems'] as const) {
+      if (Array.isArray(copy[field])) {
+        copy[field] = (copy[field] as Array<Record<string, unknown>>).map(line => {
+          const l = { ...line };
+          delete l.unitCost;
+          return l;
+        });
+      }
+    }
+    return copy as T;
+  });
+}
+
+// The scoped read intentionally hides journals, audit entries, restricted
+// modules, and item costs for non-admin writers. Preserve local financial
+// evidence separately for admin review while never ignoring a dropped visible
+// document, stock delta, tender, sale price, or invoice design.
 async function scopedResult(local: AppState, remote: AppState, viewer: Scope) {
   const { migrate } = await stateTools();
   const visible = migrate(remote);
   const submitted = migrate(local);
   const hidden: Partial<Pick<AppState, 'journalEntries' | 'auditLogs'>> = {};
   if (!canResolve(viewer)) {
+    delete submitted.teamLicenseKey;
+    delete visible.teamLicenseKey;
+
     for (const section of ['journalEntries', 'auditLogs'] as const) {
       if (!visible[section]?.length && submitted[section]?.length) {
         Object.assign(hidden, { [section]: submitted[section] });
         submitted[section] = [];
       }
     }
+
+    // Ignore sections explicitly redacted to [] by get_scoped_team_data()
+    for (const section of [
+      'employees', 'payrollRecords', 'employeeAdvances', 'attendanceRecords',
+      'purchaseInvoices', 'suppliers', 'fixedAssets',
+    ] as const) {
+      if (!visible[section]?.length && submitted[section]?.length) {
+        submitted[section] = [];
+      }
+    }
+
+    // Normalize server-redacted item costs (purchasePrice/averageCost/updatedAt)
+    // while strictly comparing salePrice, stockQuantity, stockByWarehouse, etc.
+    if (visible.items.some(item => item.costRedacted)) {
+      const normalizeItem = (item: AppState['items'][number]) => {
+        const copy = { ...item } as Record<string, unknown>;
+        copy.purchasePrice = 0;
+        copy.averageCost = 0;
+        delete copy.costRedacted;
+        delete copy.updatedAt;
+        return copy;
+      };
+      submitted.items = submitted.items.map(normalizeItem) as unknown as AppState['items'];
+      visible.items = visible.items.map(normalizeItem) as unknown as AppState['items'];
+    }
+
+    // Normalize server-masked costPending / line unitCost on POS documents
+    if (visible.salesInvoices.some(s => s.costPending) || submitted.salesInvoices.some(s => s.costPending)) {
+      submitted.salesInvoices = normalizeScopedCostForVerify(submitted.salesInvoices as unknown as Array<Record<string, unknown>>) as unknown as AppState['salesInvoices'];
+      visible.salesInvoices = normalizeScopedCostForVerify(visible.salesInvoices as unknown as Array<Record<string, unknown>>) as unknown as AppState['salesInvoices'];
+    }
+    if (visible.returns.some(r => r.costPending) || submitted.returns.some(r => r.costPending)) {
+      submitted.returns = normalizeScopedCostForVerify(submitted.returns as unknown as Array<Record<string, unknown>>) as unknown as AppState['returns'];
+      visible.returns = normalizeScopedCostForVerify(visible.returns as unknown as Array<Record<string, unknown>>) as unknown as AppState['returns'];
+    }
+    if (visible.exchanges.some(e => e.costPending) || submitted.exchanges.some(e => e.costPending)) {
+      submitted.exchanges = normalizeScopedCostForVerify(submitted.exchanges as unknown as Array<Record<string, unknown>>) as unknown as AppState['exchanges'];
+      visible.exchanges = normalizeScopedCostForVerify(visible.exchanges as unknown as Array<Record<string, unknown>>) as unknown as AppState['exchanges'];
+    }
+
+    // Account for SQL transaction category filtering & merge_jsonb_array_append_new ordering
+    if (!sameContent(submitted.transactions, visible.transactions)) {
+      const subMap = new Map(submitted.transactions.map(t => [t.id, t]));
+      const visMap = new Map(visible.transactions.map(t => [t.id, t]));
+      const allVisibleMatch = visible.transactions.every(v => sameContent(subMap.get(v.id), v));
+      const allMissingAreFiltered = submitted.transactions
+        .filter(s => !visMap.has(s.id))
+        .every(s => visible.transactions.length === 0 || (s.category !== 'Sales' && s.category !== 'Returns' && s.type !== 'expense'));
+      if (allVisibleMatch && allMissingAreFiltered) {
+        submitted.transactions = visible.transactions;
+      }
+    }
   }
   return sameContent(submitted, visible) ? hidden : null;
+}
+
+async function appendHiddenEvidence(
+  team: string,
+  hidden: Partial<Pick<AppState, 'journalEntries' | 'auditLogs'>>,
+  current: () => boolean,
+): Promise<[string, Record<string, unknown>] | null> {
+  if (!Object.keys(hidden).length) return null;
+  const key = 'syncUnverified:' + team;
+  const existing = await idbGet<Record<string, unknown>>(key, true);
+  if (!current()) return null;
+  const records = { ...existing };
+  for (const rows of Object.values(hidden)) {
+    for (const row of rows) records[row.id] = row;
+  }
+  return [key, records];
 }
 
 async function uploadPending(team: string, local: AppState, generation: number): Promise<UploadResult> {
@@ -445,6 +648,8 @@ async function uploadPending(team: string, local: AppState, generation: number):
   // A previous request may have reached the server. Check the actual state
   // before issuing another CAS, even if more offline edits have arrived.
   let accepted: number | undefined;
+  let committedState: AppState = local;
+  let adoptedNewerState = false;
   const evidence: Array<[string, unknown]> = [];
   if (box.sending) {
     const prior = box.sending;
@@ -476,28 +681,97 @@ async function uploadPending(team: string, local: AppState, generation: number):
     if (!current()) return 'pending';
     const outcome = await pushTenantStateToSupabase(team, local, version);
     if (!current()) return 'pending';
-    if (outcome === 'conflict') return markConflict(team, box, local);
-    if (outcome === 'error') {
+
+    if (outcome === 'conflict') {
+      // Before flagging a blocking conflict, check if local is merely behind
+      // cloud (zero unsynced work) OR if disjoint concurrent writes can be
+      // cleanly auto-merged without losing any data.
+      try {
+        const { migrate } = await stateTools();
+        const baseRecord = await idbGet<{ version: number; state: AppState }>(baseKey(team), true);
+        const trustedBase = baseRecord && baseRecord.version === version ? migrate(baseRecord.state) : null;
+        const migratedLocal = migrate(local);
+
+        for (let retry = 0; retry < 2; retry += 1) {
+          const remote = await remoteCopy(team);
+          if (!current()) return 'pending';
+          noteRemoteVersion(team, remote.version);
+          const migratedRemote = migrate(remote.state);
+
+          // Case 1: Local has ZERO unsynced work — merely behind cloud. Auto-pull!
+          if (hasNoUnsyncedLocalWork(migratedLocal, migratedRemote, trustedBase)) {
+            await applyRemoteStateToCache(team, remote.state, remote.version);
+            if (!current()) return 'pending';
+            emitRemoteStateUpdated(team, remote.state, remote.version);
+            uploadListeners.forEach(listener => listener(remote.state, 'synced'));
+            return 'synced';
+          }
+
+          // Case 2: Disjoint concurrent writes (e.g. POS sale + concurrent expense).
+          // Auto-merge ONLY when reducer replay is 100% verified with zero dropped edits.
+          const autoMerged = planAutoMerge(migratedLocal, migratedRemote, trustedBase, remote.version, generation);
+          if (!autoMerged) break;
+
+          const mergeOutcome = await pushTenantStateToSupabase(team, autoMerged.merged, remote.version);
+          if (!current()) return 'pending';
+          if (mergeOutcome === 'conflict') continue; // Another concurrent write landed; retry once.
+          if (mergeOutcome === 'error') {
+            emitSyncStatus('error');
+            return 'pending';
+          }
+          accepted = mergeOutcome;
+          committedState = autoMerged.merged;
+          adoptedNewerState = true;
+          break;
+        }
+      } catch {
+        /* Cloud unreachable or verification failed — fall through to conflict marker */
+      }
+
+      if (accepted === undefined) {
+        return markConflict(team, box, local);
+      }
+    } else if (outcome === 'error') {
       emitSyncStatus('error');
       return 'pending';
+    } else {
+      accepted = outcome;
     }
-    accepted = outcome;
+
     // A restricted writer can get an OK for a subset of the submitted keys.
     if (sessionUser?.role && !canResolve(sessionUser)) {
       const remote = await remoteCopy(team);
       if (!current()) return 'pending';
-      const hidden = await scopedResult(local, remote.state, sessionUser);
-      if (!current()) return 'pending';
-      if (remote.version !== accepted || !hidden) return markConflict(team, box, local);
-      if (Object.keys(hidden).length) {
-        const key = 'syncUnverified:' + team;
-        const existing = await idbGet<Record<string, unknown>>(key, true);
+      if (remote.version === accepted) {
+        const hidden = await scopedResult(committedState, remote.state, sessionUser);
         if (!current()) return 'pending';
-        const records = { ...existing };
-        for (const rows of Object.values(hidden)) {
-          for (const row of rows) records[row.id] = row;
+        if (!hidden) return markConflict(team, box, local);
+        const ev = await appendHiddenEvidence(team, hidden, current);
+        if (ev) evidence.push(ev);
+      } else if (remote.version > accepted) {
+        // Another device committed right after our accepted write! Verify all
+        // our submitted records are safely present in the newer cloud snapshot
+        // instead of falsely flagging a blocking sync conflict.
+        const { migrate } = await stateTools();
+        const baseRecord = await idbGet<{ version: number; state: AppState }>(baseKey(team), true);
+        const trustedBase = baseRecord && baseRecord.version === version ? migrate(baseRecord.state) : null;
+        if (!hasNoUnsyncedLocalWork(migrate(committedState), migrate(remote.state), trustedBase)) {
+          return markConflict(team, box, local);
         }
-        evidence.push([key, records]);
+        const hidden: Partial<Pick<AppState, 'journalEntries' | 'auditLogs'>> = {};
+        if (!remote.state.journalEntries?.length && committedState.journalEntries?.length) {
+          hidden.journalEntries = committedState.journalEntries;
+        }
+        if (!remote.state.auditLogs?.length && committedState.auditLogs?.length) {
+          hidden.auditLogs = committedState.auditLogs;
+        }
+        const ev = await appendHiddenEvidence(team, hidden, current);
+        if (ev) evidence.push(ev);
+        accepted = remote.version;
+        committedState = remote.state;
+        adoptedNewerState = true;
+      } else {
+        return markConflict(team, box, local);
       }
     }
   }
@@ -505,14 +779,23 @@ async function uploadPending(team: string, local: AppState, generation: number):
   // Serialized writes: any newer in-memory revision is queued behind us.
   // Advance version, base and acknowledgement as a single durable commit.
   await idbSetMany([
-    ...evidence, [versionKey(team), accepted], [baseKey(team), { version: accepted, state: local }],
+    ...evidence,
+    ...(adoptedNewerState ? [[stateKey(team), committedState] as [string, unknown]] : []),
+    [versionKey(team), accepted], [baseKey(team), { version: accepted, state: committedState }],
     [outboxKey(team), cleanBox(box, sessionUser)], [pendingKey(team), false],
-    [syncedHashKey(team), stateFingerprint(local)], [pendingResetKey(team), false],
+    [syncedHashKey(team), stateFingerprint(committedState)], [pendingResetKey(team), false],
   ], true);
   if (!current()) return 'pending';
+  if (adoptedNewerState) {
+    fileCache = committedState;
+  }
   knownRemoteVersion = accepted;
+  noteRemoteVersion(team, accepted);
   broadcastTeamSyncSignal(team, accepted);
-  uploadListeners.forEach(listener => listener(local, 'synced'));
+  if (adoptedNewerState) {
+    emitRemoteStateUpdated(team, committedState, accepted);
+  }
+  uploadListeners.forEach(listener => listener(committedState, 'synced'));
   if (generation === pendingGeneration) {
     lastLocalSaveStatus.pendingCloudSync = false;
     emitSyncStatus('success');
@@ -582,6 +865,7 @@ export async function loadFromFile(expectedTeamId?: string | null, actor?: Scope
   const hasPendingReset = Boolean(await idbGet<boolean>(pendingResetKey(resolvedTeamId)));
   checkAttempt();
   sessionUser = viewer ? { id: viewer.id, role: viewer.role } : null;
+  sessionUserName = user?.name || null;
   lastLocalSaveStatus.pendingCloudSync = hasPendingSync;
   hasUnsyncedConflict = Boolean(box?.conflict || (otherScope && hasPendingSync));
   if (typeof storedVersion === 'number') {
@@ -683,7 +967,7 @@ export async function loadFromFile(expectedTeamId?: string | null, actor?: Scope
 
   // Never infer that a company is empty from its stock count. Only a pristine
   // legacy installation (including its design) can be abandoned automatically.
-  const { getDefaultState } = await stateTools();
+  const { getDefaultState, migrate } = await stateTools();
   checkAttempt();
   const pristine = () => {
     const fresh = getDefaultState();
@@ -693,7 +977,15 @@ export async function loadFromFile(expectedTeamId?: string | null, actor?: Scope
   };
   const unchanged = !hasPendingReset && !box.operations.length && !box.conflict &&
     (base ? base.version === storedVersion && sameContent(base.state, local) : pristine());
-  if (remoteState && (sameContent(local, remoteState) || unchanged)) {
+  const cleanBehind = Boolean(
+    !hasPendingReset && !otherScope && remoteState
+    && hasNoUnsyncedLocalWork(
+      migrate(local),
+      migrate(remoteState),
+      base && base.version === storedVersion ? migrate(base.state) : null,
+    ),
+  );
+  if (remoteState && (sameContent(local, remoteState) || unchanged || cleanBehind)) {
     await applyRemoteStateToCache(teamId, remoteState, remoteVersion);
     checkAttempt();
     return remoteState;
@@ -704,6 +996,7 @@ export async function loadFromFile(expectedTeamId?: string | null, actor?: Scope
     checkAttempt();
     return local;
   }
+  noteRemoteVersion(teamId, remoteVersion);
   await markConflict(teamId, box, local);
   return local;
 }
@@ -1008,7 +1301,12 @@ async function forceOverwriteTenantStateInternal(
   const user = await getCurrentUser().catch(() => null);
   const unchanged = () => generation === pendingGeneration && team === activeTeamId;
   const failure = { ok: false, cloudSynced: false, error: 'Session changed or pending operations require review' };
-  if (!unchanged() || team !== (user?.teamId ?? null) || hasUnsyncedConflict || !lastLocalSaveStatus.ok) return failure;
+  if (!unchanged() || team !== (user?.teamId ?? null) || !lastLocalSaveStatus.ok) return failure;
+  if (hasUnsyncedConflict) {
+    if (!team) return failure;
+    const healed = await tryAutoHealConflictInternal(team, generation);
+    if (healed.status !== 'healed') return failure;
+  }
   try {
     if (team) {
       if (!user || !canResolve(user) || !sameUser(user) || !await canDiscardTenantCache(team)) return failure;
@@ -1048,10 +1346,16 @@ export function pullLatestFromCloud(
     const user = await withTimeout(getCurrentUser()).catch(() => null);
     const teamId = user?.teamId ?? null;
     if (epoch !== sessionEpoch || !user || !sameUser(user) || !teamId || teamId !== activeTeamId || !lastLocalSaveStatus.ok) return { status: 'error' };
-    if (hasUnsyncedConflict) return { status: 'conflict' };
     if (queuedSave || checkoutWrites) return { status: 'up_to_date' };
     const generation = pendingGeneration;
     if (expectedTeamId && expectedTeamId !== teamId) return { status: 'up_to_date' };
+    if (hasUnsyncedConflict) {
+      const healed = await tryAutoHealConflictInternal(teamId, generation);
+      if (healed.status === 'healed') {
+        return { status: 'updated', state: healed.state };
+      }
+      return { status: 'conflict' };
+    }
 
     const hasPendingSync = Boolean(await idbGet<boolean>(pendingKey(teamId), true).catch(() => true));
     if (hasPendingSync) {
@@ -1244,6 +1548,255 @@ export async function inspectTenantSyncConflict(): Promise<SyncConflictSummary |
   } catch {
     return null;
   }
+}
+
+async function tryAutoHealConflictInternal(
+  teamId: string,
+  generation: number,
+): Promise<{ status: 'healed'; state: AppState } | { status: 'conflict' | 'error'; statusInfo?: LocalConflictStatus }> {
+  if (!hasUnsyncedConflict || teamId !== activeTeamId || queuedSave || checkoutWrites || !lastLocalSaveStatus.ok) {
+    return { status: 'conflict' };
+  }
+  try {
+    const local = await idbGet<AppState>(stateKey(teamId), true);
+    const base = await idbGet<{ state: AppState; version: number }>(baseKey(teamId), true);
+    const outbox = await readBox(teamId);
+    const hasPendingReset = Boolean(await idbGet<boolean>(pendingResetKey(teamId)));
+    const remote = await remoteCopy(teamId);
+    const { migrate } = await stateTools();
+    if (generation !== pendingGeneration || teamId !== activeTeamId || !local) {
+      return { status: 'error' };
+    }
+    noteRemoteVersion(teamId, remote.version);
+    const trustedBase = base && base.version === knownRemoteVersion ? migrate(base.state) : null;
+    const clean = !hasPendingReset && hasNoUnsyncedLocalWork(migrate(local), migrate(remote.state), trustedBase);
+    if (clean) {
+      await applyRemoteStateToCache(teamId, remote.state, remote.version);
+      if (generation !== pendingGeneration) return { status: 'error' };
+      emitRemoteStateUpdated(teamId, remote.state, remote.version);
+      return { status: 'healed', state: remote.state };
+    }
+    return {
+      status: 'conflict',
+      statusInfo: {
+        hasConflict: true,
+        hasUnsyncedWork: true,
+        pendingOps: outbox.operations.length,
+        localVersion: knownRemoteVersion,
+        remoteVersion: remote.version,
+        deviceId: outbox.deviceId,
+      },
+    };
+  } catch {
+    return { status: 'error' };
+  }
+}
+
+/**
+ * Safe, read-only conflict inspection available to ALL roles (including cashiers).
+ * Tells the UI whether this terminal is merely behind cloud with zero unsynced
+ * local work (eligible for safe one-click Refresh from Cloud) or genuinely holds
+ * unpushed local changes requiring supervisor review.
+ */
+export async function inspectLocalConflictStatus(): Promise<LocalConflictStatus> {
+  const team = activeTeamId;
+  if (!team || !hasUnsyncedConflict) {
+    return {
+      hasConflict: false,
+      hasUnsyncedWork: false,
+      pendingOps: 0,
+      localVersion: knownRemoteVersion,
+      remoteVersion: observedVersion > 0 ? observedVersion : knownRemoteVersion,
+      deviceId: null,
+    };
+  }
+  try {
+    const local = await idbGet<AppState>(stateKey(team), true);
+    const base = await idbGet<{ state: AppState; version: number }>(baseKey(team), true);
+    const outbox = await readBox(team);
+    const hasPendingReset = Boolean(await idbGet<boolean>(pendingResetKey(team)));
+    let remoteVersion: number | null = observedVersion > 0 ? observedVersion : null;
+    let hasUnsyncedWork = true;
+    if (local) {
+      try {
+        const remote = await remoteCopy(team);
+        remoteVersion = remote.version;
+        noteRemoteVersion(team, remote.version);
+        const { migrate } = await stateTools();
+        const trustedBase = base && base.version === knownRemoteVersion ? migrate(base.state) : null;
+        hasUnsyncedWork = hasPendingReset || !hasNoUnsyncedLocalWork(migrate(local), migrate(remote.state), trustedBase);
+      } catch {
+        hasUnsyncedWork = true;
+      }
+    }
+    return {
+      hasConflict: true,
+      hasUnsyncedWork,
+      pendingOps: outbox.operations.length,
+      localVersion: knownRemoteVersion,
+      remoteVersion,
+      deviceId: outbox.deviceId,
+    };
+  } catch {
+    return {
+      hasConflict: hasUnsyncedConflict,
+      hasUnsyncedWork: true,
+      pendingOps: 0,
+      localVersion: knownRemoteVersion,
+      remoteVersion: observedVersion > 0 ? observedVersion : null,
+      deviceId: null,
+    };
+  }
+}
+
+/**
+ * Safely heals a conflict for ANY role (including cashier) ONLY when verified
+ * against cloud that zero unsynced local work would be lost. Refuses if any
+ * unpushed local document or edit exists.
+ */
+export function refreshCleanConflictFromCloud(): Promise<{
+  ok: boolean;
+  healed: boolean;
+  hasUnsyncedWork?: boolean;
+  state?: AppState;
+  error?: string;
+}> {
+  const epoch = sessionEpoch;
+  return enqueueSyncOp(async () => {
+    if (epoch !== sessionEpoch || !activeTeamId) {
+      return { ok: false, healed: false, error: 'Session changed' };
+    }
+    const generation = pendingGeneration;
+    const res = await tryAutoHealConflictInternal(activeTeamId, generation);
+    if (res.status === 'healed') {
+      return { ok: true, healed: true, hasUnsyncedWork: false, state: res.state };
+    }
+    if (res.status === 'conflict') {
+      return {
+        ok: false,
+        healed: false,
+        hasUnsyncedWork: true,
+        error: 'Unsynced local work exists and requires administrator review.',
+      };
+    }
+    return { ok: false, healed: false, error: 'Could not reach cloud to verify local state.' };
+  });
+}
+
+/**
+ * Broadcasts an explicit sync conflict alert from this terminal to connected
+ * owners/administrators so they see the terminal's status in real time.
+ */
+export async function notifyOwnerOfSyncConflict(): Promise<boolean> {
+  const team = activeTeamId;
+  if (!team) return false;
+  try {
+    const outbox = await readBox(team);
+    const status = await inspectLocalConflictStatus();
+    broadcastConflictReport(team, outbox, {
+      hasUnsyncedWork: status.hasUnsyncedWork,
+      remoteVersion: status.remoteVersion,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Builds a downloadable recovery file for BOTH administrators and staff.
+ * Uses the archived resolution record if present, or falls back to the live
+ * conflicted local/cloud snapshot in IndexedDB so Download NEVER silently fails.
+ */
+export async function buildSyncRecoveryExport(
+  format: 'record' | 'local' | 'cloud' | 'proof',
+): Promise<{ fileName: string; content: string } | null> {
+  const team = activeTeamId;
+  if (!team) return null;
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const { createSignedBackup } = await import('./backup');
+
+  if (format === 'proof') {
+    const proof = await readUnverifiedEvidence().catch(() => null);
+    const outbox = await readBox(team).catch(() => null);
+    if (!proof && (!outbox || !outbox.operations.length)) return null;
+    return {
+      fileName: `sync-proof-${stamp}.json`,
+      content: JSON.stringify({
+        exportedAt: new Date().toISOString(),
+        teamId: team,
+        localVersion: knownRemoteVersion,
+        unverifiedEvidence: proof ?? null,
+        outbox: outbox ? { ...outbox, sending: outbox.sending ? { id: outbox.sending.id, version: outbox.sending.version } : undefined } : null,
+      }, null, 2),
+    };
+  }
+
+  // Prefer past resolution archive when available for administrators.
+  const archive = await readSyncRecovery().catch(() => null);
+  if (archive) {
+    if (format === 'local') {
+      return {
+        fileName: `sync-local-${archive.record.id}.esbak`,
+        content: await createSignedBackup(archive.record.local),
+      };
+    }
+    if (format === 'cloud') {
+      return {
+        fileName: `sync-cloud-${archive.record.id}.esbak`,
+        content: await createSignedBackup(archive.record.cloud),
+      };
+    }
+    return {
+      fileName: `sync-record-${archive.record.id}.json`,
+      content: JSON.stringify(archive, null, 2),
+    };
+  }
+
+  // Fallback for active unresolved conflicts (before any decision archive exists)
+  // and for non-admin staff exporting their own device's local recovery snapshot.
+  const local = (await idbGet<AppState>(stateKey(team), true).catch(() => null)) ?? fileCache;
+  if (format === 'local') {
+    if (!local) return null;
+    return {
+      fileName: `sync-local-${stamp}.esbak`,
+      content: await createSignedBackup(local),
+    };
+  }
+
+  const remote = await remoteCopy(team).catch(() => null);
+  if (format === 'cloud') {
+    if (!remote?.state) return null;
+    return {
+      fileName: `sync-cloud-v${remote.version}-${stamp}.esbak`,
+      content: await createSignedBackup(remote.state),
+    };
+  }
+
+  // format === 'record'
+  const outbox = await readBox(team).catch(() => null);
+  const decisions = await history(team).catch(() => []);
+  if (!local && !remote?.state) return null;
+  return {
+    fileName: `sync-recovery-${stamp}.json`,
+    content: JSON.stringify({
+      exportedAt: new Date().toISOString(),
+      teamId: team,
+      localVersion: knownRemoteVersion,
+      remoteVersion: remote?.version ?? (observedVersion > 0 ? observedVersion : null),
+      hasConflict: hasUnsyncedConflict,
+      decisions,
+      outbox: outbox ? {
+        deviceId: outbox.deviceId,
+        userId: outbox.userId,
+        role: outbox.role,
+        conflict: outbox.conflict ?? false,
+        operations: outbox.operations,
+      } : null,
+      local: local ?? null,
+      cloud: remote?.state ?? null,
+    }, null, 2),
+  };
 }
 
 export function resolveTenantSyncConflict(

@@ -86,8 +86,8 @@ export function defaultRoles(): RoleDefinition[] {
       id: 'accountant',
       name: 'Accountant',
       nameAr: 'محاسب',
-      description: 'Payments, financial reports, expenses and revenues.',
-      descriptionAr: 'المدفوعات والتقارير المالية والمصروفات والإيرادات.',
+      description: 'View sales & purchases; manage treasury payments, expenses, and financial reports.',
+      descriptionAr: 'عرض فواتير المبيعات والمشتريات؛ إدارة مدفوعات الخزينة والمصروفات والتقارير المالية.',
       isSystem: true,
       permissions: makePermissions({
         dashboard: { view: true },

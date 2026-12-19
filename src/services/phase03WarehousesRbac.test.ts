@@ -21,8 +21,11 @@ import {
 import { planSyncReview, registerConflictReplayHandler } from '@/services/saleReplay';
 import { executeAction } from '@/services/ai/actions';
 import { createPhase00Environment, assertZeroFinancialAndStockEffect, captureFinancialSnapshot } from '@/test-utils/phase00BaselineHarness';
+import { defaultRoles } from '@/services/roles';
+import { getInvoiceEffectiveRemaining, getInvoiceVoucherAllocated } from '@/services/treasuryControls';
+import { nextSupplierPaymentVoucherRef } from '@/pages/Purchases';
 import type { AppState, ExchangeInvoice, PurchaseInvoice, ReturnInvoice, SaleInvoice, User } from '@/types';
-import type { PermissionAction, PermissionModule } from '@/types/permissions';
+import { summarizeModuleAccess, type PermissionAction, type PermissionModule } from '@/types/permissions';
 
 const TS = '2026-12-13T10:00:00.000Z';
 
@@ -552,5 +555,113 @@ describe('Phase 03 pre-fix reproduction & acceptance suite (W01-W03, R01)', () =
     );
     expect(aiOk.success).toBe(true);
     expect((aiOk.payload as { invoice: SaleInvoice }).invoice.warehouseId).toBe('wh-branch');
+  });
+
+  it('F12 & Purchases partial payment: enforces Accountant view-only sales RBAC and supports partial supplier payments across Owner and Accountant', () => {
+    const env = createPhase00Environment(TS);
+    const base = structuredClone(env.companies.companyA.state);
+
+    // F12: default Accountant role has view-only sales & purchases, write treasury & expenses
+    const accountantRole = defaultRoles().find(r => r.id === 'accountant')!;
+    expect(accountantRole).toBeDefined();
+    expect(summarizeModuleAccess(accountantRole.permissions.sales)).toBe('view');
+    expect(summarizeModuleAccess(accountantRole.permissions.purchases)).toBe('view');
+    expect(summarizeModuleAccess(accountantRole.permissions.treasury)).toBe('write');
+    expect(summarizeModuleAccess(accountantRole.permissions.expenses)).toBe('write');
+    expect(summarizeModuleAccess(accountantRole.permissions.settings)).toBe('none');
+
+    const canFor = (u: User) => (mod: PermissionModule, act: PermissionAction) => {
+      if (u.role === 'owner') return true;
+      const p = u.permissions?.[mod];
+      if (!p) return false;
+      if (act === 'view') return p.can_view;
+      if (act === 'create') return p.can_create;
+      if (act === 'edit') return p.can_edit;
+      return p.can_delete;
+    };
+    const accountantCan = canFor(env.roles.accountant);
+
+    // Accountant can view Sales & Purchases, but cannot create/edit sales (posted or draft) or mutate POs directly
+    expect(mayDispatchDocument({ type: 'SET_MODULE', payload: 'sales' }, accountantCan, env.roles.accountant, base)).toBe(true);
+    expect(mayDispatchDocument({ type: 'ADD_SALE', payload: makeSale({ lifecycleStatus: 'posted', createdById: env.roles.accountant.id }) }, accountantCan, env.roles.accountant, base)).toBe(false);
+    expect(mayDispatchDocument({ type: 'ADD_SALE', payload: makeSale({ lifecycleStatus: 'draft', createdById: env.roles.accountant.id }) }, accountantCan, env.roles.accountant, base)).toBe(false);
+
+    // Accountant CAN record partial/full supplier payments via Treasury Party Voucher
+    const voucherRef = nextSupplierPaymentVoucherRef(
+      [{ referenceNumber: 'PV-00001' }, { referenceNumber: 'INV-00009' }],
+      [{ description: '[PV-00004] Payment Voucher' }],
+    );
+    expect(voucherRef).toBe('PV-00005');
+
+    let ctx: AppContextState = makeCtx(base);
+    const po: PurchaseInvoice = {
+      id: 'po-partial-1',
+      invoiceNumber: 'PO-00099',
+      supplierId: ctx.data.suppliers[0].id,
+      supplierName: ctx.data.suppliers[0].name,
+      items: [{ itemId: ctx.data.items[0].id, itemName: ctx.data.items[0].name, quantity: 10, unitPrice: 100, discount: 0, total: 1000 }],
+      subtotal: 1000,
+      discount: 0,
+      shippingCost: 0,
+      total: 1000,
+      paid: 0,
+      remaining: 1000,
+      paymentStatus: 'unpaid',
+      lifecycleStatus: 'posted',
+      branchId: 'branch-main',
+      warehouseId: MAIN_WAREHOUSE_ID,
+      notes: '',
+      extraCharges: [],
+      createdAt: TS,
+      createdBy: 'Owner',
+      createdById: env.roles.owner.id,
+    };
+    ctx = appReducer(ctx, { type: 'ADD_PURCHASE', payload: po }, env.roles.owner);
+    const supplierBalAfterPo = ctx.data.suppliers.find(s => s.id === po.supplierId)!.balance;
+    expect(getInvoiceEffectiveRemaining(ctx.data, po)).toBe(1000);
+
+    // Accountant posts a 400 partial supplier payment voucher (600 remaining)
+    const partialVoucherAction = {
+      type: 'TREASURY_PARTY_VOUCHER' as const,
+      payload: {
+        kind: 'payment' as const,
+        accountId: ctx.data.treasuryAccounts[0].id,
+        amount: 400,
+        referenceNumber: voucherRef,
+        description: 'Partial payment for PO #PO-00099',
+        createdBy: env.roles.accountant.name,
+        supplierId: po.supplierId,
+      },
+    };
+    expect(mayDispatchDocument(partialVoucherAction, accountantCan, env.roles.accountant, ctx.data)).toBe(true);
+    ctx = appReducer(ctx, partialVoucherAction, env.roles.accountant);
+    expect(getInvoiceVoucherAllocated(ctx.data, po.id)).toBe(400);
+    expect(getInvoiceEffectiveRemaining(ctx.data, po)).toBe(600);
+    expect(ctx.data.suppliers.find(s => s.id === po.supplierId)!.balance).toBe(supplierBalAfterPo - 400);
+
+    // Owner pays remaining 600 via UPDATE_PURCHASE -> fully settled
+    const updatedPo = ctx.data.purchaseInvoices.find(p => p.id === po.id)!;
+    ctx = appReducer(ctx, {
+      type: 'UPDATE_PURCHASE',
+      payload: {
+        ...updatedPo,
+        paid: 600,
+        remaining: 400,
+        paymentStatus: 'paid',
+        tenders: [{
+          id: 'tnd-po-final',
+          accountId: ctx.data.treasuryAccounts[0].id,
+          accountName: ctx.data.treasuryAccounts[0].name,
+          method: 'cash',
+          amount: 600,
+          createdAt: TS,
+          createdBy: 'Owner',
+          createdById: env.roles.owner.id,
+        }],
+      },
+    }, env.roles.owner);
+    const finalPo = ctx.data.purchaseInvoices.find(p => p.id === po.id)!;
+    expect(getInvoiceEffectiveRemaining(ctx.data, finalPo)).toBe(0);
+    expect(ctx.data.suppliers.find(s => s.id === po.supplierId)!.balance).toBe(supplierBalAfterPo - 1000);
   });
 });

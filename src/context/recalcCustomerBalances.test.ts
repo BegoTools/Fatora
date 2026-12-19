@@ -552,10 +552,12 @@ describe('payroll ledger synchronization', () => {
     const paid = appReducer(added, { type: 'UPDATE_PAYROLL', payload: { ...payroll, status: 'paid' } });
     expect(paid.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(400);
     expect(paid.data.transactions).toMatchObject([{ type: 'expense', amount: 100, description: 'Payroll for Employee (January 2026)' }]);
+    const paidRef = paid.data.transactions[0].referenceNumber;
+    expect(paidRef).toMatch(/^PAY-\d{5}$/);
 
     const corrected = appReducer(paid, { type: 'UPDATE_PAYROLL', payload: { ...payroll, netSalary: 80, status: 'paid' } });
     expect(corrected.data.treasuryAccounts.find(account => account.type === 'safe')?.balance).toBe(420);
-    expect(corrected.data.transactions).toMatchObject([{ type: 'expense', amount: 80, referenceNumber: 'payroll-1' }]);
+    expect(corrected.data.transactions).toMatchObject([{ type: 'expense', amount: 80, referenceNumber: paidRef }]);
     expect(corrected.data.transactions).toHaveLength(1);
 
     const reversedStatus = appReducer(corrected, { type: 'UPDATE_PAYROLL', payload: { ...payroll, netSalary: 80, status: 'approved' } });

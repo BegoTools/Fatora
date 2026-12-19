@@ -2,8 +2,20 @@ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { issueTeamTrial } from '../../supabase/functions/license-manager/trial';
 import { getLicenseInfo, getTrialDaysRemaining } from './license';
 
-const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
-vi.mock('./supabase', () => ({ supabase: { functions: { invoke } } }));
+const { invoke, getSession, refreshSession } = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  getSession: vi.fn(),
+  refreshSession: vi.fn(),
+}));
+vi.mock('./supabase', () => ({
+  supabase: {
+    auth: {
+      getSession: (...args: unknown[]) => getSession(...args),
+      refreshSession: (...args: unknown[]) => refreshSession(...args),
+    },
+    functions: { invoke },
+  },
+}));
 
 const teamId = '11111111-1111-4111-8111-111111111111';
 const start = '2026-12-01T08:00:00.000Z';
@@ -15,6 +27,10 @@ describe('company trial', () => {
   let privateKey: string;
   beforeEach(async () => {
     invoke.mockReset();
+    getSession.mockReset();
+    refreshSession.mockReset();
+    getSession.mockResolvedValue({ data: { session: null } });
+    refreshSession.mockResolvedValue({ data: { session: null } });
     cache.clear();
     vi.stubGlobal('localStorage', {
       getItem: (key: string) => cache.get(key) ?? null,
@@ -76,5 +92,63 @@ describe('company trial', () => {
     expect((await getLicenseInfo({ teamId })).status).toBe('unverified');
     offline();
     expect((await getLicenseInfo({ teamId })).status).toBe('unverified');
+  });
+
+  it('F15: recovers from startup 403/401 by refreshing the auth session and retrying once', async () => {
+    const validReply = { ok: true, ...await issueTeamTrial(teamId, start, privateKey) };
+    // Simulate stale/expired session token on browser restart
+    getSession.mockResolvedValue({
+      data: { session: { access_token: 'stale-jwt', expires_at: Math.floor(Date.now() / 1000) + 300 } },
+    });
+    refreshSession.mockResolvedValue({
+      data: { session: { access_token: 'fresh-jwt', expires_at: Math.floor(Date.now() / 1000) + 3600 } },
+    });
+    invoke
+      .mockResolvedValueOnce({ error: { message: 'Forbidden' }, response: { status: 403 } })
+      .mockResolvedValueOnce({ data: validReply });
+
+    const info = await getLicenseInfo({ teamId });
+    expect(info.status).toBe('trial');
+    expect(info.isReadOnly).toBe(false);
+    expect(refreshSession).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke.mock.calls[1]?.[1]).toMatchObject({
+      headers: { Authorization: 'Bearer fresh-jwt' },
+    });
+  });
+
+  it('F15: proactively refreshes an expired session token before calling license-manager', async () => {
+    const validReply = { ok: true, ...await issueTeamTrial(teamId, start, privateKey) };
+    getSession.mockResolvedValue({
+      data: { session: { access_token: 'expired-jwt', expires_at: Math.floor(Date.now() / 1000) - 10 } },
+    });
+    refreshSession.mockResolvedValue({
+      data: { session: { access_token: 'proactive-fresh-jwt', expires_at: Math.floor(Date.now() / 1000) + 3600 } },
+    });
+    invoke.mockResolvedValueOnce({ data: validReply });
+
+    const info = await getLicenseInfo({ teamId });
+    expect(info.status).toBe('trial');
+    expect(info.isReadOnly).toBe(false);
+    expect(refreshSession).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke.mock.calls[0]?.[1]).toMatchObject({
+      headers: { Authorization: 'Bearer proactive-fresh-jwt' },
+    });
+  });
+
+  it('F15: preserves valid signed offline receipt on transient 401 auth expiry instead of wiping cache', async () => {
+    await connect();
+    const initial = await getLicenseInfo({ teamId });
+    expect(initial.status).toBe('trial');
+    expect(cache.size).toBe(1);
+
+    refreshSession.mockResolvedValue({ data: { session: null } });
+    invoke.mockResolvedValue({ error: { message: 'Unauthorized' }, response: { status: 401 } });
+
+    const fallback = await getLicenseInfo({ teamId });
+    expect(fallback.status).toBe('trial');
+    expect(fallback.isReadOnly).toBe(false);
+    expect(cache.size).toBe(1);
   });
 });
